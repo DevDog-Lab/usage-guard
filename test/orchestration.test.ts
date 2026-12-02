@@ -37,9 +37,9 @@ const resumePolicy: PolicyEvaluation = {
 function makeWorker(overrides: Partial<OrchestrationWorkerSnapshot> = {}): OrchestrationWorkerSnapshot {
   return {
     dispatchId: 'ctx_chat_worker_1',
-    runId: 'run_tokuzo_1',
+    runId: 'run_demo_1',
     taskId: 'task_1',
-    worktreeId: 'repo::/worktree/tokuzo',
+    worktreeId: 'repo::/worktree/demo',
     agent: 'claude',
     model: 'glm-5.4[1m]',
     activity: 'working',
