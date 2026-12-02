@@ -58,9 +58,9 @@ Each task below is scoped so **Gemini Hydrogen** (or a replacement agent) can ex
 > **Deferred to Live Approval Gate (Isolated Native Chat Worker Stop/Resume Plan):**
 > Before enabling live stop/resume in production, run a **short-window schedule control test** (e.g., 2-minute weekday window, zero quota exhaustion needed) on an **isolated, disposable test Native Chat Worker** (never touching active user Runs), verifying:
 > 1. `worker-stop` clean stop + receipt confirmation + durable persistence.
-> 2. Pre-resume Task status verification (`completed` task excluded vs active task retained).
-> 3. Run coordinator authority behavior (existing coordinator preserved without takeover; vacant Run held unless user explicitly approves a dedicated monitoring terminal binding).
-> 4. `worker-start --retry-of` without `--setup`, preserving worktree/model/effort and confirming two-phase replacement.
+> 2. **Coordinator relaunch blocking:** Verify whether `agent.launch.before` blocks a Coordinator AI from relaunching a stopped Native Chat (`structworker_*`) worker or starting a new Dispatch sharing the stopped quota during the stop window (while allowing Usage Guard's own authorized resume via `ControlTransactionRegistry` and explicit user `TemporaryOverride`).
+> 3. Pre-resume Task status verification (`completed` task excluded vs active task retained).
+> 4. **AI-free autonomous auto-resume & authority verification:** Verify whether Usage Guard itself can resume a worker **without any Coordinator AI intervention** under official Orca authority (preserving existing coordinators without takeover; holding vacant Runs unless the user explicitly approves a dedicated monitoring terminal binding). Until proven live, auto-resume remains **Mock-verified / Unverified live**.
 > 5. Standalone Terminal CLI live interrupt tests remain deferred to Phase 6.
 > **Requires explicit user approval before execution.**
 

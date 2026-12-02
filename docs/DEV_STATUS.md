@@ -57,8 +57,9 @@
 
 - [x] **T1.1–T1.7 (Phase 1):** Scaffolded project, implemented pure core engines, usage adapter parsers, standalone Antigravity receiver, execution controller + `HookGuard`, and verified 17/17 tests.
 - [x] **T2.1–T2.4 (Phase 2–3):** Implemented `OrchestrationExecutionAdapter`, `NativeChatExecutionAdapter`, `LegacySkillConflictGuard`, `agy usage --json` + `orca account list --json` runners, EN/JA i18n, `AuditLogger`, `StatusBar`, and `src/worker.ts`; passed 25/25 tests, `orca plugin validate .`, and zero-quota live checks.
-- [x] **Phase 4/5 + Codex Independent Review:** Full worker integration, `storage:own` persistence, 5-tab EN/JA Declarative Panel UI, 11-state Status Bar, clean `dist-pkg/` packaging, full EN/JA READMEs, Codex review fixes, 35/35 tests, `orca plugin validate/inspect/check/dev load` (dry-run).
+- [x] **2026-12-02 Incident Hardening & Correction:** Adopted verified quota window reset (1%–4% post-reset supported, same-window 0% blocked), pre-resume Task/Run/authority checks, `ControlTransactionRegistry` wiring for `OrchestrationExecutionAdapter` vs Coordinator relaunches, corrected AI-free autonomous auto-resume status to **Unverified live**, and added 17 incident regression tests (45/45 passing).
 - [ ] **Next (Requires User Approval / Action):**
-  - Approve dry-run dev load in Orca: `orca plugin dev load dist-pkg --environment local --approve ap1-d558afcd56c15946dc431b7b78b44a2c` (keeps `dryRun: true` and `LegacySkillConflictGuard` active).
-  - Run parallel dry-run comparison against `com.devdoglab.usage-guard.host` before any cutover.
+  - Approve rebuilt dry-run dev load in Orca (new fingerprint printed by `orca plugin dev load dist-pkg --environment local`).
+  - Review Codex Round 2 findings (`ctx_4887a1974b17`) when delivered.
+  - Obtain explicit user approval before any isolated short-window schedule stop/resume live test or Run authority experiment.
   - Push to GitHub only upon explicit user instruction.

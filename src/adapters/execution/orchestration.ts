@@ -1,4 +1,5 @@
 import { redactSensitiveText } from '../../core/audit.ts';
+import type { ControlTransactionRegistry } from '../../core/transactions.ts';
 import type { PolicyEvaluation } from '../../core/types.ts';
 
 export interface OrchestrationWorkerSnapshot {
@@ -99,6 +100,11 @@ export interface OrchestrationAdapterOptions {
    * Usage Guard NEVER creates monitoring terminals or usurps existing coordinators without approval.
    */
   readonly authorizedCallerForRun?: (runId: string) => string | null;
+  /**
+   * Optional self-origin transaction registry so Usage Guard's own `worker-start --retry-of`
+   * is distinguished from an unauthorized Coordinator AI relaunch in `agent.launch.before`.
+   */
+  readonly transactions?: ControlTransactionRegistry;
   readonly nowFn?: () => number;
 }
 
@@ -615,6 +621,13 @@ export class OrchestrationExecutionAdapter {
       lastAttemptAt: now,
     };
 
+    const txId = this.options.transactions?.register({
+      kind: 'resume',
+      ...(record.worktreeId ? { workspaceId: record.worktreeId } : {}),
+      ...(record.agent ? { agent: record.agent } : {}),
+      ttlMs: 15_000,
+    });
+
     try {
       const receipt = await this.bridge.startWorkerRetry({
         runId: record.runId,
@@ -677,6 +690,8 @@ export class OrchestrationExecutionAdapter {
         resumeRequestId: reqId ?? record.resumeRequestId,
         resumeError: msg,
       };
+    } finally {
+      if (txId) this.options.transactions?.release(txId);
     }
   }
 }

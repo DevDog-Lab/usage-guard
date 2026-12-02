@@ -207,6 +207,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
   const orchAdapter = new OrchestrationExecutionAdapter(orchBridge, {
     dryRun: state.config.dryRun,
     autoResume: state.config.autoResume,
+    transactions,
   });
 
   let latestSnapshots: readonly UsageSnapshot[] = [];

@@ -130,7 +130,7 @@ Usage Guard strictly separates five execution targets:
 
 | Target Class | Execution Adapter | Stop / Resume Mechanism | Status |
 | --- | --- | --- | --- |
-| **1. Orchestration Native Chat Worker** (`structworker_*`, local owned) | `OrchestrationExecutionAdapter` | `orca orchestration worker-stop` + `worker-start --retry-of` (**Task Re-Execution**, preserves worktree/model/effort) | **Live-verified stop evidence** (TOKUZO `ctx_6122780f1339`); plugin live mutation **Mock-verified / Dry-Run default** |
+| **1. Orchestration Native Chat Worker** (`structworker_*`, local owned) | `OrchestrationExecutionAdapter` | `orca orchestration worker-stop` + `worker-start --retry-of` (**Task Re-Execution**, preserves worktree/model/effort) | **Stop evidence verified**; **AI-free autonomous auto-resume & `agent.launch.before` Native Chat relaunch blocking remain Mock-verified / Unverified live** |
 | **2. Orchestration Terminal Worker** (local owned) | `OrchestrationExecutionAdapter` | Same official `worker-stop` / `worker-start --retry-of` | **Implemented / Mock-verified** |
 | **3. Coordinator Native Chat** | `NativeChatExecutionAdapter` | Read-only visibility (`agents.list`) | **Unsupported (Orca API Gap)** — no private RPC or GUI click workaround |
 | **4. Standalone Native Chat** | `NativeChatExecutionAdapter` | Read-only visibility (`agents.list`) | **Unsupported (Orca API Gap)** |

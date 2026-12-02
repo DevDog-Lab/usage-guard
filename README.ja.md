@@ -130,7 +130,7 @@ Usage Guard は以下の 5 対象を厳密に区別します：
 
 | 対象種別 | 実行アダプター | 停止・再開方式 | 対応状況 |
 | --- | --- | --- | --- |
-| **1. オーケストレーション管理下 Native Chat Worker** (`structworker_*`・ローカル所有) | `OrchestrationExecutionAdapter` | `orca orchestration worker-stop` + `worker-start --retry-of`（**Task 再実行**：worktree・モデル・Effort を引き継ぎ） | **停止実績を実機確認済み**（TOKUZO `ctx_6122780f1339`）／プラグイン経由実制御は **モック検証済み・Dry-Run 既定** |
+| **1. オーケストレーション管理下 Native Chat Worker** (`structworker_*`・ローカル所有) | `OrchestrationExecutionAdapter` | `orca orchestration worker-stop` + `worker-start --retry-of`（**Task 再実行**：worktree・モデル・Effort を引き継ぎ） | **停止実績を確認済み**／**AI 非介在の完全自律自動再開および Native Chat 起動への `agent.launch.before` 適用はモック検証済み・実機未検証** |
 | **2. オーケストレーション管理下 Terminal Worker**（ローカル所有） | `OrchestrationExecutionAdapter` | 同一の公式 `worker-stop` / `worker-start --retry-of` | **実装済み・モック検証済み** |
 | **3. 司令塔の Native Chat** | `NativeChatExecutionAdapter` | 読み取り専用監視（`agents.list`） | **未対応（Orca 公式 API 未提供）** — 非公開 API・GUI 回避は不採用 |
 | **4. 独立した Native Chat** | `NativeChatExecutionAdapter` | 読み取り専用監視（`agents.list`） | **未対応（Orca 公式 API 未提供）** |
