@@ -230,6 +230,12 @@ export function hydratePersistedState(raw: unknown): PersistedGuardState {
   };
 }
 
+export interface StoreLoadResult {
+  readonly state: PersistedGuardState;
+  readonly healthy: boolean;
+  readonly error: string | null;
+}
+
 export class PersistentGuardStore {
   private readonly backend: StorageBackend;
 
@@ -237,13 +243,32 @@ export class PersistentGuardStore {
     this.backend = backend;
   }
 
-  async load(): Promise<PersistedGuardState> {
+  async loadWithStatus(): Promise<StoreLoadResult> {
     try {
       const raw = await this.backend.get(STORAGE_KEYS.state);
-      return hydratePersistedState(raw);
-    } catch {
-      return createDefaultPersistedState();
+      if (raw === undefined || raw === null) {
+        return { state: createDefaultPersistedState(), healthy: true, error: null };
+      }
+      if (!isRecord(raw) || raw['schemaVersion'] !== STORE_SCHEMA_VERSION) {
+        return {
+          state: createDefaultPersistedState(),
+          healthy: false,
+          error: 'storage_schema_mismatch_or_corrupt',
+        };
+      }
+      return { state: hydratePersistedState(raw), healthy: true, error: null };
+    } catch (err) {
+      return {
+        state: createDefaultPersistedState(),
+        healthy: false,
+        error: err instanceof Error ? err.message : 'storage_read_failed',
+      };
     }
+  }
+
+  async load(): Promise<PersistedGuardState> {
+    const res = await this.loadWithStatus();
+    return res.state;
   }
 
   async save(state: PersistedGuardState): Promise<void> {

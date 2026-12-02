@@ -179,8 +179,8 @@ export class OrchestrationExecutionAdapter {
     readonly legacySkillActive: boolean;
     /** Optional durability callback invoked before and after every live mutation. */
     readonly onStateChange?: (tracked: ReadonlyMap<string, TrackedOrchestrationWorker>) => Promise<void>;
-    /** Optional live pre-mutation gate (re-checks dryRun/enabled/legacyConflict right before dispatch). */
-    readonly recheckCanMutate?: () => Promise<boolean>;
+    /** Optional live pre-mutation gate (re-checks dryRun/enabled/scope/legacyConflict right before dispatch). */
+    readonly recheckCanMutate?: (runId?: string) => Promise<boolean>;
   }): Promise<{
     readonly nextTracked: Map<string, TrackedOrchestrationWorker>;
     readonly events: readonly OrchestrationTickEvent[];
@@ -355,6 +355,14 @@ export class OrchestrationExecutionAdapter {
           !params.legacySkillActive &&
           !this.options.dryRun
         ) {
+          if (params.recheckCanMutate && !(await params.recheckCanMutate(record.runId))) {
+            events.push({
+              kind: 'conflict_blocked',
+              dispatchId,
+              detail: 'Live mutation gate closed before stop replay',
+            });
+            continue;
+          }
           const replayed = await this.executeStop(record, now, events);
           nextTracked.set(dispatchId, replayed);
         } else if (current && current.outcome !== 'in_progress' && record.stopStartedAt === null) {
@@ -537,7 +545,7 @@ export class OrchestrationExecutionAdapter {
         continue;
       }
 
-      if (params.recheckCanMutate && !(await params.recheckCanMutate())) {
+      if (params.recheckCanMutate && !(await params.recheckCanMutate(record.runId))) {
         events.push({
           kind: 'conflict_blocked',
           dispatchId,
@@ -559,6 +567,20 @@ export class OrchestrationExecutionAdapter {
       nextTracked.set(dispatchId, preAttempt);
       if (params.onStateChange) {
         await params.onStateChange(nextTracked);
+      }
+
+      // Final post-journal gate: recheck current settings, scope, and legacy conflict
+      if (params.recheckCanMutate && !(await params.recheckCanMutate(record.runId))) {
+        nextTracked.set(dispatchId, { ...record, holdReason: 'mutation_gate_closed' });
+        if (params.onStateChange) {
+          await params.onStateChange(nextTracked);
+        }
+        events.push({
+          kind: 'conflict_blocked',
+          dispatchId,
+          detail: 'Live mutation gate closed after journal persist; aborted resume dispatch',
+        });
+        continue;
       }
 
       const updated = await this.executeResume(record, now, events, callerHandle);

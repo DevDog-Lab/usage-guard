@@ -131,7 +131,7 @@ Usage Guard は以下の 5 対象を厳密に区別します：
 
 | 対象種別 | 実行アダプター | 停止・再開方式 | 対応状況 |
 | --- | --- | --- | --- |
-| **1. オーケストレーション管理下 Native Chat Worker** (`structworker_*`・ローカル所有) | `OrchestrationExecutionAdapter` | `orca orchestration worker-stop` + `worker-start --retry-of`（**Task 再実行**：worktree・モデル・Effort を引き継ぎ） | **Orca `1.4.286` 隔離実機検証済み（Codex）**: 時間帯・利用枠閾値による直接停止、実リセット（リセット後 `1%` の新枠移行）検知、複数停止条件保持、完了済み/手動停止除外、および `run-use` 権限を用いた AI 非介在の自律自動再開を確認／**`mode: "structured"` 起動への `agent.launch.before` 起動前拒否は発火せず（Orca API 制約・起動後の定期監視による停止は動作）** |
+| **1. オーケストレーション管理下 Native Chat Worker** (`structworker_*`・ローカル所有) | `OrchestrationExecutionAdapter` | `orca orchestration worker-stop` + `worker-start --retry-of`（**Task 再実行**：worktree・モデル・Effort を引き継ぎ） | **Orca `1.4.286` 隔離実機検証済み**: Codex・Z.ai GLM の時間帯/利用枠直接停止、実リセット（リセット後 `1%` の新枠移行）検知、複数停止条件保持、完了済み/手動停止除外、プロバイダー間独立性、および `run-use` 権限を用いた AI 非介在自動再開を確認／Antigravity は利用枠直接停止を実機確認（リセット自動再開は単体・結合テスト検証済み）／**`mode: "structured"` 起動への `agent.launch.before` 起動前拒否は発火せず（Orca API 制約・起動後の定期監視による停止は動作）** |
 | **2. オーケストレーション管理下 Terminal Worker**（ローカル所有） | `OrchestrationExecutionAdapter` | 同一の公式 `worker-stop` / `worker-start --retry-of` | **実装済み・モック検証済み** |
 | **3. 司令塔の Native Chat** | `NativeChatExecutionAdapter` | 読み取り専用監視（`agents.list`） | **未対応（Orca 公式 API 未提供）** — 非公開 API・GUI 回避は不採用 |
 | **4. 独立した Native Chat** | `NativeChatExecutionAdapter` | 読み取り専用監視（`agents.list`） | **未対応（Orca 公式 API 未提供）** |
@@ -188,6 +188,8 @@ Usage Guard は以下の 5 対象を厳密に区別します：
 ---
 
 ## 16. 既存 Skill (`orca-usage-guard`) からの安全な移行方法
+
+本番 Run 権限設定（`authorizedCallersByRun`）・新規 Run 運用・移行手順・1 分以内ロールバック手順の詳細は [docs/MIGRATION_AND_ROLLBACK.md](./docs/MIGRATION_AND_ROLLBACK.md)、詳細な操作マニュアルは [docs/USER_MANUAL.md](./docs/USER_MANUAL.md) を参照してください。
 
 Usage Guard は既存の `~/.agents/skills/orca-usage-guard/` や `com.devdoglab.usage-guard.host` を無断で変更・停止・削除しません。
 

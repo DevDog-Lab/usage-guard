@@ -66,8 +66,9 @@ export function evaluateFreshness(
   }
 
   const dataAgeMs = Math.max(0, rawAge);
+  const effectiveFreshThresholdMs = Math.min(config.freshThresholdMs, config.staleThresholdMs);
 
-  if (dataAgeMs <= config.freshThresholdMs) {
+  if (dataAgeMs <= effectiveFreshThresholdMs) {
     return {
       state: 'fresh',
       dataAgeMs,

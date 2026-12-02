@@ -60,7 +60,7 @@ We strictly separate **Hook Invocation** (*did Orca invoke `agent.launch.before`
 
 ### 4.1 Isolation & Minimal-Cost Design
 - **Strategy:** Use a **2-minute weekday schedule stop window** (e.g., `HH:MM` to `HH:MM+2m`, `Asia/Tokyo`) instead of exhausting real API quota.
-- **Disposable Environment:** Create a dedicated temporary test worktree and a brand-new isolated Run (`run_test_*`) completely separate from all active user projects (`tokuzo`, `yacumo`, etc.).
+- **Disposable Environment:** Create a dedicated temporary test worktree and a brand-new isolated Run (`run_test_*`) completely separate from all active user projects.
 - **Estimated Quota Spend:** Minimal (1 short benign test task prompt that sleeps/waits or edits a dummy scratch file inside the disposable test worktree, plus 1 retry turn after the 2-minute window ends).
 - **Zero Impact on Existing Systems:** Does NOT touch `com.devdoglab.usage-guard.host`, `~/.agents/skills/orca-usage-guard/`, `devdog-lab.antigravity-usage`, or any active user Runs.
 
@@ -120,3 +120,19 @@ A second isolated live test was executed on `codex:default:session` (5-hour wind
 | Error/outage/auth-failure/account-switch/estimated-only safety | **Unit/Integration Verified Only** | Verified via automated suites (`test/incident-regressions.test.ts`, `test/core.test.ts`, `test/codex-review-fixes.test.ts`); not fault-injected against live accounts. |
 
 Full restoration (`dryRun: true`, `autoResume: false`, `codex-5h: 90%`, `scheduleRules: []`, `allowedRunIds: []`, `authorizedCallersByRun: {}`, test worker stopped, test terminal closed, test worktree removed, legacy LaunchAgent reloaded and heartbeat confirmed active) was verified immediately after the test. Total Codex quota impact: `+2%` in the expiring window before reset, `1%` in the new window, weekly `+0%`.
+
+---
+
+## 8. Live Z.ai GLM Reset & Antigravity Stop Verification (2026-12-03, Orca `1.4.286`)
+
+A third isolated live test verified **Z.ai GLM (`zai-glm:default:session`)** across a real 5-hour quota reset and **Antigravity (`antigravity:default:gemini-5h`)** threshold stop on a disposable Run (`allowedRunIds` scoped strictly to the test Run):
+
+| Provider / Item | Live Result | Notes |
+| --- | --- | --- |
+| **Z.ai GLM (`claude` + `glm-5.4[1m]`) — Threshold Stop (`70%` vs `83%`)** | **PASSED (Live)** | Attributed `claude` + `glm-5.4[1m]` to `zai-glm` (not `anthropic`), latched `zai-glm:default:session`, and directly stopped the worker (`stop_confirmed`, `stopped` / `exited`). |
+| **Z.ai GLM — Real Quota Window Reset (`1%` Post-Reset) & AI-Free Auto-Resume** | **PASSED (Live)** | Refused premature resume while cached `sourceUpdatedAt` preceded `resetsAt`. Within 16s after Orca refreshed into the new 5-hour window (`usedPercent: 1%`, `resetsAt` +5h), released latch (`verified_new_quota_window`) and autonomously resumed via `worker-start --retry-of` preserving `claude`, `glm-5.4[1m]`, `effort: max`, `worktree: reused`, and uncommitted diff — directly confirming non-recurrence of the 2026-12-02 `1%` Z.ai GLM incident. |
+| **Antigravity (`antigravity` + `gemini-4-neon`) — Threshold Stop (`5%` vs `15.4%`)** | **PASSED (Live)** | Latched `antigravity:default:gemini-5h` from live `agy usage --json` and directly stopped the worker (`stop_confirmed`, `stopped` / `exited`). |
+| **Cross-Provider Isolation** | **PASSED (Live)** | When Z.ai GLM reset and auto-resumed, the Antigravity worker remained safely held (`holdReason: quota:antigravity:default:gemini-5h`). |
+| **Antigravity — Real Quota Reset & Auto-Resume** | **Unverified Live (Unit/Integration Verified)** | Next `gemini-5h` reset was ~3.5 hours away; not waited live to avoid pausing the legacy LaunchAgent for hours. |
+
+Full restoration (`dryRun: true`, `autoResume: false`, `zai-glm-5h: 90%`, `antigravity-gemini-5h: 90%`, `allowedRunIds: []`, `authorizedCallersByRun: {}`, test terminal closed, test worktree removed, legacy LaunchAgent reloaded) was verified immediately afterward.

@@ -63,10 +63,13 @@ async function defaultCheckLaunchAgentLoaded(label: string): Promise<boolean | n
     });
     return true;
   } catch (err) {
-    const code = (err as { code?: number | string }).code;
-    // launchctl exits non-zero when service is not loaded (e.g., 113 / 1)
-    if (typeof code === 'number') return false;
-    // Unknown execution failure -> return null (uncertain) so caller can fail safe if needed
+    const e = err as { code?: number | string; stderr?: string };
+    const stderr = typeof e.stderr === 'string' ? e.stderr : '';
+    // launchctl exits 113 (or prints "Could not find service") when the LaunchAgent is not loaded.
+    // Any other failure (timeout, permission, unknown exit code) fails closed as uncertain (null).
+    if (e.code === 113 || stderr.includes('Could not find service')) {
+      return false;
+    }
     return null;
   }
 }

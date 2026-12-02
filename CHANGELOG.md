@@ -25,8 +25,8 @@ The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
   - Clean, zero-dependency, symlink-free `dist-pkg/` build validated with `orca plugin validate/inspect/check`.
 - **Documentation & Verification:**
   - Full EN/JA READMEs (`README.md`, `README.ja.md`), User Manual (`docs/USER_MANUAL.md`), Production Authority / Migration / Rollback Guide (`docs/MIGRATION_AND_ROLLBACK.md`), Feasibility Report (`docs/FEASIBILITY.md`), and Isolated Live Test Plan & Results (`docs/ISOLATED_LIVE_TEST_PLAN.md`).
-  - 49 automated unit/integration/regression tests (including all 17 cases from the 2026-12-02 quota reset incident and Codex independent review regressions).
-  - Live-verified on Orca `1.4.286` (isolated Codex schedule stop, quota-threshold stop, real `1%` post-reset window rollover, multi-condition hold, completed-task & manual-stop exclusion, and AI-free autonomous auto-resume).
+  - 50 automated unit/integration/regression tests (including all 17 cases from the 2026-12-02 quota reset incident and all 3 rounds of Codex independent review regressions).
+  - Live-verified on Orca `1.4.286`: Codex & Z.ai GLM schedule/quota direct stop, real `1%` post-reset window rollover, multi-condition hold, completed-task & manual-stop exclusion, cross-provider isolation, and AI-free autonomous auto-resume; Antigravity live quota direct stop verified (Antigravity real reset auto-resume unit/integration verified only).
 
 ### Known Limitations
 - Orca `1.4.286` (Host API `1.10`) provides no official API to interrupt or continue standalone/coordinator Native Chat sessions (read-only visibility only).

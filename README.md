@@ -131,7 +131,7 @@ Usage Guard strictly separates five execution targets:
 
 | Target Class | Execution Adapter | Stop / Resume Mechanism | Status |
 | --- | --- | --- | --- |
-| **1. Orchestration Native Chat Worker** (`structworker_*`, local owned) | `OrchestrationExecutionAdapter` | `orca orchestration worker-stop` + `worker-start --retry-of` (**Task Re-Execution**, preserves worktree/model/effort) | **Live-verified on Orca `1.4.286` (isolated Codex tests)**: schedule & quota-threshold direct stop, real quota window reset (`1%` post-reset rollover), multi-condition hold, completed-task & manual-stop exclusion, and AI-free autonomous auto-resume via authorized `run-use` handle; **pre-launch `agent.launch.before` blocking does not fire for `mode: "structured"` launches (Orca API gap; post-launch stop via reconcile tick works)** |
+| **1. Orchestration Native Chat Worker** (`structworker_*`, local owned) | `OrchestrationExecutionAdapter` | `orca orchestration worker-stop` + `worker-start --retry-of` (**Task Re-Execution**, preserves worktree/model/effort) | **Live-verified on Orca `1.4.286`**: Codex & Z.ai GLM schedule/quota direct stop, real quota window reset (`1%` post-reset rollover), multi-condition hold, completed-task & manual-stop exclusion, cross-provider isolation, and AI-free autonomous auto-resume via authorized `run-use` handle; Antigravity live quota stop verified (Antigravity real reset auto-resume unit/integration verified only); **pre-launch `agent.launch.before` blocking does not fire for `mode: "structured"` launches (Orca API gap; post-launch stop via reconcile tick works)** |
 | **2. Orchestration Terminal Worker** (local owned) | `OrchestrationExecutionAdapter` | Same official `worker-stop` / `worker-start --retry-of` | **Implemented / Mock-verified** |
 | **3. Coordinator Native Chat** | `NativeChatExecutionAdapter` | Read-only visibility (`agents.list`) | **Unsupported (Orca API Gap)** — no private RPC or GUI click workaround |
 | **4. Standalone Native Chat** | `NativeChatExecutionAdapter` | Read-only visibility (`agents.list`) | **Unsupported (Orca API Gap)** |
@@ -188,6 +188,8 @@ Usage Guard strictly separates five execution targets:
 ---
 
 ## 16. Safe Migration from Legacy `orca-usage-guard` Skill
+
+See [docs/MIGRATION_AND_ROLLBACK.md](./docs/MIGRATION_AND_ROLLBACK.md) for the complete Production Run Authority (`authorizedCallersByRun`), Migration, and <1-Minute Rollback guide, and [docs/USER_MANUAL.md](./docs/USER_MANUAL.md) for the full User Manual.
 
 Usage Guard never modifies, stops, or deletes `~/.agents/skills/orca-usage-guard/` or `com.devdoglab.usage-guard.host`.
 

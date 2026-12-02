@@ -10,6 +10,8 @@ import { parseAgyUsageJsonPayload } from '../src/adapters/usage/antigravity.ts';
 import { resolveLaunchIdentity } from '../src/core/identity.ts';
 import { validateScheduleRule } from '../src/core/schedule.ts';
 import type { PolicyEvaluation } from '../src/core/types.ts';
+import { evaluateFreshness } from '../src/core/freshness.ts';
+import { PersistentGuardStore } from '../src/core/store.ts';
 import { resolveStatusBarStateKind } from '../src/ui/status-bar.ts';
 
 const stopPolicy: PolicyEvaluation = {
@@ -372,5 +374,113 @@ describe('Codex Independent Review Regression Tests', () => {
       tx.matchAndConsumeLaunch({ workspaceId: 'wt_1', agent: 'codex', runId: 'run_1', taskId: 'task_1', dispatchId: 'ctx_1' }),
       'resume',
     );
+  });
+
+  it('v0.1.0 Review Regressions: freshness clamp, corrupt storage health, stop-replay & post-journal gate', async () => {
+    // 1. Freshness clamp: staleThresholdMs < freshThresholdMs must mark data stale, never fresh
+    const now = 1_800_000_000_000;
+    const snap = {
+      provider: 'codex',
+      source: 'orca-cli' as const,
+      status: 'ok' as const,
+      readAt: now,
+      sourceUpdatedAt: now - 120_000,
+      serverTimestampAvailable: true,
+      resetDetectionCapability: 'reset_timestamp_advance' as const,
+      accountFingerprint: 'default',
+      windows: [],
+    };
+    const f = evaluateFreshness(snap, now, {
+      freshThresholdMs: 300_000,
+      staleThresholdMs: 60_000,
+      staleSafetyAction: 'warn_and_block_resume',
+    });
+    assert.equal(f.state, 'stale');
+    assert.equal(f.allowAutoResume, false);
+
+    // 2. Store loadWithStatus: distinguishes missing key (healthy) from corrupt schema (unhealthy)
+    const missingStore = new PersistentGuardStore({
+      get: async () => undefined,
+      set: async () => {},
+    });
+    assert.equal((await missingStore.loadWithStatus()).healthy, true);
+
+    const corruptStore = new PersistentGuardStore({
+      get: async () => ({ schemaVersion: 999, broken: true }),
+      set: async () => {},
+    });
+    const corruptRes = await corruptStore.loadWithStatus();
+    assert.equal(corruptRes.healthy, false);
+    assert.equal(corruptRes.state.config.dryRun, true);
+    assert.equal(corruptRes.state.config.autoResume, false);
+
+    // 3. Orchestration stop replay must respect recheckCanMutate gate
+    let stopCalls = 0;
+    const bridge: OrchestrationCliBridge = {
+      async listWorkers() {
+        return [];
+      },
+      async getWorkerLaunchEffort() {
+        return null;
+      },
+      async stopWorker() {
+        stopCalls++;
+        return { state: 'stopped', processAction: 'closed_agent_terminal' };
+      },
+      async startWorkerRetry() {
+        throw new Error('should_not_resume');
+      },
+    };
+    const adapter = new OrchestrationExecutionAdapter(bridge, { dryRun: false, autoResume: true });
+    const replayRes = await adapter.reconcileTick({
+      workers: [
+        {
+          dispatchId: 'ctx_replay',
+          runId: 'run_blocked',
+          taskId: 'task_1',
+          worktreeId: 'wt_1',
+          agent: 'codex',
+          model: 'gpt-6.2-sol',
+          activity: 'unknown',
+          outcome: 'stopped',
+          liveness: 'exited',
+          hostKind: 'local',
+          role: 'worker',
+          owned: true,
+        },
+      ],
+      tracked: new Map([
+        [
+          'ctx_replay',
+          {
+            dispatchId: 'ctx_replay',
+            runId: 'run_blocked',
+            taskId: 'task_1',
+            worktreeId: 'wt_1',
+            agent: 'codex',
+            model: 'gpt-6.2-sol',
+            effort: 'low',
+            stopStartedAt: now - 10_000,
+            stopConfirmedAt: null,
+            stopRequestId: 'req_1',
+            stopError: null,
+            attempts: 0,
+            lastAttemptAt: null,
+            retryFromDispatchId: null,
+            replacementDispatchId: null,
+            resumeRequestId: null,
+            resumeError: null,
+            resumeUncertain: false,
+            resumeFailed: false,
+          },
+        ],
+      ]),
+      policyForWorker: () => clearPolicy,
+      policyForTracked: () => clearPolicy,
+      legacySkillActive: false,
+      recheckCanMutate: async (runId) => runId !== 'run_blocked',
+    });
+    assert.equal(stopCalls, 0);
+    assert.equal(replayRes.events.some((e) => e.kind === 'conflict_blocked'), true);
   });
 });

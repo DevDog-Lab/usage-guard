@@ -230,11 +230,13 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
   const agyUsage = new AntigravityStandaloneAdapter();
   const orchBridge = new OrcaOrchestrationCliBridge();
 
-  let state: PersistedGuardState = await store.load().catch(() => createDefaultPersistedState());
+  const loadedStore = await store.loadWithStatus();
+  let state: PersistedGuardState = loadedStore.state;
+  const storageHealthy = loadedStore.healthy;
   const audit = new AuditLogger({}, state.auditEntries);
   const orchAdapter = new OrchestrationExecutionAdapter(orchBridge, {
-    dryRun: state.config.dryRun,
-    autoResume: state.config.autoResume,
+    dryRun: storageHealthy ? state.config.dryRun : true,
+    autoResume: storageHealthy ? state.config.autoResume : false,
     authorizedCallerForRun: (runId) => state.config.authorizedCallersByRun?.[runId] ?? null,
     transactions,
   });
@@ -252,11 +254,14 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     reason: 'not_checked',
   };
   let lastUsageReadAt = 0;
-  let lastError: string | null = null;
+  let lastError: string | null = storageHealthy
+    ? null
+    : redactSensitiveText(loadedStore.error ?? 'storage_corrupt_fail_safe');
   let lastWallClock = Date.now();
   let lastMonotonic = performance.now();
   let tickInFlight = false;
   let pendingTickRequested = false;
+  let pendingForceRefresh = false;
   let persistChain: Promise<void> = Promise.resolve();
 
   // Synchronous in-memory cache of latest policies for <1ms HookGuard decisions
@@ -420,6 +425,9 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         auditEntries: audit.list(),
         lastReconciledAt: now,
       };
+      if (!storageHealthy) {
+        return;
+      }
       await store.save(state);
     });
     persistChain = write.catch((err) => {
@@ -435,9 +443,16 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       .catch((): Record<string, unknown> => ({}));
     const nextCfg: PersistedUserConfig = {
       ...state.config,
-      dryRun: typeof raw['dryRun'] === 'boolean' ? raw['dryRun'] : state.config.dryRun,
-      autoResume:
-        typeof raw['autoResume'] === 'boolean' ? raw['autoResume'] : state.config.autoResume,
+      dryRun: storageHealthy
+        ? typeof raw['dryRun'] === 'boolean'
+          ? raw['dryRun']
+          : state.config.dryRun
+        : true,
+      autoResume: storageHealthy
+        ? typeof raw['autoResume'] === 'boolean'
+          ? raw['autoResume']
+          : state.config.autoResume
+        : false,
       allowContinuationPrompt:
         typeof raw['allowContinuationPrompt'] === 'boolean'
           ? raw['allowContinuationPrompt']
@@ -559,6 +574,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
   async function runTick(forceUsageRefresh = false): Promise<void> {
     if (tickInFlight) {
       pendingTickRequested = true;
+      if (forceUsageRefresh) pendingForceRefresh = true;
       return;
     }
     tickInFlight = true;
@@ -656,46 +672,57 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         lastError = redactSensitiveText(err instanceof Error ? err.message : 'worker_list_failed');
       }
 
-      if (state.config.enabled && lastError === null) {
+      if (state.config.enabled && storageHealthy && lastError === null) {
         const allowlist = state.config.allowedRunIds ?? [];
-        const scopedWorkers =
-          allowlist.length > 0
-            ? latestWorkers.filter((w) => allowlist.includes(w.runId))
-            : latestWorkers;
-        const trackedMap = new Map<string, TrackedOrchestrationWorker>(
-          Object.entries(state.trackedOrchestration),
-        );
+        const isRunInScope = (runId: string): boolean =>
+          allowlist.length === 0 || allowlist.includes(runId);
+        const scopedWorkers = latestWorkers.filter((w) => isRunInScope(w.runId));
+        const trackedMap = new Map<string, TrackedOrchestrationWorker>();
+        const outOfScopeTracked = new Map<string, TrackedOrchestrationWorker>();
+        for (const [k, v] of Object.entries(state.trackedOrchestration)) {
+          if (isRunInScope(v.runId)) {
+            trackedMap.set(k, v);
+          } else {
+            outOfScopeTracked.set(k, v);
+          }
+        }
+        const mergeTracked = (
+          liveMap: ReadonlyMap<string, TrackedOrchestrationWorker>,
+        ): Record<string, TrackedOrchestrationWorker> => {
+          const nextObj: Record<string, TrackedOrchestrationWorker> = {};
+          for (const [k, v] of outOfScopeTracked) nextObj[k] = v;
+          for (const [k, v] of liveMap) nextObj[k] = v;
+          return nextObj;
+        };
         const orchResult = await orchAdapter.reconcileTick({
           workers: scopedWorkers,
           tracked: trackedMap,
           policyForWorker: (w) => {
             const id = inferOrchestrationWorkerIdentity(w.agent, w.model);
-            return evaluateProviderPolicy(id.provider, id.harness, w.dispatchId, id, nowWall);
+            return evaluateProviderPolicy(id.provider, id.harness, w.dispatchId, id, Date.now());
           },
           policyForTracked: (rec) => {
             const id = inferOrchestrationWorkerIdentity(rec.agent, rec.model);
-            return evaluateProviderPolicy(id.provider, id.harness, rec.dispatchId, id, nowWall);
+            return evaluateProviderPolicy(id.provider, id.harness, rec.dispatchId, id, Date.now());
           },
           legacySkillActive: latestLegacyConflict.active,
           onStateChange: async (liveMap) => {
-            const nextObj: Record<string, TrackedOrchestrationWorker> = {};
-            for (const [k, v] of liveMap) nextObj[k] = v;
-            state = { ...state, trackedOrchestration: nextObj };
+            state = { ...state, trackedOrchestration: mergeTracked(liveMap) };
             await persistState(Date.now());
           },
-          recheckCanMutate: async () => {
-            if (!state.config.enabled || state.config.dryRun) return false;
+          recheckCanMutate: async (runId?: string) => {
+            if (!storageHealthy || !state.config.enabled || state.config.dryRun) return false;
+            const currentAllowlist = state.config.allowedRunIds ?? [];
+            if (runId && currentAllowlist.length > 0 && !currentAllowlist.includes(runId)) {
+              return false;
+            }
             const freshConflict = await checkLegacySkillConflict({ now: Date.now() });
             latestLegacyConflict = freshConflict;
             return !freshConflict.active;
           },
         });
 
-        const nextTrackedObj: Record<string, TrackedOrchestrationWorker> = {};
-        for (const [k, v] of orchResult.nextTracked) {
-          nextTrackedObj[k] = v;
-        }
-        state = { ...state, trackedOrchestration: nextTrackedObj };
+        state = { ...state, trackedOrchestration: mergeTracked(orchResult.nextTracked) };
 
         for (const ev of orchResult.events) {
           audit.record({
@@ -756,8 +783,10 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     } finally {
       tickInFlight = false;
       if (pendingTickRequested) {
+        const nextForce = pendingForceRefresh;
         pendingTickRequested = false;
-        void runTick(false);
+        pendingForceRefresh = false;
+        void runTick(nextForce);
       }
     }
   }
@@ -809,6 +838,21 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
           }
           if (typeof patch.statusBarMode === 'string') {
             await orca.settings.set('statusBarMode', patch.statusBarMode).catch(() => {});
+          }
+          if (typeof patch.readIntervalSeconds === 'number') {
+            await orca.settings.set('readIntervalSeconds', patch.readIntervalSeconds).catch(() => {});
+          }
+          if (patch.freshness) {
+            if (typeof patch.freshness.staleThresholdMs === 'number') {
+              await orca.settings
+                .set('staleThresholdMinutes', Math.max(1, Math.round(patch.freshness.staleThresholdMs / 60_000)))
+                .catch(() => {});
+            }
+            if (typeof patch.freshness.staleSafetyAction === 'string') {
+              await orca.settings
+                .set('staleSafetyAction', patch.freshness.staleSafetyAction)
+                .catch(() => {});
+            }
           }
         }
         orchAdapter.updateOptions({
