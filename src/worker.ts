@@ -10,7 +10,9 @@
  * - Panel <-> Worker RPC handlers (`dashboard.get`, `config.patch`, `schedule.*`, `quota.*`, `override.*`, `manual.*`, `audit.clear`, `refresh.now`)
  * - 11-state EN/JA StatusBarPresenter
  */
+import { execFile } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
+import { promisify } from 'node:util';
 import { HookGuard } from './adapters/execution/hook-guard.ts';
 import {
   checkLegacySkillConflict,
@@ -25,6 +27,7 @@ import {
 } from './adapters/execution/orchestration.ts';
 import {
   AntigravityStandaloneAdapter,
+  DEFAULT_ORCA_BIN,
   OrcaCliUsageAdapter,
 } from './adapters/usage/runners.ts';
 import { AGENT_CAPABILITY_MATRIX } from './adapters/usage/types.ts';
@@ -95,8 +98,33 @@ interface MinimalOrcaWorkerApi {
   log(message: string): void;
 }
 
+const execFileAsync = promisify(execFile);
+
 let activeTimer: ReturnType<typeof setInterval> | null = null;
 const disposables: Array<{ dispose(): void }> = [];
+
+async function resolveOwnPluginKey(): Promise<string> {
+  try {
+    const { stdout } = await execFileAsync(
+      DEFAULT_ORCA_BIN,
+      ['plugin', 'list', '--environment', 'local', '--json'],
+      { timeout: 5_000, maxBuffer: 2 * 1024 * 1024 },
+    );
+    const parsed = JSON.parse(stdout) as {
+      result?: { plugins?: Array<{ key?: string; id?: string; status?: string }> };
+    };
+    const plugins = parsed?.result?.plugins ?? [];
+    const running = plugins.find(
+      (p) =>
+        (p.id === 'usage-guard' || p.key?.endsWith('.usage-guard')) &&
+        (p.status === 'running' || p.status === 'idle'),
+    );
+    if (running?.key) return running.key;
+  } catch {
+    // Fall back to local dev key
+  }
+  return 'local.usage-guard';
+}
 
 /**
  * Infers a SessionIdentity for an orchestration worker without conflating
@@ -716,8 +744,19 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
   if (orca.commands) {
     disposables.push(
       orca.commands.register('open-panel', async () => {
-        await orca.host.call('commands.run', { action: 'sidebar.right.toggle' }).catch(() => {});
-        return { opened: true };
+        const pluginKey = await resolveOwnPluginKey();
+        try {
+          await execFileAsync(
+            DEFAULT_ORCA_BIN,
+            ['plugin', 'open', pluginKey, '--panel', 'usage-guard', '--environment', 'local', '--json'],
+            { timeout: 10_000 },
+          );
+          return { opened: true, pluginKey, panelId: 'usage-guard' };
+        } catch (err) {
+          const msg = redactSensitiveText(err instanceof Error ? err.message : 'open_panel_failed');
+          orca.log(`Failed to open panel (${pluginKey}): ${msg}`);
+          return { opened: false, error: msg };
+        }
       }),
     );
   }
