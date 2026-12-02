@@ -7,6 +7,10 @@ import {
 } from '../src/adapters/execution/orchestration.ts';
 import { buildWorkerStartRetryArgs } from '../src/adapters/execution/orchestration-cli.ts';
 import { parseAgyUsageJsonPayload } from '../src/adapters/usage/antigravity.ts';
+import {
+  parseCodexDirectUsage,
+  parseZaiDirectUsage,
+} from '../src/adapters/usage/direct-providers.ts';
 import { resolveLaunchIdentity } from '../src/core/identity.ts';
 import { validateScheduleRule } from '../src/core/schedule.ts';
 import type { PolicyEvaluation } from '../src/core/types.ts';
@@ -482,5 +486,159 @@ describe('Codex Independent Review Regression Tests', () => {
     });
     assert.equal(stopCalls, 0);
     assert.equal(replayRes.events.some((e) => e.kind === 'conflict_blocked'), true);
+  });
+
+  it('24/7 Direct Usage Parsers & Auto-Bind Vacant Run / Coordinator Wake', async () => {
+    const now = 1_800_000_000_000;
+    // 1. Codex direct API parser
+    const codexSnap = parseCodexDirectUsage(
+      {
+        rate_limit: {
+          primary_window: { used_percent: 2, limit_window_seconds: 18000, reset_at: 1796268759 },
+          secondary_window: { used_percent: 26, limit_window_seconds: 604800, reset_at: 1796791580 },
+        },
+      },
+      now,
+    );
+    assert.ok(codexSnap);
+    assert.equal(codexSnap.source, 'codex-direct-api');
+    assert.equal(codexSnap.windows.find((w) => w.quotaKey === 'codex:default:session')?.usedPercent, 2);
+    assert.equal(codexSnap.windows.find((w) => w.quotaKey === 'codex:default:weekly')?.usedPercent, 26);
+
+    // 2. Z.ai GLM direct API parser
+    const zaiSnap = parseZaiDirectUsage(
+      {
+        code: 200,
+        data: {
+          limits: [
+            { type: 'TOKENS_LIMIT', number: 5, percentage: 47, nextResetTime: 1796262338867 },
+            { type: 'TIME_LIMIT', usage: 4000, currentValue: 357, percentage: 8, nextResetTime: 1798180404983 },
+          ],
+        },
+      },
+      now,
+    );
+    assert.ok(zaiSnap);
+    assert.equal(zaiSnap.source, 'zai-direct-api');
+    assert.equal(zaiSnap.windows.find((w) => w.quotaKey === 'zai-glm:default:session')?.usedPercent, 47);
+
+    // 3. Auto-bind vacant Run on auto-resume
+    let provisionedRun: string | null = null;
+    let usedCaller: string | null = null;
+    const bridgeVacant: OrchestrationCliBridge = {
+      async listWorkers() {
+        return [];
+      },
+      async getWorkerLaunchEffort() {
+        return null;
+      },
+      async getTaskStatus() {
+        return 'dispatched';
+      },
+      async getRunAuthority() {
+        return { status: 'active', coordinatorHandle: null, worktreeExists: true };
+      },
+      async stopWorker() {
+        return { state: 'stopped', processAction: 'closed_agent_terminal' };
+      },
+      async startWorkerRetry(p) {
+        usedCaller = p.callerHandle ?? null;
+        return { dispatchId: 'ctx_auto_resumed' };
+      },
+    };
+    const adapterVacant = new OrchestrationExecutionAdapter(bridgeVacant, {
+      dryRun: false,
+      autoResume: true,
+      provisionVacantRunCaller: async (runId) => {
+        provisionedRun = runId;
+        return 'term_auto_1';
+      },
+    });
+    const resVacant = await adapterVacant.reconcileTick({
+      workers: [],
+      tracked: new Map([
+        [
+          'ctx_old',
+          {
+            dispatchId: 'ctx_old',
+            runId: 'run_vacant_1',
+            taskId: 'task_1',
+            worktreeId: 'wt_1',
+            agent: 'claude',
+            model: 'glm-5.4[1m]',
+            effort: 'max',
+            stopStartedAt: now - 60_000,
+            stopConfirmedAt: now - 50_000,
+            stopRequestId: 'req_s1',
+            stopError: null,
+            attempts: 0,
+            lastAttemptAt: null,
+            retryFromDispatchId: null,
+            replacementDispatchId: null,
+            resumeRequestId: null,
+            resumeError: null,
+            resumeUncertain: false,
+            resumeFailed: false,
+          },
+        ],
+      ]),
+      policyForWorker: () => clearPolicy,
+      policyForTracked: () => clearPolicy,
+      legacySkillActive: false,
+    });
+    assert.equal(provisionedRun, 'run_vacant_1');
+    assert.equal(usedCaller, 'term_auto_1');
+    assert.equal(resVacant.events.some((e) => e.kind === 'resume_requested'), true);
+
+    // 4. Active AI coordinator present -> wakeRunCoordinator called ONCE, never usurped
+    let wakeCalls = 0;
+    const bridgeActiveCoord: OrchestrationCliBridge = {
+      ...bridgeVacant,
+      async getRunAuthority() {
+        return { status: 'active', coordinatorHandle: 'chat_coord_1', worktreeExists: true };
+      },
+      async wakeRunCoordinator() {
+        wakeCalls++;
+        return true;
+      },
+    };
+    const adapterCoord = new OrchestrationExecutionAdapter(bridgeActiveCoord, {
+      dryRun: false,
+      autoResume: true,
+    });
+    const resCoord = await adapterCoord.reconcileTick({
+      workers: [],
+      tracked: new Map([
+        [
+          'ctx_old2',
+          {
+            dispatchId: 'ctx_old2',
+            runId: 'run_coord_1',
+            taskId: 'task_2',
+            worktreeId: 'wt_2',
+            agent: 'codex',
+            model: 'gpt-6.2-sol',
+            effort: 'low',
+            stopStartedAt: now - 60_000,
+            stopConfirmedAt: now - 50_000,
+            stopRequestId: 'req_s2',
+            stopError: null,
+            attempts: 0,
+            lastAttemptAt: null,
+            retryFromDispatchId: null,
+            replacementDispatchId: null,
+            resumeRequestId: null,
+            resumeError: null,
+            resumeUncertain: false,
+            resumeFailed: false,
+          },
+        ],
+      ]),
+      policyForWorker: () => clearPolicy,
+      policyForTracked: () => clearPolicy,
+      legacySkillActive: false,
+    });
+    assert.equal(wakeCalls, 1);
+    assert.equal(resCoord.nextTracked.get('ctx_old2')?.holdReason, 'coordinator_woken');
   });
 });

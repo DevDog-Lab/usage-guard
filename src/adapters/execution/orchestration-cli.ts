@@ -239,6 +239,66 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
     };
   }
 
+  /**
+   * Creates a lightweight monitoring terminal in `worktreeId` and binds it to `runId`
+   * via `orca orchestration run-use`. Only called for vacant Runs (`coordinator_handle === null`)
+   * or explicit user 1-click binding in the UI.
+   */
+  async provisionAndBindVacantRun(runId: string, worktreeId: string): Promise<string | null> {
+    const termRes = await this.runJson([
+      'terminal',
+      'create',
+      '--environment',
+      'local',
+      '--worktree',
+      `id:${worktreeId}`,
+      '--json',
+    ]);
+    const termObj = isRecord(termRes['terminal']) ? termRes['terminal'] : termRes;
+    const handle = asStringOrNull(termObj['handle']) ?? asStringOrNull(termObj['terminalId']);
+    if (!handle) return null;
+
+    await this.runJson([
+      'orchestration',
+      'run-use',
+      '--environment',
+      'local',
+      '--id',
+      runId,
+      '--from',
+      handle,
+      '--json',
+    ]);
+    return handle;
+  }
+
+  /**
+   * Wakes an active Run coordinator after quota reset via official `orca orchestration send`
+   * without usurping coordinator authority.
+   */
+  async wakeRunCoordinator(runId: string, subject: string, body: string): Promise<boolean> {
+    try {
+      await this.runJson([
+        'orchestration',
+        'send',
+        '--environment',
+        'local',
+        '--to',
+        `run:${runId}`,
+        '--type',
+        'handoff',
+        '--subject',
+        subject,
+        '--body',
+        body,
+        '--json',
+      ]);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
   async stopWorker(
     dispatchId: string,
     retryRequestId: string | null,

@@ -76,6 +76,8 @@ export interface OrchestrationCliBridge {
   getTaskStatus?(runId: string, taskId: string): Promise<string | null>;
   /** Reads Run status & coordinator_handle before resuming to enforce Orca authority rules. */
   getRunAuthority?(runId: string, worktreeId: string | null): Promise<RunAuthorityInfo>;
+  /** Wakes an active Run coordinator after quota reset via official `orca orchestration send`. */
+  wakeRunCoordinator?(runId: string, subject: string, body: string): Promise<boolean>;
   stopWorker(dispatchId: string, retryRequestId: string | null): Promise<OrchestrationStopReceipt>;
   startWorkerRetry(params: {
     readonly runId: string;
@@ -97,9 +99,16 @@ export interface OrchestrationAdapterOptions {
   readonly retryGapMs?: number;
   /**
    * Optional user-approved caller handle owned by Usage Guard for a specific Run.
-   * Usage Guard NEVER creates monitoring terminals or usurps existing coordinators without approval.
    */
   readonly authorizedCallerForRun?: (runId: string) => string | null;
+  /**
+   * Optional auto-provisioner for vacant Runs (`coordinator_handle === null`) when
+   * `autoBindVacantRuns` is enabled. Never called when an existing coordinator is present.
+   */
+  readonly provisionVacantRunCaller?: (
+    runId: string,
+    worktreeId: string,
+  ) => Promise<string | null>;
   /**
    * Optional self-origin transaction registry so Usage Guard's own `worker-start --retry-of`
    * is distinguished from an unauthorized Coordinator AI relaunch in `agent.launch.before`.
@@ -501,6 +510,23 @@ export class OrchestrationExecutionAdapter {
           }
           if (auth.coordinatorHandle && auth.coordinatorHandle !== callerHandle) {
             // NEVER replace or usurp an existing coordinator!
+            // Instead, wake the coordinator ONCE via official `orchestration send` so it can resume the stopped worker.
+            if (this.bridge.wakeRunCoordinator && record.holdReason !== 'coordinator_woken') {
+              const woken = await this.bridge.wakeRunCoordinator(
+                record.runId,
+                'Usage Guard: Quota reset — resume stopped worker',
+                `Quota/schedule stop cleared for dispatch ${record.dispatchId} (task ${record.taskId}). Please resume this task with worker-start --retry-of ${record.dispatchId}.`,
+              );
+              if (woken) {
+                nextTracked.set(dispatchId, { ...record, holdReason: 'coordinator_woken' });
+                events.push({
+                  kind: 'resume_held',
+                  dispatchId,
+                  detail: `Notified active coordinator of Run ${record.runId} to resume ${record.taskId}`,
+                });
+                continue;
+              }
+            }
             nextTracked.set(dispatchId, { ...record, holdReason: 'authority_coordinator_present' });
             events.push({
               kind: 'resume_held',
@@ -510,14 +536,25 @@ export class OrchestrationExecutionAdapter {
             continue;
           }
           if (!auth.coordinatorHandle && !callerHandle) {
-            // NEVER create a monitoring terminal or bind coordinator without explicit user approval!
-            nextTracked.set(dispatchId, { ...record, holdReason: 'authority_missing_vacant_run' });
-            events.push({
-              kind: 'resume_held',
-              dispatchId,
-              detail: `Run ${record.runId} has no authorized Usage Guard caller handle; holding resume`,
-            });
-            continue;
+            // Vacant Run (`coordinator_handle === null`): auto-provision monitoring terminal if enabled
+            if (this.options.provisionVacantRunCaller && record.worktreeId) {
+              const provisioned = await this.options.provisionVacantRunCaller(
+                record.runId,
+                record.worktreeId,
+              );
+              if (provisioned) {
+                callerHandle = provisioned;
+              }
+            }
+            if (!callerHandle) {
+              nextTracked.set(dispatchId, { ...record, holdReason: 'authority_missing_vacant_run' });
+              events.push({
+                kind: 'resume_held',
+                dispatchId,
+                detail: `Run ${record.runId} has no authorized Usage Guard caller handle; holding resume`,
+              });
+              continue;
+            }
           }
         } catch (err) {
           const msg = redactSensitiveText(err instanceof Error ? err.message : 'orca_unreachable');

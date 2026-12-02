@@ -26,6 +26,10 @@ import {
   type TrackedOrchestrationWorker,
 } from './adapters/execution/orchestration.ts';
 import {
+  fetchCodexDirectUsage,
+  fetchZaiDirectUsage,
+} from './adapters/usage/direct-providers.ts';
+import {
   AntigravityStandaloneAdapter,
   DEFAULT_ORCA_BIN,
   OrcaCliUsageAdapter,
@@ -238,6 +242,36 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     dryRun: storageHealthy ? state.config.dryRun : true,
     autoResume: storageHealthy ? state.config.autoResume : false,
     authorizedCallerForRun: (runId) => state.config.authorizedCallersByRun?.[runId] ?? null,
+    provisionVacantRunCaller: async (runId, worktreeId) => {
+      if (state.config.autoBindVacantRuns === false) return null;
+      try {
+        const handle = await orchBridge.provisionAndBindVacantRun(runId, worktreeId);
+        if (!handle) return null;
+        state = {
+          ...state,
+          config: {
+            ...state.config,
+            authorizedCallersByRun: {
+              ...(state.config.authorizedCallersByRun ?? {}),
+              [runId]: handle,
+            },
+          },
+        };
+        audit.record({
+          eventKind: 'reconcile',
+          targetRef: runId,
+          reasonCodes: ['auto_bound_vacant_run'],
+          outcome: `Auto-bound monitoring terminal ${handle} to vacant Run ${runId} for 24/7 auto-resume`,
+          dryRun: state.config.dryRun,
+        });
+        await persistState(Date.now());
+        return handle;
+      } catch (err) {
+        const msg = redactSensitiveText(err instanceof Error ? err.message : 'auto_bind_failed');
+        orca.log(`Auto-bind vacant Run ${runId} failed: ${msg}`);
+        return null;
+      }
+    },
     transactions,
   });
 
@@ -608,7 +642,28 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
           orcaUsage.readSnapshots(nowWall),
           agyUsage.readSnapshots(nowWall),
         ]);
-        latestSnapshots = [...orcaSnaps, ...agySnaps];
+        const DIRECT_FALLBACK_AGE_MS = 120_000;
+        const needsDirectRefresh = (providerId: string): boolean => {
+          const s = orcaSnaps.find((x) => x.provider === providerId);
+          if (!s || s.status !== 'ok' || s.sourceUpdatedAt === null) return true;
+          return nowWall - s.sourceUpdatedAt > DIRECT_FALLBACK_AGE_MS;
+        };
+        const [directCodex, directZai] = await Promise.all([
+          needsDirectRefresh('codex') ? fetchCodexDirectUsage({ now: nowWall }) : Promise.resolve(null),
+          needsDirectRefresh('zai-glm') ? fetchZaiDirectUsage({ now: nowWall }) : Promise.resolve(null),
+        ]);
+        const mergedOrca = orcaSnaps.map((s) => {
+          if (s.provider === 'codex' && directCodex) return directCodex;
+          if (s.provider === 'zai-glm' && directZai) return directZai;
+          return s;
+        });
+        if (directCodex && !mergedOrca.some((s) => s.provider === 'codex')) {
+          mergedOrca.push(directCodex);
+        }
+        if (directZai && !mergedOrca.some((s) => s.provider === 'zai-glm')) {
+          mergedOrca.push(directZai);
+        }
+        latestSnapshots = [...mergedOrca, ...agySnaps];
         lastUsageReadAt = nowWall;
       }
 
@@ -993,6 +1048,62 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
           const next = { ...state.quotaLatches };
           delete next[quotaKey];
           state = { ...state, quotaLatches: next };
+          await persistState(Date.now());
+          await runTick(false);
+        }
+        return buildDashboard(Date.now());
+      }),
+      orca.panels.handle('run.bindAuthority', async (input) => {
+        const req = (input && typeof input === 'object' ? input : {}) as {
+          runId?: string;
+          worktreeId?: string;
+        };
+        const runId = typeof req.runId === 'string' ? req.runId : '';
+        const worktreeId = typeof req.worktreeId === 'string' ? req.worktreeId : '';
+        if (!runId || !worktreeId) {
+          throw new Error('runId and worktreeId are required');
+        }
+        const auth = await orchBridge.getRunAuthority(runId, worktreeId);
+        if (auth.coordinatorHandle && auth.coordinatorHandle !== state.config.authorizedCallersByRun?.[runId]) {
+          throw new Error(`Run ${runId} already has an active coordinator (${auth.coordinatorHandle})`);
+        }
+        const handle = await orchBridge.provisionAndBindVacantRun(runId, worktreeId);
+        if (!handle) {
+          throw new Error('Failed to create/bind monitoring terminal');
+        }
+        state = {
+          ...state,
+          config: {
+            ...state.config,
+            authorizedCallersByRun: {
+              ...(state.config.authorizedCallersByRun ?? {}),
+              [runId]: handle,
+            },
+          },
+        };
+        audit.record({
+          eventKind: 'reconcile',
+          targetRef: runId,
+          reasonCodes: ['manual_bound_run_authority'],
+          outcome: `Bound monitoring terminal ${handle} to Run ${runId}`,
+          dryRun: state.config.dryRun,
+        });
+        await persistState(Date.now());
+        await runTick(false);
+        return buildDashboard(Date.now());
+      }),
+      orca.panels.handle('run.unbindAuthority', async (input) => {
+        const runId =
+          typeof input === 'string'
+            ? input
+            : String((input as { runId?: string })?.runId ?? '');
+        if (runId && state.config.authorizedCallersByRun?.[runId]) {
+          const next = { ...state.config.authorizedCallersByRun };
+          delete next[runId];
+          state = {
+            ...state,
+            config: { ...state.config, authorizedCallersByRun: next },
+          };
           await persistState(Date.now());
           await runTick(false);
         }

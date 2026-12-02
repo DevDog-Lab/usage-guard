@@ -37,6 +37,13 @@ export interface PersistedUserConfig {
   /** Explicit user-approved Usage Guard caller handles keyed by runId (empty by default). */
   readonly authorizedCallersByRun?: Record<string, string>;
   /**
+   * When true (default), if a Run has `coordinator_handle === null` (vacant) and needs
+   * auto-resume after quota reset, Usage Guard automatically creates a lightweight monitoring
+   * terminal, binds it via `run-use`, and persists it to `authorizedCallersByRun`.
+   * Active AI coordinators are NEVER usurped.
+   */
+  readonly autoBindVacantRuns?: boolean;
+  /**
    * Optional allowlist restricting live orchestration control exclusively to specific Run IDs
    * (e.g., an isolated disposable test Run). Empty/undefined allows all Runs.
    */
@@ -104,6 +111,9 @@ export function createDefaultConfig(): PersistedUserConfig {
       },
     ],
     scheduleRules: [],
+    authorizedCallersByRun: {},
+    autoBindVacantRuns: true,
+    allowedRunIds: [],
   };
 }
 
@@ -191,6 +201,8 @@ export function hydratePersistedState(raw: unknown): PersistedGuardState {
     authorizedCallersByRun: isRecord(rawCfg['authorizedCallersByRun'])
       ? (rawCfg['authorizedCallersByRun'] as Record<string, string>)
       : {},
+    autoBindVacantRuns:
+      typeof rawCfg['autoBindVacantRuns'] === 'boolean' ? rawCfg['autoBindVacantRuns'] : true,
     allowedRunIds: Array.isArray(rawCfg['allowedRunIds'])
       ? rawCfg['allowedRunIds'].filter((x): x is string => typeof x === 'string')
       : [],
