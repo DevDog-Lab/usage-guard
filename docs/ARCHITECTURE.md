@@ -44,10 +44,13 @@ flowchart TB
     Policy["PolicyEvaluator\n(combines schedule + quotas + freshness + overrides)"]
   end
 
-  subgraph ExecLayer["4. Execution Control Layer"]
+  subgraph ExecLayer["4. Execution Control Layer (3 Independent Adapters)"]
     TxReg["ControlTransactionRegistry\n(in-memory self-hook exemption tokens)"]
     Hooks["Preventive HookGuard\n(agent.launch.before, agent.prompt.before, terminal.send, agent.tool.before)"]
-    ExecCtrl["ExecutionController\n(Interrupt / Session Restore / Opt-in Continue)"]
+    OrchAdapter["OrchestrationExecutionAdapter (Priority 1)\n(worker-stop / worker-start --retry-of\nNative Chat & Terminal Workers)"]
+    ChatAdapter["NativeChatExecutionAdapter (Priority 2)\n(Read-only visibility for Coordinator &\nStandalone Chat; future Host API)"]
+    TermAdapter["TerminalExecutionAdapter (Priority 3)\n(orca terminal send --interrupt / agent.resume)"]
+    ConflictGuard["LegacySkillConflictGuard\n(read-only heartbeat check of\ncom.devdoglab.usage-guard.host)"]
     Ledger["SessionLedger & Reconciler\n(storage:own, sleep/restart recovery)"]
   end
 
@@ -71,22 +74,28 @@ flowchart TB
   Overrides --> Policy
 
   Policy --> Hooks
-  Policy --> ExecCtrl
+  Policy --> OrchAdapter
+  Policy --> ChatAdapter
+  Policy --> TermAdapter
+  ConflictGuard --> OrchAdapter
   TxReg --> Hooks
-  ExecCtrl --> TxReg
-  ExecCtrl --> Ledger
+  TermAdapter --> TxReg
+  OrchAdapter --> Ledger
+  ChatAdapter --> Ledger
+  TermAdapter --> Ledger
   Ledger --> Reconciler["Reconciler"]
   Reconciler --> Policy
 
   Worker --> UsageLayer
   Worker --> IdentityLayer
   Worker --> Policy
-  Worker --> ExecCtrl
+  Worker --> OrchAdapter
   Worker --> StatusBar
   Worker --> Panel
   I18n --> StatusBar
   I18n --> Panel
-  ExecCtrl --> Audit
+  OrchAdapter --> Audit
+  TermAdapter --> Audit
   Hooks --> Audit
 ```
 
@@ -140,12 +149,14 @@ Usage Guard strictly separates two independent clocks:
 
 Usage Guard formally supports Antigravity usage monitoring **independently** without waiting for Orca built-in support and **without requiring `DevDog-Lab/ANTIGRAVITY_USAGE_PLUGIN` to be installed**.
 
-### 4.1 Ingestion Modes & Coexistence
+### 4.1 Dual Official Ingestion Paths (Idle/Paused 0% Detection Solved)
 
-| Mode | Data Path | Coexistence with `ANTIGRAVITY_USAGE_PLUGIN` |
-| --- | --- | --- |
-| **Standalone Mode (Default)** | Usage Guard's own receiver (`bin/antigravity-statusline-receiver.mjs`) registered in `~/.gemini/antigravity-cli/settings.json` (`statusLine.command`), writing atomically (`0700`/`0600`) to `~/.local/share/usage-guard/antigravity/quota.json`. | **Non-conflicting:** The receiver chains any pre-existing `statusLine.command` (forwarding `stdin` verbatim, preserving `stdout`/`stderr`/exit code), including `ANTIGRAVITY_USAGE_PLUGIN`'s `receive.mjs`. Backup is stored separately at `~/.gemini/antigravity-cli/usage-guard-statusline-backup.json`. |
-| **Passive Shared-Snapshot Mode (Optional)** | Read-only watch/poll of an existing snapshot file (e.g., `~/.local/share/antigravity-usage/quota.json`) if the user already installed `ANTIGRAVITY_USAGE_PLUGIN` and prefers not to modify `settings.json` again. | **Zero config touch:** Usage Guard never writes to `~/.local/share/antigravity-usage/`. |
+| Path | Mechanism | Works While Paused / Idle? | Coexistence with `ANTIGRAVITY_USAGE_PLUGIN` |
+| --- | --- | --- | --- |
+| **Primary: Active Pull (`agy usage --json`)** | Executes official `agy usage --json` directly from the `trusted-worker` (`execFile`, zero shell). **Live-verified on macOS:** returns `command.data.groups[].buckets[]` (`gemini-5h`, `gemini-weekly`, `3p-5h`, `3p-weekly`) with `num_turns: 0` and `total_tokens: 0` (zero LLM quota consumption). | **Yes** — detects fresh `0%` resets even when all Antigravity agents are stopped or idle, without requiring Python PTY `/usage` scraping. | **Zero config touch:** does not touch `settings.json` or `~/.local/share/antigravity-usage/`. |
+| **Secondary: Passive Push (Official Status Line)** | Usage Guard's standalone receiver (`bin/antigravity-statusline-receiver.mjs`) writing atomically (`0700`/`0600`) to `~/.local/share/usage-guard/antigravity/quota.json`, optionally chaining any existing `statusLine.command`. | Only when interactive `agy` emits updates | **Non-conflicting:** forwards `stdin` verbatim, preserves `stdout`/`stderr`/exit code, uses separate backup (`usage-guard-statusline-backup.json`) and env var (`USAGE_GUARD_AGY_REFRESH_DIR`). |
+
+> **Epoch-Zero Reset Normalization:** When an Antigravity bucket is at `100%` remaining (`0%` used), `agy usage --json` reports `"reset_time": "1970-01-01T00:00:00Z"`. The adapter explicitly normalizes `reset_time <= 0` (`1970-01-01T00:00:00Z`) to `resetsAt: null`.
 
 ### 4.2 Normalization & Safety Semantics
 
@@ -223,9 +234,41 @@ All policy modules live under `src/core/` with **zero Node I/O, zero Orca runtim
 
 ---
 
-## 7. Execution Control, Self-Hook Exemption & State Machine
+## 7. Execution Control Architecture (3 Independent Adapters & 5 Target Classes)
 
-### 7.1 Strict Separation of Interrupt, Restore, and Continue
+Because the user conducts development primarily in **Orca's Native Chat UI**, execution control prioritizes **Orchestration-managed Native Chat & Terminal Workers** first, clearly distinguishes all five target classes, and separates **Task Re-Execution** (`worker-stop` / `worker-start --retry-of`) from **In-Place Session Interruption / Continuation**:
+
+### 7.1 Five Target Classes & Three Independent Execution Adapters
+
+| Target Class | Execution Adapter | Official Control Mechanism | Operation Semantics | Current Status |
+| --- | --- | --- | --- | --- |
+| **1. Orchestration Native Chat Worker** (`kind: "chat"` / `structworker_*` owned by Run) | `OrchestrationExecutionAdapter` | `orca orchestration worker-stop` + `worker-start --retry-of` | **Direct Stop + Task Re-Execution** (preserves worktree, model, effort; follows user's Chat/CLI setting automatically) | **Priority 1 — Live-verified stop** (TOKUZO `ctx_6122780f1339`: `stopped` / `exited`) |
+| **2. Orchestration Terminal Worker** (`kind: "terminal"` owned by Run) | `OrchestrationExecutionAdapter` | `orca orchestration worker-stop` + `worker-start --retry-of` | **Direct Stop + Task Re-Execution** | **Priority 1 — Supported** |
+| **3. Coordinator Native Chat** (司令塔) | `NativeChatExecutionAdapter` | Read-only visibility (`agents.list` / `orca agent list --json`) | In-place interrupt/continue **unavailable** in Orca `1.4.286` API (`useNativeChatInteractiveSend().cancel` is renderer-only; no private RPC or unapproved GUI click) | **Priority 2 — Read-only / Orca API Gap** |
+| **4. Standalone Native Chat** (独立 Chat) | `NativeChatExecutionAdapter` | Read-only visibility (`agents.list` / `orca agent list --json`) | Same as above; warns about potential overlap with Orca's built-in *"Continue chats automatically when a usage limit resets"* | **Priority 2 — Read-only / Orca API Gap** |
+| **5. Standalone Terminal Session** | `TerminalExecutionAdapter` | `orca terminal send --interrupt`, `agent.resume`, opt-in continuation | **In-Place Interrupt / Session Restore / Opt-in Continue** | **Priority 3 — Deferred live verification** (mock-verified) |
+
+### 7.2 `OrchestrationExecutionAdapter` Safety Engineering (Inherited from `orca-usage-guard`)
+
+1. **Strict Custody Filter (`canStopWorker`):** Only stops workers satisfying `owned === true && host === 'local' && liveness === 'live' && outcome === 'in_progress' && role === 'worker' && (tracked || activity in ['working', 'starting'])`. Never touches remote workers, coordinators, or unsupervised terminals.
+2. **Launch Option Preservation:** Before stopping, reads `orca orchestration worker-show --full --json` to capture `startOptions.launch.effective.effort` alongside `task`, `worktree`, `agent`, and `model`.
+3. **Receipt Confirmation:** Marks `stopConfirmed` ONLY when `worker-stop` returns `state === 'stopped'` AND `processAction === 'closed_agent_terminal'`.
+4. **Idempotent Request Reconciliation (`orchestrationRequestId`):** Persists `stopRequestId` / `resumeRequestId` from `error.data.orchestrationRequestId` and replays with `--retry-request <id>` so ambiguous timeouts never double-stop or double-start.
+5. **Uncertain Resume Fence:** If `worker-start` times out without an `orchestrationRequestId`, sets `resumeUncertain = true` and halts automatic retries until operator inspection.
+6. **Two-Phase Resume Confirmation & Duplicate Task Guard:** Before invoking `worker-start --retry-of`, verifies no other `in_progress` worker exists for the same `taskId`. Separates *resume requested* (`replacementDispatchId` recorded) from *replacement confirmed running* (`activity === 'working' || outcome === 'succeeded'`). If replacement exits with `failed`, updates `retryFrom = replacement` subject to `maxAttempts` and `retryGapMs`; if `stopped`/`cancelled`, drops tracking to respect manual stop.
+
+### 7.3 Legacy Skill Coexistence & Conflict Guard (`com.devdoglab.usage-guard.host`)
+
+Usage Guard is completely independent of `~/.agents/skills/orca-usage-guard/` and **never modifies, stops, or deletes** the legacy skill's code, LaunchAgent plist, or state files.
+
+- **Read-Only Conflict Detection:** On each tick (and before any live `OrchestrationExecutionAdapter` mutation), `LegacySkillConflictGuard` reads `~/Library/Application Support/devdoglab/usage-guard/_host/state.json` (read-only).
+- **Automatic Safety Fence:** If the legacy LaunchAgent's `heartbeat` is recent (`< 150s` old), Usage Guard flags `legacySkillActive = true` and **automatically blocks live orchestration stop/start mutations** (falling back to read-only monitoring / dry-run) with a clear status bar warning so both controllers can never race on the same worker.
+- **Safe Migration Procedure (User-Executed):**
+  1. Verify Usage Guard in `dryRun: true` mode alongside the legacy LaunchAgent.
+  2. When ready to cut over, the user waits until no `tracked` dispatches remain pending in the legacy skill, then unloads `com.devdoglab.usage-guard.host` via `launchctl bootout`.
+  3. Once `LegacySkillConflictGuard` confirms the legacy heartbeat is inactive, the user disables `dryRun` in Usage Guard Settings.
+
+### 7.4 Strict Separation of Interrupt, Restore, and Continue (Standalone Sessions)
 
 | Operation | Mechanism | Success Criterion | Quota Impact | Default |
 | --- | --- | --- | --- | --- |

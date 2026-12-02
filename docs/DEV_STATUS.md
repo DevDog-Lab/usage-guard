@@ -4,7 +4,7 @@
 
 - **Last Updated:** 2026-12-02
 - **Current Coordinator:** Gemini Neon
-- **Current Phase:** Phase 1 Complete → Ready for Phase 2 (Isolated Execution Control Verification) & Phase 3/4 (Hydrogen Handoff)
+- **Current Phase:** Phase 2 (Native Chat Orchestration Adapter, Legacy Skill Coexistence, Always-On Worker, Live Usage Runners, EN/JA i18n & Audit Log)
 - **Target Orca Version:** `>= 1.4.260` (Verified on `1.4.286`, Host API `1.10`)
 - **Remote Push Status:** Local commits only (push prohibited until explicit user request)
 
@@ -32,6 +32,9 @@
 | **ADR-004** | **In-memory `ControlTransactionRegistry` for self-hook exemption** | Orca's `terminal.send` / `agent.prompt.before` / `agent.launch.before` hooks intercept plugin/CLI calls too. Short-lived, single-use, target-bound tokens exempt Usage Guard's own interrupt/resume/continue calls in `< 1ms` while blocking unrelated external sends. |
 | **ADR-005** | **Strict 3-way split: Interrupt vs Session Restore vs Opt-in Task Continuation** | Interrupt is confirmed only when agent leaves `working`; `agent.resume` restores closed sessions without tokens; continuation prompts consume quota and require explicit user opt-in (`allowContinuationPrompt: true`). AI never decides stop/resume. |
 | **ADR-006** | **Dual-axis capability tracking (Usage Acquisition vs Execution Control) + Verification Tier** | Prevents overclaiming support for unverified providers or native Chat sessions; surfaces exact status in both UI and README. |
+| **ADR-007** | **3 Independent Execution Adapters (`Orchestration`, `NativeChat`, `Terminal`) with Native Chat Orchestration Priority** | User develops exclusively in Orca Native Chat UI. Read-only verification of TOKUZO `ctx_6122780f1339` confirmed `orca orchestration worker-stop` directly stops Native Chat Workers (`structworker_*` → `stopped`/`exited`). Standalone/Coordinator Native Chat remains read-only until Orca adds official Chat interrupt API. |
+| **ADR-008** | **Read-Only `LegacySkillConflictGuard` for `com.devdoglab.usage-guard.host`** | Prevents dual-control races between Usage Guard and `~/.agents/skills/orca-usage-guard` without modifying, stopping, or deleting the legacy LaunchAgent or state files. Live orchestration mutations are blocked whenever the legacy heartbeat is active (`< 150s`). |
+| **ADR-009** | **Antigravity Active Pull via official `agy usage --json` + Passive Status Line Receiver** | Live-verified `agy usage --json` returns all 4 buckets with `num_turns: 0, total_tokens: 0`, enabling fresh `0%` reset detection while paused/idle with zero dependency on `ANTIGRAVITY_USAGE_PLUGIN` or Python PTY scraping. |
 
 ---
 

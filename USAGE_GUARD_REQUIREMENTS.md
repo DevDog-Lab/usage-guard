@@ -15,7 +15,13 @@ Orca のエージェント実行を Usage と曜日・時刻のルールで制�
 
 - AI、Bot、LLM に停止・再開の判断を委ねない。エージェントへ停止を依頼する自然言語プロンプトで代替しない。プラグインから Orca/エージェントの正規の実行制御を行う。
 - 再開は正規の継続操作を優先。再開にプロンプト送信が不可避なら通常の推論枠を消費し得るため、実際の動作と制約を明示し、ユーザー承認まで自動送信を有効にしない。
-- 独立プラグイン。Orchestration Optimizer や他のプラグインへの必須依存なし。個別セッションとオーケストレーションの双方を対象とすることを目標とする。
+- **開発背景と優先対象（Native Chat UI 最優先）**: 本プロジェクトは、既存の `orca-usage-guard` Skill（AI への自然言語停止指示が機能せず 100% 到達した課題を受け、Orca 公式 CLI による直接停止へ移行した運用）を汎用 Orca プラグイン化することを出発点とする。ユーザーの開発は Orca の **Native Chat UI** を中心に行われるため、Terminal UI よりも **Native Chat UI とオーケストレーション管理下 Worker への対応を最優先** とし、以下 5 対象を明確に区別する：
+  1. オーケストレーション管理下の Native Chat Worker（最優先・`orca orchestration worker-stop` / `worker-start --retry-of` で制御可能）
+  2. オーケストレーション管理下の Terminal Worker（同一の公式オーケストレーション CLI で制御可能）
+  3. 司令塔の Native Chat（現行 Orca API 未提供のため読み取り監視・将来公式 API 待ち；非公開 API や GUI 回避は無断採用しない）
+  4. 独立した Native Chat（同上）
+  5. 独立した Terminal セッション（後続工程で実機検証）
+- **独立性と既存 Skill / プラグインとの共存**: Usage Guard は既存の `orca-usage-guard` Skill や `ANTIGRAVITY_USAGE_PLUGIN` を必須としない独立プラグインとする。既存 Skill のコード・設定・LaunchAgent（`com.devdoglab.usage-guard.host`）・状態ファイルを無断で変更・停止・削除しない。既存 Skill と Usage Guard が同一 Worker を二重制御する競合を防ぐ検出・自動抑制機構と安全な移行手順を必須とし、競合防止が確認できるまで実制御を有効化しない。
 - 単一のローカル PC、初期実機検証は macOS。独自サーバー、有料 API、バックグラウンド AI、外部テレメトリー不要。将来の OS 対応は検証結果に基づく。
 - Orca 標準機能・公式 API を最優先。認証情報や非公開エンドポイントの無断抽出、内部 DB の直接変更、危険な GUI 操作やプロセス強制終了による回避は行わない。必要な機能が公開 API になければ制約を文書化し、公式 API の拡張提案を検討する。
 - ユーザーの作業やファイルを破壊しない。中断とセッション復元とタスク継続は区別する。停止操作に失敗したら停止済みと表示しない。安全性を実証するまで自動制御は既定で無効、dry-run を優先。
@@ -26,7 +32,7 @@ Orca のエージェント実行を Usage と曜日・時刻のルールで制�
 
 - **全 Orca 対応エージェントへの拡張性**: 制御対象を Codex、Z.ai、Antigravity の 3 種類に限定せず、Orca が対応するすべてのエージェント（Claude Code, Codex, ZCode / GLM Coding Plan, OpenCode / OpenCode Go, Kimi Code, MiniMax, Grok, Cursor, Muse Code, Gemini / Antigravity 等、および将来追加されるエージェント）を将来的な制御対象とする。
 - **Usage 取得と稼働制御の完全分離**: Usage 取得処理と稼働制御処理（スケジュール評価・ポリシー評価・実行制御）を完全に分離し、プロバイダーごとの Usage 取得処理を共通インターフェース（`UsageProviderAdapter` 等）で統一的に扱う。
-- **Orca 標準機能の最大活用と将来 API への移行性**: Orca 標準の Usage 取得機能（現行 `orca account list --json` の `rateLimits` 等、将来提供される公式 `orca account usage` や Plugin Host API）を最優先で活用し、Orca 標準で取得できない場合やキャッシュ鮮度不足時のフォールバックとしてプロバイダー別の独自取得処理（公式 CLI・公式 API・ローカルステータス等）を実装する。Antigravity については Orca 本体の公式対応を待たず、既存の `ANTIGRAVITY_USAGE_PLUGIN` を技術的な参考資料として利用した独立アダプターを Usage Guard 単体で提供する（既存プラグインのインストールは必須とせず、共存・設定非競合に配慮する）。将来 Orca が公式 Usage API を提供した場合に、アダプター差し替えのみで容易に移行できる構成とする。
+- **Orca 標準機能の最大活用と将来 API への移行性**: Orca 標準の Usage 取得機能（現行 `orca account list --json` の `rateLimits` 等、将来提供される公式 `orca account usage` や Plugin Host API）を最優先で活用し、Orca 標準で取得できない場合やキャッシュ鮮度不足時のフォールバックとしてプロバイダー別の独自取得処理（公式 CLI・公式 API・ローカルステータス等）を実装する。Antigravity については Orca 本体の公式対応を待たず、公式 `agy usage --json`（推論トークン消費ゼロ・停止中/アイドル中も新鮮取得可能）を主経路、公式 Status Line Receiver を補助経路とする独立アダプターを Usage Guard 単体で提供する（既存 `ANTIGRAVITY_USAGE_PLUGIN` のインストールは必須とせず、共存・設定非競合に配慮する）。将来 Orca が公式 Usage API を提供した場合に、アダプター差し替えのみで容易に移行できる構成とする。
 - **Usage 非対応エージェントへのスケジュール制御**: Usage 取得に対応していないエージェントでも、曜日・時間帯によるスケジュール制御は独立して利用可能とする。AI や Bot による Usage 取得・制御判断は一切必要としない。
 - プロバイダー、アカウント、モデル、CLI/harness、利用枠の単位の識別を分離する。例: Claude Code + Z.ai GLM と Claude Code + Anthropic は別の制御対象。識別不能時は推測で制御しない。
 - 5時間、日間、週間、月間など、実際に存在する利用枠単位で停止閾値を設定する。使用率を 0〜100% に正規化し、残量率とは区別。データ取得元、取得時刻、リセット予定、状態、キャッシュ鮮度を管理。

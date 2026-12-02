@@ -9,17 +9,17 @@
 
 ---
 
-## 1. Strategic Sequencing (Execution Control Before Full UI)
+## 1. Strategic Sequencing (Native Chat & Orchestration First, Terminal Later, Full UI Last)
 
-Per project requirements, **core execution control safety and deterministic policy engines are built and verified BEFORE full declarative panel UI implementation**:
+Per updated project priorities (all user development runs in **Orca Native Chat UI**), **Orchestration-managed Native Chat Workers** and **always-on monitoring/usage/audit foundations** take priority over standalone Terminal live tests and full declarative panel UI:
 
 ```mermaid
 flowchart LR
-  P1["Phase 1: Pure Core & Mock Suite\n(Zero quota cost, safe now)"] --> P2["Phase 2: Execution Control PoC\n(Isolated terminal verification;\npre-approval for quota-consuming tests)"]
-  P2 --> P3["Phase 3: Usage Adapters & Freshness\n(Orca CLI + Antigravity Standalone\n+ Stale Safety Stop)"]
-  P3 --> P4["Phase 4: Worker Runtime & Status Bar\n(Hooks, Reconciler, storage:own)"]
-  P4 --> P5["Phase 5: Declarative Panel UI & i18n\n(EN/JA parity, support matrix, logs)"]
-  P5 --> P6["Phase 6: Hardening, Docs & Release Prep\n(README EN/JA, CHANGELOG, validate)"]
+  P1["Phase 1: Pure Core & Mock Suite\n(Done — 17/17 tests)"] --> P2["Phase 2: OrchestrationExecutionAdapter\n& Legacy Conflict Guard\n(Native Chat & Terminal Workers)"]
+  P2 --> P3["Phase 3: Live Worker, Usage Runners\n(Orca CLI + agy usage --json),\nEN/JA i18n & Audit Log"]
+  P3 --> P4["Phase 4: Zero-Quota Live Validation\n(orca plugin validate, dry-run,\nread-only coexistence check)"]
+  P4 --> P5["Phase 5: Declarative Panel UI\n(EN/JA parity, 5-target matrix, logs)"]
+  P5 --> P6["Phase 6: Standalone Terminal & Future\nNative Chat API Verification +\nRelease Prep"]
 ```
 
 ---
@@ -44,26 +44,18 @@ Each task below is scoped so **Gemini Hydrogen** (or a replacement agent) can ex
 
 ---
 
-### Phase 2 — Priority Execution Control Live Verification (Requires User Pre-Approval for Quota-Consuming Tests)
+### Phase 2 — `OrchestrationExecutionAdapter`, Legacy Conflict Guard & Antigravity `agy usage --json` (Active Now — Zero Quota)
 
-> **Gate:** Must be completed BEFORE Phase 5 (full UI). Every test runs in a **disposable, isolated test workspace** so user work is never disrupted. Any test that submits a prompt consuming real LLM inference quota **requires explicit user approval before running**.
+> **Quota / Risk Profile:** Zero LLM inference cost, zero live worker mutations, zero modification to legacy `orca-usage-guard`.
 
-#### Priority Targets
-1. **Codex** (`codex`, terminal)
-2. **Claude Code + Z.ai GLM** (`claude` with `ANTHROPIC_BASE_URL` pointing to Z.ai, terminal)
-3. **Antigravity** (`antigravity` / `agy`, terminal)
-4. **ZCode** (`zcode`, terminal)
-5. **Other locally verifiable Orca terminal agents** (as available on host)
+| Task ID | Title | Owner | Deliverables | Acceptance Criteria |
+| --- | --- | --- | --- | --- |
+| **T2.1** | `OrchestrationExecutionAdapter` & `NativeChatExecutionAdapter` | Neon / Hydrogen | `src/adapters/execution/orchestration.ts`, `src/adapters/execution/native-chat.ts`, `test/orchestration.test.ts` | Implements `canStopWorker` custody filter, `worker-show` effort capture, `worker-stop` receipt confirmation (`stopped` + `closed_agent_terminal`), `orchestrationRequestId` `--retry-request` replay, `resumeUncertain` fence, two-phase `replacement` confirmation, duplicate-task guard, bounded retries, and `LegacySkillConflictGuard` blocking mutations when `com.devdoglab.usage-guard.host` heartbeat is active. |
+| **T2.2** | `agy usage --json` Active Pull Parser + Runner | Neon / Hydrogen | Extend `src/adapters/usage/antigravity.ts`, `src/adapters/usage/runners.ts`, `test/adapters.test.ts` | Parses official `agy usage --json` (`command.data.groups[].buckets[]`), normalizes `1970-01-01T00:00:00Z` to `resetsAt: null`, detects fresh `0%` while paused/idle, keeps Status Line receiver as secondary passive path. |
+| **T2.3** | Always-On Worker, Live Usage Runners, EN/JA i18n & Redacted Audit Log | Neon / Hydrogen | `src/worker.ts`, `src/i18n/en.ts`, `src/i18n/ja.ts`, `src/core/audit.ts`, `src/ui/status-bar.ts`, `test/worker.test.ts` | `orca plugin validate .` passes; worker runs dry-run tick loop with sleep-wake drift detection, reads `orca account list --json` & `agy usage --json`, enforces `LegacySkillConflictGuard`, renders EN/JA status bar (`<= 250` char tooltip), and logs redacted non-secret audit entries. |
+| **T2.4** | Zero-Quota Live Validation | Neon | `pnpm run typecheck && pnpm run build && pnpm test`, `orca plugin validate .`, read-only `orca account list --json` & `agy usage --json` & legacy heartbeat detection check | All tests green, manifest valid, zero live workers touched, zero tokens consumed. |
 
-#### Verification Matrix (Recorded in `docs/EXECUTION_VERIFICATION.md`)
-
-| Test Case | Operation Under Test | Consumes Quota? | Success Criterion |
-| --- | --- | --- | --- |
-| **V1 — Hook Self-Exemption** | Trigger `orca plugin dev hook` for `terminal.send`, `agent.prompt.before`, `agent.launch.before` with and without an active `ControlTransactionRegistry` token | **No** | External send denied when stopped; Usage Guard's own transaction allowed; decision latency `< 50 ms` (well under 2s limit). |
-| **V2 — Active Interrupt (Per CLI)** | Start an isolated test session; while `state === "working"`, send `orca terminal send --terminal <id> --interrupt --json` (and compare `terminal.sendText`) | **Yes (minimal test prompt — requires pre-approval)** | Turn cancels cleanly without killing CLI process or corrupting session; `agents.list` transitions out of `working`; Usage Guard's own hook does not block `--interrupt`. |
-| **V3 — Session Restoration (`agent.resume`)** | Close an isolated idle test session; invoke `agent.resume({ workspaceId, agent, sessionId })` | **No** (restore only, no prompt) | Returns `{ started: true }`, restores same `sessionId`, preserves verified account/provider, does not duplicate if already open (`started: false`). |
-| **V4 — Opt-In Task Continuation** | With `allowContinuationPrompt: true` explicitly enabled in test harness, send fixed continuation prompt via `orca terminal send --enter --wait-submit` | **Yes (minimal test prompt — requires pre-approval)** | Confirmed turn start; timeout returns receipt without resending; never triggered automatically unless user opted in and all stop reasons cleared. |
-| **V5 — Antigravity Standalone Receiver & Coexistence** | Test `bin/antigravity-statusline-receiver.mjs` standalone and chained with an existing `statusLine.command` via piped mock JSON (and optionally live `agy` with user approval) | **No** | Atomic write to `~/.local/share/usage-guard/antigravity/quota.json` (`0600`), `email`/`transcript_path` stripped, chained command receives identical `stdin` and preserves `stdout`/`stderr`/exit code. |
+> **Deferred to Phase 6 (Post-UI / Separate Approval):** Standalone Terminal CLI live interrupt tests (`V2`, `V4`) and any quota-consuming tests. They require explicit user pre-approval before running.
 
 ---
 
