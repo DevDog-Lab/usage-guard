@@ -60,6 +60,7 @@ export interface QuotaWindowReading {
 
 export type ResetDetectionCapability =
   | 'reset_timestamp_advance'
+  | 'reset_timestamp_or_unused_null'
   | 'reset_timestamp_unreliable'
   | 'none';
 

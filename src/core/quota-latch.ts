@@ -91,25 +91,38 @@ export function evaluateQuotaLatch(
   const observedAt = context?.sourceUpdatedAt ?? (freshness.dataAgeMs !== null ? now - freshness.dataAgeMs : null);
   const capability = context?.resetDetectionCapability ?? 'reset_timestamp_advance';
 
-  // If threshold reached or exceeded: latch (or roll latch forward if already in a newer window).
+  // If threshold reached or exceeded: latch (or roll latch forward ONLY on fresh, same-account new window).
   if (freshness.state !== 'unknown' && reading.usedPercent >= rule.stopThresholdPercent) {
+    const sameProvider = !prev.provider || !context?.provider || prev.provider === context.provider;
+    const sameAccount =
+      prev.accountFingerprint === undefined ||
+      prev.accountFingerprint === null ||
+      context?.accountFingerprint === undefined ||
+      context.accountFingerprint === prev.accountFingerprint;
+
+    // Never allow a stale or cross-account high reading to overwrite an existing latch's provenance!
+    if (prev.latched && (!sameProvider || !sameAccount)) {
+      return { ...prev, lastEvaluatedAt: now };
+    }
+
     const rolledToNewWindow =
       prev.latched &&
+      freshness.state === 'fresh' &&
       prev.expectedResetsAt !== null &&
       reading.resetsAt !== null &&
       reading.resetsAt > prev.expectedResetsAt;
 
     return {
       quotaKey: rule.quotaKey,
-      ...(context?.provider !== undefined
-        ? { provider: context.provider }
-        : prev.provider !== undefined
-          ? { provider: prev.provider }
+      ...(prev.latched && prev.provider !== undefined
+        ? { provider: prev.provider }
+        : context?.provider !== undefined
+          ? { provider: context.provider }
           : {}),
-      ...(context?.accountFingerprint !== undefined
-        ? { accountFingerprint: context.accountFingerprint }
-        : prev.accountFingerprint !== undefined
-          ? { accountFingerprint: prev.accountFingerprint }
+      ...(prev.latched && prev.accountFingerprint !== undefined
+        ? { accountFingerprint: prev.accountFingerprint }
+        : context?.accountFingerprint !== undefined
+          ? { accountFingerprint: context.accountFingerprint }
           : {}),
       latched: true,
       latchedAt: prev.latched && !rolledToNewWindow ? prev.latchedAt : now,
@@ -178,8 +191,10 @@ export function evaluateQuotaLatch(
     reading.resetsAt > now &&
     observedAt >= prev.expectedResetsAt;
 
-  // Condition B: Unused new window where provider clears reset_time to null/epoch-0 at exact 0%
+  // Condition B: Strictly scoped to adapters declaring `reset_timestamp_or_unused_null`
+  // (e.g., Antigravity clearing reset_time to epoch-0 at exact 0% after old window expired).
   const unusedNewWindowZero =
+    capability === 'reset_timestamp_or_unused_null' &&
     reading.usedPercent === 0 &&
     reading.resetsAt === null &&
     observedAt >= prev.expectedResetsAt;

@@ -117,10 +117,12 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
           if (parseErr instanceof OrchestrationMutationError) throw parseErr;
         }
       }
+      // Non-JSON / transport error without orchestrationRequestId: classify conservatively as ambiguous
+      // so post-send failures fence `resumeUncertain=true` rather than launching duplicates.
       throw new OrchestrationMutationError(
         e.message || 'orca_cli_failed',
         null,
-        Boolean(e.killed) || /timeout/i.test(e.message || ''),
+        true,
       );
     }
   }
@@ -197,8 +199,12 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
 
   async getRunAuthority(
     runId: string,
-    _worktreeId: string | null,
-  ): Promise<{ readonly status: string | null; readonly coordinatorHandle: string | null }> {
+    worktreeId: string | null,
+  ): Promise<{
+    readonly status: string | null;
+    readonly coordinatorHandle: string | null;
+    readonly worktreeExists: boolean;
+  }> {
     const result = await this.runJson([
       'orchestration',
       'run-show',
@@ -210,9 +216,26 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
       '--json',
     ]);
     const run = isRecord(result['run']) ? result['run'] : {};
+    let worktreeExists = true;
+    if (worktreeId) {
+      try {
+        await this.runJson([
+          'worktree',
+          'show',
+          '--environment',
+          'local',
+          '--worktree',
+          `id:${worktreeId}`,
+          '--json',
+        ]);
+      } catch {
+        worktreeExists = false;
+      }
+    }
     return {
       status: asStringOrNull(run['status']),
       coordinatorHandle: asStringOrNull(run['coordinator_handle']),
+      worktreeExists,
     };
   }
 

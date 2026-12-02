@@ -547,11 +547,14 @@ export class OrchestrationExecutionAdapter {
       }
 
       startedTasksThisTick.add(record.taskId);
+      // Persist an uncertainty fence BEFORE dispatching worker-start so a mid-flight crash
+      // or Orca restart never replays a duplicate launch without operator verification!
       const preAttempt: TrackedOrchestrationWorker = {
         ...record,
         attempts: record.attempts + 1,
         lastAttemptAt: now,
-        holdReason: null,
+        resumeUncertain: true,
+        holdReason: 'resume_dispatch_in_flight',
       };
       nextTracked.set(dispatchId, preAttempt);
       if (params.onStateChange) {
@@ -660,6 +663,8 @@ export class OrchestrationExecutionAdapter {
         replacementDispatchId: receipt.dispatchId,
         resumeRequestId: null,
         resumeError: null,
+        resumeUncertain: false,
+        holdReason: null,
       };
     } catch (err) {
       const reqId = err instanceof OrchestrationMutationError ? err.requestId : null;

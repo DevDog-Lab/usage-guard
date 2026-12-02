@@ -33,6 +33,8 @@ export interface PersistedUserConfig {
   readonly providers: readonly ProviderControlConfig[];
   readonly quotaRules: readonly QuotaRule[];
   readonly scheduleRules: readonly ScheduleRule[];
+  /** Explicit user-approved Usage Guard caller handles keyed by runId (empty by default). */
+  readonly authorizedCallersByRun?: Record<string, string>;
 }
 
 export interface PersistedGuardState {
@@ -173,6 +175,9 @@ export function hydratePersistedState(raw: unknown): PersistedGuardState {
     scheduleRules: Array.isArray(rawCfg['scheduleRules'])
       ? (rawCfg['scheduleRules'] as ScheduleRule[])
       : defaults.config.scheduleRules,
+    authorizedCallersByRun: isRecord(rawCfg['authorizedCallersByRun'])
+      ? (rawCfg['authorizedCallersByRun'] as Record<string, string>)
+      : {},
   };
 
   return {

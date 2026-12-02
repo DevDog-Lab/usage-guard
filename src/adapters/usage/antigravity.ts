@@ -181,8 +181,9 @@ export function normalizeAntigravitySnapshot(
     readAt,
     sourceUpdatedAt: sanitized.receivedAt,
     serverTimestampAvailable: false,
-    resetDetectionCapability: 'reset_timestamp_advance',
-    accountFingerprint: sanitized.accountFingerprint,
+    resetDetectionCapability: 'reset_timestamp_or_unused_null',
+    // Keep accountFingerprint aligned with `agy usage --json` ('default') so fallback transitions stay consistent
+    accountFingerprint: 'default',
     windows,
   };
 }
@@ -272,7 +273,7 @@ export function parseAgyUsageJsonPayload(
     readAt,
     sourceUpdatedAt: hasAnyValidReading ? readAt : null,
     serverTimestampAvailable: false,
-    resetDetectionCapability: 'reset_timestamp_advance',
+    resetDetectionCapability: 'reset_timestamp_or_unused_null',
     accountFingerprint: 'default',
     windows,
   };

@@ -221,4 +221,59 @@ describe('Codex Independent Review Regression Tests', () => {
     });
     assert.equal(invalidDate.valid, false);
   });
+
+  it('Round 2 Findings: preserves latch provenance against cross-account/stale high readings and scopes null-reset release', async () => {
+    const { evaluateQuotaLatch } = await import('../src/core/quota-latch.ts');
+    const { evaluateFreshness } = await import('../src/core/freshness.ts');
+    const t0 = 1_800_000_000_000;
+    const oldReset = t0 + 3_600_000;
+    const rule = { id: 'r1', enabled: true, quotaKey: 'codex:acc1:session', stopThresholdPercent: 90 };
+    const snap = {
+      provider: 'codex',
+      source: 'orca-cli',
+      status: 'ok' as const,
+      readAt: t0,
+      sourceUpdatedAt: t0 - 1_000,
+      serverTimestampAvailable: true,
+      resetDetectionCapability: 'reset_timestamp_advance' as const,
+      accountFingerprint: 'acc1',
+      windows: [{ quotaKey: 'codex:acc1:session', windowKind: 'session' as const, windowMinutes: 300, usedPercent: 95, resetsAt: oldReset, estimatedOnly: false }],
+    };
+    const latched = evaluateQuotaLatch(undefined, rule, snap.windows[0], evaluateFreshness(snap, t0), t0, {
+      provider: 'codex',
+      accountFingerprint: 'acc1',
+      sourceUpdatedAt: snap.sourceUpdatedAt,
+      resetDetectionCapability: 'reset_timestamp_advance',
+    });
+
+    // Cross-account high reading must NOT overwrite latched accountFingerprint or expectedResetsAt
+    const t1 = t0 + 60_000;
+    const cross = evaluateQuotaLatch(
+      latched,
+      rule,
+      { ...snap.windows[0]!, resetsAt: oldReset + 9_999_000, usedPercent: 98 },
+      evaluateFreshness({ ...snap, readAt: t1, sourceUpdatedAt: t1 - 1_000 }, t1),
+      t1,
+      { provider: 'codex', accountFingerprint: 'acc2', sourceUpdatedAt: t1 - 1_000 },
+    );
+    assert.equal(cross.accountFingerprint, 'acc1');
+    assert.equal(cross.expectedResetsAt, oldReset);
+
+    // Generic `reset_timestamp_advance` adapter must NOT release on `0% + resetsAt: null`
+    const t2 = oldReset + 60_000;
+    const nullResetGeneric = evaluateQuotaLatch(
+      latched,
+      rule,
+      { ...snap.windows[0]!, usedPercent: 0, resetsAt: null },
+      evaluateFreshness({ ...snap, readAt: t2, sourceUpdatedAt: t2 - 1_000 }, t2),
+      t2,
+      {
+        provider: 'codex',
+        accountFingerprint: 'acc1',
+        sourceUpdatedAt: t2 - 1_000,
+        resetDetectionCapability: 'reset_timestamp_advance',
+      },
+    );
+    assert.equal(nullResetGeneric.latched, true);
+  });
 });
