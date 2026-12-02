@@ -970,6 +970,34 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         await persistState(Date.now());
         return buildDashboard(Date.now());
       }),
+      orca.panels.handle('tracked.dismiss', async (input) => {
+        const dispatchId =
+          typeof input === 'string'
+            ? input
+            : String((input as { dispatchId?: string })?.dispatchId ?? '');
+        if (dispatchId && dispatchId in state.trackedOrchestration) {
+          const next = { ...state.trackedOrchestration };
+          delete next[dispatchId];
+          state = { ...state, trackedOrchestration: next };
+          await persistState(Date.now());
+          await runTick(false);
+        }
+        return buildDashboard(Date.now());
+      }),
+      orca.panels.handle('latch.reset', async (input) => {
+        const quotaKey =
+          typeof input === 'string'
+            ? input
+            : String((input as { quotaKey?: string })?.quotaKey ?? '');
+        if (quotaKey && quotaKey in state.quotaLatches) {
+          const next = { ...state.quotaLatches };
+          delete next[quotaKey];
+          state = { ...state, quotaLatches: next };
+          await persistState(Date.now());
+          await runTick(false);
+        }
+        return buildDashboard(Date.now());
+      }),
     );
   }
 
