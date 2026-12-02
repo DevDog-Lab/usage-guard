@@ -41,7 +41,13 @@ export function resolveLaunchIdentity(obs: LaunchObservation): SessionIdentity {
     const configDir = obs.env['CLAUDE_CONFIG_DIR'];
     const accountFingerprint = configDir ? `cfg:${shortHash(configDir)}` : 'default';
 
-    if (baseHost && (baseHost === 'api.z.ai' || baseHost.endsWith('.z.ai') || baseHost.includes('bigmodel.cn'))) {
+    if (
+      baseHost &&
+      (baseHost === 'api.z.ai' ||
+        baseHost.endsWith('.z.ai') ||
+        baseHost === 'bigmodel.cn' ||
+        baseHost.endsWith('.bigmodel.cn'))
+    ) {
       return {
         harness,
         surface,
@@ -52,7 +58,7 @@ export function resolveLaunchIdentity(obs: LaunchObservation): SessionIdentity {
       };
     }
 
-    if (baseHost && !baseHost.endsWith('anthropic.com')) {
+    if (baseHost && baseHost !== 'anthropic.com' && !baseHost.endsWith('.anthropic.com')) {
       return {
         harness,
         surface,

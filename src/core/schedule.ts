@@ -67,6 +67,18 @@ export function parseTimeMinutes(value: string): number | null {
   return hour * 60 + minute;
 }
 
+function isValidCalendarDate(dateStr: string): boolean {
+  if (!DATE_PATTERN.test(dateStr)) return false;
+  const [y, m, d] = dateStr.split('-').map(Number);
+  if (y === undefined || m === undefined || d === undefined) return false;
+  const check = new Date(Date.UTC(y, m - 1, d));
+  return (
+    check.getUTCFullYear() === y &&
+    check.getUTCMonth() + 1 === m &&
+    check.getUTCDate() === d
+  );
+}
+
 export function validateScheduleRule(rule: ScheduleRule): ScheduleValidationResult {
   const errors: string[] = [];
 
@@ -79,9 +91,17 @@ export function validateScheduleRule(rule: ScheduleRule): ScheduleValidationResu
     errors.push('missing_weekdays_or_dates');
   }
 
+  if (rule.weekdays) {
+    for (const wd of rule.weekdays) {
+      if (!Number.isInteger(wd) || wd < 0 || wd > 6) {
+        errors.push(`invalid_weekday:${String(wd)}`);
+      }
+    }
+  }
+
   if (rule.specificDates) {
     for (const d of rule.specificDates) {
-      if (!DATE_PATTERN.test(d)) {
+      if (!isValidCalendarDate(d)) {
         errors.push(`invalid_date:${d}`);
       }
     }

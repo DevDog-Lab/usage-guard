@@ -158,7 +158,9 @@ export function normalizeAntigravitySnapshot(
     const { windowKind, windowMinutes } = classifyBucket(bucket.id);
     const usedPercent =
       !bucket.invalid && bucket.remainingFraction !== null
-        ? Math.round((1 - bucket.remainingFraction) * 1000) / 10
+        ? bucket.remainingFraction === 1
+          ? 0
+          : Math.max(0.01, Math.round((1 - bucket.remainingFraction) * 1000) / 10)
         : null;
 
     windows.push({
@@ -226,15 +228,23 @@ export function parseAgyUsageJsonPayload(
   }
 
   const windows: QuotaWindowReading[] = [];
+  const seenIds = new Set<string>();
   for (const group of groups) {
     if (!isRecord(group) || !Array.isArray(group['buckets'])) continue;
     for (const bucket of group['buckets']) {
       if (!isRecord(bucket) || typeof bucket['id'] !== 'string') continue;
       const id = bucket['id'];
+      if (seenIds.has(id)) continue;
+      seenIds.add(id);
       const rawFrac = bucket['remaining_fraction'];
       const validFrac = isNonNegativeFinite(rawFrac) && rawFrac <= 1 ? rawFrac : null;
+      // Never round a nonzero usage down to 0% (prevents false latch release).
       const usedPercent =
-        validFrac !== null ? Math.round((1 - validFrac) * 1000) / 10 : null;
+        validFrac !== null
+          ? validFrac === 1
+            ? 0
+            : Math.max(0.01, Math.round((1 - validFrac) * 1000) / 10)
+          : null;
 
       // Epoch-zero (1970-01-01T00:00:00Z -> 0ms) is emitted for unused 100% buckets; treat as null.
       const parsedReset = parseIsoTimestamp(bucket['reset_time']);
@@ -252,13 +262,14 @@ export function parseAgyUsageJsonPayload(
     }
   }
 
+  const hasAnyValidReading = windows.some((w) => w.usedPercent !== null);
   return {
     provider: 'antigravity',
     source: 'agy-usage-cli',
-    status: windows.length > 0 ? 'ok' : 'unavailable',
+    status: hasAnyValidReading ? 'ok' : 'unavailable',
     readAt,
-    sourceUpdatedAt: windows.length > 0 ? readAt : null,
-    serverTimestampAvailable: true,
+    sourceUpdatedAt: hasAnyValidReading ? readAt : null,
+    serverTimestampAvailable: false,
     accountFingerprint: 'default',
     windows,
   };

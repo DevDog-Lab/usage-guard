@@ -69,20 +69,22 @@ export function resolveStatusBarStateKind(vm: {
 }): StatusBarStateKind {
   if (vm.hasError) return 'error';
   if (vm.legacySkillActive) return 'legacy_conflict';
+  if (vm.dryRun) return 'dry_run';
   if (vm.isResuming) return 'resuming';
 
   const hasUsageStop = vm.activeStopCodes.some((c) => c.startsWith('quota:'));
   const hasScheduleStop = vm.activeStopCodes.some((c) => c.startsWith('schedule:'));
   const hasStaleStop = vm.activeStopCodes.some((c) => c.startsWith('stale_safety:'));
+  const hasManualStop = vm.activeStopCodes.some((c) => c.startsWith('manual_pause:'));
 
-  if ((hasUsageStop && hasScheduleStop) || (hasUsageStop && hasStaleStop) || (hasScheduleStop && hasStaleStop)) {
+  const activeCategories = [hasUsageStop, hasScheduleStop, hasStaleStop, hasManualStop].filter(Boolean).length;
+  if (activeCategories >= 2) {
     return 'stopped_multiple';
   }
-  if (hasUsageStop) return 'stopped_usage';
+  if (hasUsageStop || hasManualStop) return 'stopped_usage';
   if (hasScheduleStop) return 'stopped_schedule';
+  if (hasStaleStop || vm.hasStaleCache) return 'stale_cache';
   if (vm.waitingReset) return 'waiting_reset';
-  if (vm.hasStaleCache) return 'stale_cache';
-  if (vm.dryRun) return 'dry_run';
   if (vm.unsupportedOnly) return 'unsupported';
   return 'normal';
 }

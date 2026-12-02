@@ -1,9 +1,11 @@
+import { redactSensitiveText } from '../../core/audit.ts';
 import type { PolicyEvaluation } from '../../core/types.ts';
 
 export interface OrchestrationWorkerSnapshot {
   readonly dispatchId: string;
   readonly runId: string;
   readonly taskId: string | null;
+  readonly parentDispatchId?: string | null;
   readonly worktreeId: string | null;
   readonly agent: string | null;
   readonly model: string | null;
@@ -85,6 +87,7 @@ export interface OrchestrationAdapterOptions {
 export interface OrchestrationTickEvent {
   readonly kind:
     | 'conflict_blocked'
+    | 'cascade_blocked'
     | 'dry_run_skip'
     | 'stop_confirmed'
     | 'stop_failed'
@@ -147,6 +150,10 @@ export class OrchestrationExecutionAdapter {
     readonly policyForWorker: (worker: OrchestrationWorkerSnapshot) => PolicyEvaluation;
     readonly policyForTracked: (record: TrackedOrchestrationWorker) => PolicyEvaluation;
     readonly legacySkillActive: boolean;
+    /** Optional durability callback invoked before and after every live mutation. */
+    readonly onStateChange?: (tracked: ReadonlyMap<string, TrackedOrchestrationWorker>) => Promise<void>;
+    /** Optional live pre-mutation gate (re-checks dryRun/enabled/legacyConflict right before dispatch). */
+    readonly recheckCanMutate?: () => Promise<boolean>;
   }): Promise<{
     readonly nextTracked: Map<string, TrackedOrchestrationWorker>;
     readonly events: readonly OrchestrationTickEvent[];
@@ -157,6 +164,26 @@ export class OrchestrationExecutionAdapter {
     const events: OrchestrationTickEvent[] = [];
     const nextTracked = new Map<string, TrackedOrchestrationWorker>(params.tracked);
     const workerById = new Map(params.workers.map((w) => [w.dispatchId, w]));
+    const startedTasksThisTick = new Set<string>();
+
+    // Helper: checks if stopping `parentId` would recursively terminate a live helper outside stop policy.
+    const hasUnauthorizedLiveHelper = (parentId: string): boolean => {
+      const stack = [parentId];
+      const visited = new Set<string>([parentId]);
+      while (stack.length > 0) {
+        const cur = stack.pop()!;
+        for (const w of params.workers) {
+          if (w.parentDispatchId !== cur || visited.has(w.dispatchId)) continue;
+          visited.add(w.dispatchId);
+          if (w.liveness === 'live' && w.outcome === 'in_progress') {
+            const childPolicy = params.policyForWorker(w);
+            if (!childPolicy.shouldStop) return true;
+          }
+          stack.push(w.dispatchId);
+        }
+      }
+      return false;
+    };
 
     // 1. Stop pass for active workers whose policy requires stopping
     for (const worker of params.workers) {
@@ -169,6 +196,15 @@ export class OrchestrationExecutionAdapter {
 
       const policy = params.policyForWorker(worker);
       if (!policy.shouldStop) continue;
+
+      if (hasUnauthorizedLiveHelper(worker.dispatchId)) {
+        events.push({
+          kind: 'cascade_blocked',
+          dispatchId: worker.dispatchId,
+          detail: 'Skipping stop: worker has a live helper outside stop policy (worker-stop is recursive)',
+        });
+        continue;
+      }
 
       if (params.legacySkillActive) {
         events.push({
@@ -197,6 +233,15 @@ export class OrchestrationExecutionAdapter {
         }
       }
 
+      if (params.recheckCanMutate && !(await params.recheckCanMutate())) {
+        events.push({
+          kind: 'conflict_blocked',
+          dispatchId: worker.dispatchId,
+          detail: 'Live mutation gate closed before stop dispatch',
+        });
+        continue;
+      }
+
       const baseRecord: TrackedOrchestrationWorker = existing ?? {
         dispatchId: worker.dispatchId,
         runId: worker.runId,
@@ -219,8 +264,17 @@ export class OrchestrationExecutionAdapter {
         resumeFailed: false,
       };
 
+      // Journal stop intent durably BEFORE sending worker-stop
+      nextTracked.set(worker.dispatchId, baseRecord);
+      if (params.onStateChange) {
+        await params.onStateChange(nextTracked);
+      }
+
       const stopped = await this.executeStop(baseRecord, now, events);
       nextTracked.set(worker.dispatchId, stopped);
+      if (params.onStateChange) {
+        await params.onStateChange(nextTracked);
+      }
     }
 
     // 2. Reconciliation & Resume pass for every tracked worker
@@ -282,12 +336,16 @@ export class OrchestrationExecutionAdapter {
         continue;
       }
 
-      // 2d. Duplicate task guard: another worker is already running this Task
+      // 2d. Duplicate task guard: another worker is already running OR already started this tick
       if (
         record.taskId &&
-        params.workers.some(
-          (w) => w.dispatchId !== dispatchId && w.taskId === record.taskId && w.outcome === 'in_progress',
-        )
+        (startedTasksThisTick.has(record.taskId) ||
+          params.workers.some(
+            (w) =>
+              w.dispatchId !== dispatchId &&
+              w.taskId === record.taskId &&
+              w.outcome === 'in_progress',
+          ))
       ) {
         events.push({
           kind: 'superseded',
@@ -344,8 +402,31 @@ export class OrchestrationExecutionAdapter {
         continue;
       }
 
+      if (params.recheckCanMutate && !(await params.recheckCanMutate())) {
+        events.push({
+          kind: 'conflict_blocked',
+          dispatchId,
+          detail: 'Live mutation gate closed before resume dispatch',
+        });
+        continue;
+      }
+
+      startedTasksThisTick.add(record.taskId);
+      const preAttempt: TrackedOrchestrationWorker = {
+        ...record,
+        attempts: record.attempts + 1,
+        lastAttemptAt: now,
+      };
+      nextTracked.set(dispatchId, preAttempt);
+      if (params.onStateChange) {
+        await params.onStateChange(nextTracked);
+      }
+
       const updated = await this.executeResume(record, now, events);
       nextTracked.set(dispatchId, updated);
+      if (params.onStateChange) {
+        await params.onStateChange(nextTracked);
+      }
     }
 
     return { nextTracked, events };
@@ -377,7 +458,7 @@ export class OrchestrationExecutionAdapter {
       };
     } catch (err) {
       const reqId = err instanceof OrchestrationMutationError ? err.requestId : null;
-      const msg = err instanceof Error ? err.message : 'stop_failed';
+      const msg = redactSensitiveText(err instanceof Error ? err.message : 'stop_failed');
       events.push({
         kind: 'stop_failed',
         dispatchId: record.dispatchId,
@@ -387,7 +468,7 @@ export class OrchestrationExecutionAdapter {
         ...record,
         stopStartedAt: record.stopStartedAt ?? now,
         stopRequestId: reqId ?? record.stopRequestId,
-        stopError: msg.slice(0, 330),
+        stopError: msg,
       };
     }
   }
@@ -420,7 +501,8 @@ export class OrchestrationExecutionAdapter {
         !receipt.dispatchId.startsWith('ctx_') ||
         receipt.dispatchId === record.dispatchId
       ) {
-        throw new OrchestrationMutationError('Invalid replacement dispatchId returned');
+        // Post-send receipt ambiguity: mark uncertain so we NEVER blindly launch a duplicate!
+        throw new OrchestrationMutationError('Invalid replacement dispatchId returned', null, true);
       }
 
       events.push({
@@ -436,11 +518,11 @@ export class OrchestrationExecutionAdapter {
       };
     } catch (err) {
       const reqId = err instanceof OrchestrationMutationError ? err.requestId : null;
-      const isTimeout = err instanceof OrchestrationMutationError ? err.isTimeout : true;
-      const msg = err instanceof Error ? err.message : 'resume_failed';
+      const isAmbiguous = err instanceof OrchestrationMutationError ? err.isTimeout : true;
+      const msg = redactSensitiveText(err instanceof Error ? err.message : 'resume_failed');
 
-      // Fence uncertain timeout without requestId to prevent duplicate worker launches!
-      if (!reqId && isTimeout) {
+      // Fence uncertain post-send result without requestId to prevent duplicate worker launches!
+      if (!reqId && isAmbiguous) {
         events.push({
           kind: 'resume_uncertain',
           dispatchId: record.dispatchId,
@@ -449,7 +531,7 @@ export class OrchestrationExecutionAdapter {
         return {
           ...attemptRecord,
           resumeUncertain: true,
-          resumeError: msg.slice(0, 330),
+          resumeError: msg,
         };
       }
 
@@ -461,7 +543,7 @@ export class OrchestrationExecutionAdapter {
       return {
         ...attemptRecord,
         resumeRequestId: reqId ?? record.resumeRequestId,
-        resumeError: msg.slice(0, 330),
+        resumeError: msg,
       };
     }
   }

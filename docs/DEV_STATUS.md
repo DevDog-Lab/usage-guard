@@ -4,7 +4,7 @@
 
 - **Last Updated:** 2026-12-02
 - **Current Coordinator:** Gemini Neon
-- **Current Phase:** Phase 2 (Native Chat Orchestration Adapter, Legacy Skill Coexistence, Always-On Worker, Live Usage Runners, EN/JA i18n & Audit Log)
+- **Current Phase:** Phase 4/5 Complete (Worker Integration, Persistent Store, Declarative Panel UI, 11-State Status Bar, Clean `dist-pkg`, EN/JA READMEs, Codex Independent Review & Fixes Verified — 35/35 Tests)
 - **Target Orca Version:** `>= 1.4.260` (Verified on `1.4.286`, Host API `1.10`)
 - **Remote Push Status:** Local commits only (push prohibited until explicit user request)
 
@@ -20,6 +20,8 @@
 | Implementation Plan & Handoff Guide (`docs/IMPLEMENTATION_PLAN.md`) | **Done** | Execution control verification prioritized ahead of full panel UI; task breakdown ready for Gemini Hydrogen. |
 | Phase 1 Core Engines, Adapters & Mock Suite (`T1.1`–`T1.7`) | **Done** | Implemented pure core (`freshness`, `schedule`, `quota-latch`, `overrides`, `policy`, `identity`, `transactions`), adapters (`orca-cli`, `antigravity`, `bin/antigravity-statusline-receiver.mjs`), execution (`HookGuard`, `ExecutionController`), and 17/17 passing unit/mock tests (`pnpm run typecheck && pnpm run build && pnpm test`). |
 | Phase 2–3 Orchestration Adapter, Conflict Guard, Worker, Runners, i18n, Audit & Zero-Quota Live Validation (`T2.1`–`T2.4`) | **Done** | Verified TOKUZO Native Chat worker stop (`ctx_6122780f1339`) read-only; verified `agy usage --json` zero-token live output; implemented `OrchestrationExecutionAdapter`, `NativeChatExecutionAdapter`, `LegacySkillConflictGuard`, `OrcaCliUsageAdapter` & `AntigravityStandaloneAdapter` runners, EN/JA i18n, `AuditLogger`, `StatusBar`, and `src/worker.ts`. Passed 25/25 tests, `orca plugin validate .` (`ok`), and zero-quota live runner + legacy heartbeat detection checks. |
+| Phase 4/5 Full Worker Integration, Persistent Store, Declarative UI, Clean `dist-pkg` & EN/JA READMEs | **Done** | Implemented `PersistentGuardStore`, `OrcaOrchestrationCliBridge`, 3-signal `LegacySkillConflictGuard`, 11-state `StatusBar`, 5-tab EN/JA `src/panel.tsx`, `scripts/build-package.mjs` (`dist-pkg/`), and full-parity `README.md` / `README.ja.md`. Passed `orca plugin validate/inspect/check dist-pkg` (zero warnings, 55 rendered elements) and dry-run `orca plugin dev load dist-pkg --environment local`. |
+| Codex Independent Review (`ctx_16c7381380dd`) & Fixes | **Done** | Codex reviewed all 16 areas at `78bf511` and surfaced 7 High + 7 Medium + 2 Low findings. Fixed all High findings (omitted rejected `--setup` on existing worktrees, added recursive helper `cascade_blocked` check, fixed Claude GLM vs Anthropic attribution & hostname suffix boundaries, added pre/post mutation durability callbacks & `recheckCanMutate`, fenced malformed post-send receipts as `resumeUncertain`, prevented tiny Antigravity usage from rounding down to `0%`, serialized storage writes & synced panel edits to `orca.settings.set`) plus error redaction, dry-run status priority, calendar date validation, and clean `dist/` rebuild. Added 6 regression tests (35/35 passing). |
 
 ---
 
@@ -54,7 +56,8 @@
 
 - [x] **T1.1–T1.7 (Phase 1):** Scaffolded project, implemented pure core engines, usage adapter parsers, standalone Antigravity receiver, execution controller + `HookGuard`, and verified 17/17 tests.
 - [x] **T2.1–T2.4 (Phase 2–3):** Implemented `OrchestrationExecutionAdapter`, `NativeChatExecutionAdapter`, `LegacySkillConflictGuard`, `agy usage --json` + `orca account list --json` runners, EN/JA i18n, `AuditLogger`, `StatusBar`, and `src/worker.ts`; passed 25/25 tests, `orca plugin validate .`, and zero-quota live checks.
-- [ ] **Phase 4/5 (Next — Hydrogen Handoff Candidates):**
-  - Wire full `OrchestrationExecutionAdapter` + `storage:own` persistence into `src/worker.ts` (with live `orca orchestration worker-list`/`worker-show`/`worker-stop`/`worker-start` CLI bridge, guarded by `dryRun: true` & `LegacySkillConflictGuard`).
-  - Build Declarative TSX Panel UI (`components`) with EN/JA parity, 5-target support matrix, rules editor, dry-run/auto-resume toggles, legacy conflict warning banner, and redacted audit log viewer.
-  - Author full-parity `README.md` (EN) & `README.ja.md` (JA) + `CHANGELOG.md` + clean build-output packaging (without `node_modules` symlinks) for `orca plugin inspect` / `dev load`.
+- [x] **Phase 4/5 + Codex Independent Review:** Full worker integration, `storage:own` persistence, 5-tab EN/JA Declarative Panel UI, 11-state Status Bar, clean `dist-pkg/` packaging, full EN/JA READMEs, Codex review fixes, 35/35 tests, `orca plugin validate/inspect/check/dev load` (dry-run).
+- [ ] **Next (Requires User Approval / Action):**
+  - Approve dry-run dev load in Orca: `orca plugin dev load dist-pkg --environment local --approve ap1-d558afcd56c15946dc431b7b78b44a2c` (keeps `dryRun: true` and `LegacySkillConflictGuard` active).
+  - Run parallel dry-run comparison against `com.devdoglab.usage-guard.host` before any cutover.
+  - Push to GitHub only upon explicit user instruction.

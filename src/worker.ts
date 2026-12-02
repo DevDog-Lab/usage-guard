@@ -28,7 +28,7 @@ import {
   OrcaCliUsageAdapter,
 } from './adapters/usage/runners.ts';
 import { AGENT_CAPABILITY_MATRIX } from './adapters/usage/types.ts';
-import { AuditLogger } from './core/audit.ts';
+import { AuditLogger, redactSensitiveText } from './core/audit.ts';
 import { evaluateFreshness } from './core/freshness.ts';
 import { createUnknownIdentity, resolveLaunchIdentity } from './core/identity.ts';
 import { pruneExpiredOverrides } from './core/overrides.ts';
@@ -66,6 +66,7 @@ interface MinimalOrcaWorkerApi {
   };
   readonly settings: {
     get(): Promise<Record<string, unknown>>;
+    set?(key: string, value: unknown): Promise<void>;
     onDidChange?(handler: () => void): { dispose(): void };
   };
   readonly storage: {
@@ -97,12 +98,73 @@ interface MinimalOrcaWorkerApi {
 let activeTimer: ReturnType<typeof setInterval> | null = null;
 const disposables: Array<{ dispose(): void }> = [];
 
-function mapAgentToProvider(agent: string | null): string {
-  const norm = (agent ?? '').trim().toLowerCase();
-  if (norm === 'codex') return 'codex';
-  if (norm === 'zcode' || norm === 'claude') return 'zai-glm';
-  if (norm === 'antigravity') return 'antigravity';
-  return norm || 'unknown';
+/**
+ * Infers a SessionIdentity for an orchestration worker without conflating
+ * Claude Code + Anthropic with Claude Code + Z.ai GLM.
+ * If a Claude worker's model does not prove GLM vs Anthropic, returns `confidence: 'unknown'`
+ * so provider-specific quota rules never mis-target it.
+ */
+function inferOrchestrationWorkerIdentity(
+  agent: string | null,
+  model: string | null,
+): SessionIdentity {
+  const harness = (agent ?? '').trim().toLowerCase();
+  const normModel = (model ?? '').trim().toLowerCase();
+
+  if (harness === 'codex') {
+    return {
+      harness,
+      surface: 'chat',
+      provider: 'codex',
+      accountFingerprint: 'default',
+      model,
+      confidence: 'verified',
+    };
+  }
+  if (harness === 'zcode') {
+    return {
+      harness,
+      surface: 'chat',
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model,
+      confidence: 'verified',
+    };
+  }
+  if (harness === 'antigravity') {
+    return {
+      harness,
+      surface: 'chat',
+      provider: 'antigravity',
+      accountFingerprint: 'default',
+      model,
+      confidence: 'verified',
+    };
+  }
+  if (harness === 'claude') {
+    if (normModel.startsWith('glm') || normModel.includes('glm-')) {
+      return {
+        harness,
+        surface: 'chat',
+        provider: 'zai-glm',
+        accountFingerprint: 'default',
+        model,
+        confidence: 'verified',
+      };
+    }
+    if (normModel.startsWith('claude') || normModel.includes('sonnet') || normModel.includes('opus') || normModel.includes('haiku')) {
+      return {
+        harness,
+        surface: 'chat',
+        provider: 'anthropic',
+        accountFingerprint: 'default',
+        model,
+        confidence: 'verified',
+      };
+    }
+    return createUnknownIdentity('claude', 'chat');
+  }
+  return harness ? createUnknownIdentity(harness, 'chat') : createUnknownIdentity(null, 'chat');
 }
 
 function summarizeSnapshots(snapshots: readonly UsageSnapshot[]): string | null {
@@ -162,6 +224,8 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
   let lastWallClock = Date.now();
   let lastMonotonic = performance.now();
   let tickInFlight = false;
+  let pendingTickRequested = false;
+  let persistChain: Promise<void> = Promise.resolve();
 
   // Synchronous in-memory cache of latest policies for <1ms HookGuard decisions
   const terminalPolicyCache = new Map<string, PolicyEvaluation>();
@@ -230,16 +294,8 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
 
     const workerViews: PanelWorkerView[] = relevantWorkers.map((w) => {
       const tracked = state.trackedOrchestration[w.dispatchId];
-      const providerId = mapAgentToProvider(w.agent);
-      const identity: SessionIdentity = {
-        harness: w.agent ?? 'unknown',
-        surface: 'chat',
-        provider: providerId,
-        accountFingerprint: 'default',
-        model: w.model,
-        confidence: 'verified',
-      };
-      const policy = evaluateProviderPolicy(providerId, identity.harness, w.dispatchId, identity, now);
+      const identity = inferOrchestrationWorkerIdentity(w.agent, w.model);
+      const policy = evaluateProviderPolicy(identity.provider, identity.harness, w.dispatchId, identity, now);
       const isWorker = w.role === 'worker';
       return {
         dispatchId: w.dispatchId,
@@ -287,12 +343,15 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       activeStopCodes: allActiveStopCodes,
     });
 
-    const nextTransitionAt = findNextScheduleTransition(
-      state.config.scheduleRules,
-      { provider: '*', harness: '*' },
-      now,
-      168,
-    );
+    // Aggregate next schedule transition across all configured targets (not literal '*')
+    const candidateTargets = state.config.providers.map((p) => ({
+      provider: p.providerId,
+      harness: p.providerId,
+    }));
+    const transitions = candidateTargets
+      .map((target) => findNextScheduleTransition(state.config.scheduleRules, target, now, 168))
+      .filter((ts): ts is number => ts !== null);
+    const nextTransitionAt = transitions.length > 0 ? Math.min(...transitions) : null;
 
     return {
       generatedAt: now,
@@ -318,15 +377,20 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
   }
 
   async function persistState(now: number): Promise<void> {
-    state = {
-      ...state,
-      overrides: pruneExpiredOverrides(state.overrides, now),
-      auditEntries: audit.list(),
-      lastReconciledAt: now,
-    };
-    await store.save(state).catch((err) => {
-      orca.log(`Storage save failed: ${err instanceof Error ? err.message : String(err)}`);
+    const write = persistChain.then(async () => {
+      state = {
+        ...state,
+        overrides: pruneExpiredOverrides(state.overrides, now),
+        auditEntries: audit.list(),
+        lastReconciledAt: now,
+      };
+      await store.save(state);
     });
+    persistChain = write.catch((err) => {
+      lastError = redactSensitiveText(err instanceof Error ? err.message : 'storage_save_failed');
+      orca.log(`Storage save failed: ${lastError}`);
+    });
+    return write;
   }
 
   async function syncSettingsFromOrca(): Promise<void> {
@@ -373,11 +437,12 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
 
   const hookGuard = new HookGuard({
     get dryRun() {
-      return state.config.dryRun || !state.config.enabled;
+      return state.config.dryRun || !state.config.enabled || latestLegacyConflict.active;
     },
     transactions,
     getPolicyForTerminal: (terminalId) => terminalPolicyCache.get(terminalId) ?? null,
-    getPolicyForLaunch: (_wsId, agent) => providerPolicyCache.get(mapAgentToProvider(agent)) ?? null,
+    getPolicyForLaunch: (_wsId, providerOrAgent) =>
+      providerPolicyCache.get(providerOrAgent) ?? null,
   });
 
   // Register synchronous preventive hooks
@@ -399,9 +464,10 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         };
       }
 
+      // Use resolved.provider (never raw harness) so Claude+Anthropic is never blocked by Z.ai quota
       const decision = hookGuard.onAgentLaunchBefore({
         workspaceId: typeof event['workspaceId'] === 'string' ? event['workspaceId'] : null,
-        agent,
+        agent: resolved.provider,
       });
       if (decision.action === 'deny') {
         audit.record({
@@ -449,7 +515,10 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
   );
 
   async function runTick(forceUsageRefresh = false): Promise<void> {
-    if (tickInFlight) return;
+    if (tickInFlight) {
+      pendingTickRequested = true;
+      return;
+    }
     tickInFlight = true;
     try {
       const nowWall = Date.now();
@@ -532,7 +601,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         latestWorkers = await orchBridge.listWorkers();
         lastError = null;
       } catch (err) {
-        lastError = err instanceof Error ? err.message : 'worker_list_failed';
+        lastError = redactSensitiveText(err instanceof Error ? err.message : 'worker_list_failed');
       }
 
       if (state.config.enabled && lastError === null) {
@@ -543,32 +612,26 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
           workers: latestWorkers,
           tracked: trackedMap,
           policyForWorker: (w) => {
-            const prov = mapAgentToProvider(w.agent);
-            const id: SessionIdentity = {
-              harness: w.agent ?? 'unknown',
-              surface: 'chat',
-              provider: prov,
-              accountFingerprint: 'default',
-              model: w.model,
-              confidence: 'verified',
-            };
-            return evaluateProviderPolicy(prov, id.harness, w.dispatchId, id, nowWall);
+            const id = inferOrchestrationWorkerIdentity(w.agent, w.model);
+            return evaluateProviderPolicy(id.provider, id.harness, w.dispatchId, id, nowWall);
           },
           policyForTracked: (rec) => {
-            const prov = mapAgentToProvider(rec.agent);
-            const id: SessionIdentity = rec.agent
-              ? {
-                  harness: rec.agent,
-                  surface: 'chat',
-                  provider: prov,
-                  accountFingerprint: 'default',
-                  model: rec.model,
-                  confidence: 'verified',
-                }
-              : createUnknownIdentity(null, 'chat');
-            return evaluateProviderPolicy(prov, id.harness, rec.dispatchId, id, nowWall);
+            const id = inferOrchestrationWorkerIdentity(rec.agent, rec.model);
+            return evaluateProviderPolicy(id.provider, id.harness, rec.dispatchId, id, nowWall);
           },
           legacySkillActive: latestLegacyConflict.active,
+          onStateChange: async (liveMap) => {
+            const nextObj: Record<string, TrackedOrchestrationWorker> = {};
+            for (const [k, v] of liveMap) nextObj[k] = v;
+            state = { ...state, trackedOrchestration: nextObj };
+            await persistState(Date.now());
+          },
+          recheckCanMutate: async () => {
+            if (!state.config.enabled || state.config.dryRun) return false;
+            const freshConflict = await checkLegacySkillConflict({ now: Date.now() });
+            latestLegacyConflict = freshConflict;
+            return !freshConflict.active;
+          },
         });
 
         const nextTrackedObj: Record<string, TrackedOrchestrationWorker> = {};
@@ -625,6 +688,10 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       orca.panels?.post('dashboard.updated', dashboard);
     } finally {
       tickInFlight = false;
+      if (pendingTickRequested) {
+        pendingTickRequested = false;
+        void runTick(false);
+      }
     }
   }
 
@@ -651,6 +718,18 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
           ...state,
           config: { ...state.config, ...patch },
         };
+        // Sync overlapping host settings so the next tick never overwrites panel edits
+        if (orca.settings.set) {
+          if (typeof patch.dryRun === 'boolean') {
+            await orca.settings.set('dryRun', patch.dryRun).catch(() => {});
+          }
+          if (typeof patch.autoResume === 'boolean') {
+            await orca.settings.set('autoResume', patch.autoResume).catch(() => {});
+          }
+          if (typeof patch.locale === 'string') {
+            await orca.settings.set('locale', patch.locale).catch(() => {});
+          }
+        }
         orchAdapter.updateOptions({
           dryRun: state.config.dryRun,
           autoResume: state.config.autoResume,

@@ -44,11 +44,13 @@ export function parseOrchestrationWorkerListPage(payload: unknown): {
     const liveness = isRecord(projection['liveness']) ? projection['liveness'] : {};
     const host = isRecord(projection['host']) ? projection['host'] : {};
     const workspace = isRecord(projection['workspace']) ? projection['workspace'] : {};
+    const parent = isRecord(projection['parent']) ? projection['parent'] : {};
 
     workers.push({
       dispatchId,
       runId: asStringOrNull(item['runId']) ?? asStringOrNull(projection['runId']) ?? '',
       taskId: asStringOrNull(item['taskId']),
+      parentDispatchId: asStringOrNull(parent['dispatchId']),
       worktreeId: asStringOrNull(workspace['id']),
       agent: asStringOrNull(provider['id']),
       model: asStringOrNull(provider['model']),
@@ -199,38 +201,51 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
     readonly effort: string | null;
     readonly retryRequestId: string | null;
   }): Promise<OrchestrationStartReceipt> {
-    const args = [
-      'orchestration',
-      'worker-start',
-      '--environment',
-      'local',
-      '--run',
-      params.runId,
-      '--task',
-      params.taskId,
-      '--retry-of',
-      params.retryOfDispatchId,
-      '--worktree',
-      `id:${params.worktreeId}`,
-      '--agent',
-      params.agent,
-      '--setup',
-      'skip',
-    ];
-    if (params.model) {
-      args.push('--model', params.model);
-      if (params.effort) {
-        args.push('--effort', params.effort);
-      }
-    }
-    if (params.retryRequestId) {
-      args.push('--retry-request', params.retryRequestId);
-    }
-    args.push('--json');
-
+    const args = buildWorkerStartRetryArgs(params);
     const result = await this.runJson(args);
     return {
       dispatchId: asStringOrNull(result['dispatchId']) ?? '',
     };
   }
+}
+
+export function buildWorkerStartRetryArgs(params: {
+  readonly runId: string;
+  readonly taskId: string;
+  readonly retryOfDispatchId: string;
+  readonly worktreeId: string;
+  readonly agent: string;
+  readonly model: string | null;
+  readonly effort: string | null;
+  readonly retryRequestId: string | null;
+}): readonly string[] {
+  // Note: Creation-only flags such as `--setup` are rejected by Orca for existing worktrees
+  // (`orca orchestration worker-start --help`), so we omit `--setup` when passing `id:<worktree>`.
+  const args = [
+    'orchestration',
+    'worker-start',
+    '--environment',
+    'local',
+    '--run',
+    params.runId,
+    '--task',
+    params.taskId,
+    '--retry-of',
+    params.retryOfDispatchId,
+    '--worktree',
+    `id:${params.worktreeId}`,
+    '--agent',
+    params.agent,
+  ];
+  if (params.model) {
+    args.push('--model', params.model);
+    if (params.effort) {
+      args.push('--effort', params.effort);
+    }
+  }
+  if (params.retryRequestId) {
+    args.push('--retry-request', params.retryRequestId);
+  }
+  args.push('--json');
+  return args;
 }

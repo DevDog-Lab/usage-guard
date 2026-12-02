@@ -8,8 +8,8 @@
     "node": ">=24.0.0"
   },
   "scripts": {
-    "build": "tsc",
-    "package": "tsc && node scripts/build-package.mjs",
+    "build": "rm -rf dist && tsc",
+    "package": "rm -rf dist && tsc && node scripts/build-package.mjs",
     "typecheck": "tsc --noEmit",
     "test": "node --test test/*.test.ts"
   },

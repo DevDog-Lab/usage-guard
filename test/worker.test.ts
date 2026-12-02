@@ -54,7 +54,7 @@ describe('Antigravity agy usage --json parser, i18n, StatusBar & AuditLogger', (
     const snap = parseAgyUsageJsonPayload(payload, readAt);
     assert.equal(snap.status, 'ok');
     assert.equal(snap.source, 'agy-usage-cli');
-    assert.equal(snap.serverTimestampAvailable, true);
+    assert.equal(snap.serverTimestampAvailable, false);
     assert.equal(snap.sourceUpdatedAt, readAt);
     assert.equal(snap.windows.length, 3);
 
