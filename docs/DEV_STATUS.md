@@ -2,9 +2,9 @@
 
 > **Purpose:** Single source of truth for current progress, key architectural decisions, open questions, and immediate next tasks so **Gemini Neon**, **Gemini Hydrogen**, **Codex**, or **Claude Code** can resume or take over cleanly at any moment.
 
-- **Last Updated:** 2026-12-02
+- **Last Updated:** 2026-12-03
 - **Current Coordinator:** Gemini Neon
-- **Current Phase:** Isolated Native Chat Worker Live Stop & AI-Free Auto-Resume Verified on Orca `1.4.286` (Restored to `dryRun: true`, `autoResume: false`, Legacy LaunchAgent Active)
+- **Current Phase:** Isolated Native Chat Worker Live Schedule Control + Live Quota Threshold Stop, Real Quota Window Reset (`1%` Post-Reset Rollover), Multi-Condition Hold, Completed/Manual-Stop Exclusion, and AI-Free Auto-Resume All Verified on Orca `1.4.286` (Restored to `dryRun: true`, `autoResume: false`, Legacy LaunchAgent Active)
 - **Target Orca Version:** `>= 1.4.260` (Verified on `1.4.286`, Host API `1.10`)
 - **Remote Push Status:** Local commits only (push prohibited until explicit user request)
 

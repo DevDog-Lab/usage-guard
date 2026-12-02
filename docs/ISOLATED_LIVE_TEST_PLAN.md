@@ -99,3 +99,24 @@ An isolated live test was executed against a disposable test worktree, a dedicat
 | Completed task exclusion & multi-condition hold | **Unit/Integration Verified Only** | Covered by automated tests (`test/orchestration.test.ts`); not re-run live to minimize quota spend. |
 
 Full restoration (`dryRun: true`, `autoResume: false`, `allowedRunIds: []`, `authorizedCallersByRun: {}`, test schedule deleted, test worker stopped, test terminal closed, test worktree removed, legacy LaunchAgent reloaded and heartbeat confirmed active) was verified immediately after the test. Total Codex 5h quota delta: `+1%` (weekly `+0%`).
+
+---
+
+## 7. Live Quota Control & Real Window Reset Verification (2026-12-02 – 2026-12-03, Orca `1.4.286`)
+
+A second isolated live test was executed on `codex:default:session` (5-hour window) using a temporary low threshold (`40%` vs live `53%`) ahead of a real scheduled quota reset, combined with a 5-minute secondary schedule rule (`00:00`–`00:05`), a pre-completed Task, and a manually stopped Task:
+
+| Verification Item | Live Result | Notes |
+| --- | --- | --- |
+| Live usage retrieval & `readAt` vs `sourceUpdatedAt` freshness | **PASSED (Live)** | Confirmed `readAt` updates on every tick while `sourceUpdatedAt` reflects Orca's ~10-minute background polling interval (Antigravity `agy usage --json` updates on every read). |
+| Quota threshold latch & direct stop (`40%` vs `53%`) | **PASSED (Live)** | Activated `codex:default:session` latch (`statusKind: stopped_usage`), retried transient `cannot stop from starting` automatically, and confirmed `worker.state = stopped` / `liveness = exited` (`stop_confirmed`). |
+| Refusal to release latch on wall-clock `resetsAt` passage alone | **PASSED (Live)** | After `resetsAt` passed while Orca's cached `sourceUpdatedAt` was still pre-reset, Usage Guard kept `latched: true` and refused premature resume. |
+| Multi-condition hold (`quota` + `schedule`) | **PASSED (Live)** | Displayed `statusKind: stopped_multiple` with both reasons, transitioned to `stopped_usage` when the schedule ended, and held until the real quota reset was observed. |
+| Real quota window reset detection (non-zero `1%` post-reset) | **PASSED (Live)** | When Orca refreshed into the new 5-hour window (`resetsAt` advanced +5h, `usedPercent: 1%`), Usage Guard released the latch with `lastReleaseReason: verified_new_quota_window` — confirming the 2026-12-02 `1%` incident cannot recur. |
+| AI-free autonomous auto-resume & work preservation | **PASSED (Live)** | Usage Guard autonomously invoked `worker-start --retry-of` via the authorized `run-use` handle, preserving `agent`, `model`, `effort`, `taskId`, `worktree` (`reused`), and uncommitted diff. |
+| Completed Task exclusion (`completed`) | **PASSED (Live)** | Task marked `completed` before reset was dropped (`reasonCodes: ["task_already_finished"]`) and never resumed. |
+| Manual stop preservation & duplicate launch prevention | **PASSED (Live)** | Manually stopped Task remained stopped; exactly one replacement worker launched (`active: 1`). |
+| Scope isolation (`allowedRunIds`) | **PASSED (Live)** | Unrelated active worker in another Run remained completely untouched. |
+| Error/outage/auth-failure/account-switch/estimated-only safety | **Unit/Integration Verified Only** | Verified via automated suites (`test/incident-regressions.test.ts`, `test/core.test.ts`, `test/codex-review-fixes.test.ts`); not fault-injected against live accounts. |
+
+Full restoration (`dryRun: true`, `autoResume: false`, `codex-5h: 90%`, `scheduleRules: []`, `allowedRunIds: []`, `authorizedCallersByRun: {}`, test worker stopped, test terminal closed, test worktree removed, legacy LaunchAgent reloaded and heartbeat confirmed active) was verified immediately after the test. Total Codex quota impact: `+2%` in the expiring window before reset, `1%` in the new window, weekly `+0%`.

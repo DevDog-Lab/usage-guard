@@ -131,7 +131,7 @@ Usage Guard は以下の 5 対象を厳密に区別します：
 
 | 対象種別 | 実行アダプター | 停止・再開方式 | 対応状況 |
 | --- | --- | --- | --- |
-| **1. オーケストレーション管理下 Native Chat Worker** (`structworker_*`・ローカル所有) | `OrchestrationExecutionAdapter` | `orca orchestration worker-stop` + `worker-start --retry-of`（**Task 再実行**：worktree・モデル・Effort を引き継ぎ） | **Orca `1.4.286` 隔離実機検証済み**: 時間帯による直接停止と `run-use` 権限を用いた AI 非介在の自律自動再開を確認／**`mode: "structured"` 起動への `agent.launch.before` 起動前拒否は発火せず（Orca API 制約・起動後の定期監視による停止は動作）** |
+| **1. オーケストレーション管理下 Native Chat Worker** (`structworker_*`・ローカル所有) | `OrchestrationExecutionAdapter` | `orca orchestration worker-stop` + `worker-start --retry-of`（**Task 再実行**：worktree・モデル・Effort を引き継ぎ） | **Orca `1.4.286` 隔離実機検証済み（Codex）**: 時間帯・利用枠閾値による直接停止、実リセット（リセット後 `1%` の新枠移行）検知、複数停止条件保持、完了済み/手動停止除外、および `run-use` 権限を用いた AI 非介在の自律自動再開を確認／**`mode: "structured"` 起動への `agent.launch.before` 起動前拒否は発火せず（Orca API 制約・起動後の定期監視による停止は動作）** |
 | **2. オーケストレーション管理下 Terminal Worker**（ローカル所有） | `OrchestrationExecutionAdapter` | 同一の公式 `worker-stop` / `worker-start --retry-of` | **実装済み・モック検証済み** |
 | **3. 司令塔の Native Chat** | `NativeChatExecutionAdapter` | 読み取り専用監視（`agents.list`） | **未対応（Orca 公式 API 未提供）** — 非公開 API・GUI 回避は不採用 |
 | **4. 独立した Native Chat** | `NativeChatExecutionAdapter` | 読み取り専用監視（`agents.list`） | **未対応（Orca 公式 API 未提供）** |
