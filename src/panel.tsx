@@ -522,7 +522,7 @@ export default function UsageGuardPanel() {
                 <Stack gap="none">
                   <Switch
                     label={
-                      locale === 'ja'
+                      lang === 'ja'
                         ? '空き Run へ自動権限紐付け'
                         : 'Auto-bind vacant Runs'
                     }
@@ -533,7 +533,7 @@ export default function UsageGuardPanel() {
                     }
                   />
                   <Text size="xs" muted>
-                    {locale === 'ja'
+                    {lang === 'ja'
                       ? '司令塔が空の Run を自動再開時に自動紐付け（既存司令塔は乗っ取りません）'
                       : 'Automatically bind vacant Runs on resume (never usurps active coordinators)'}
                   </Text>
