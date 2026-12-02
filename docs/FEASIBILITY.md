@@ -20,6 +20,12 @@
 | Declarative UI (`components`) | `main` (`c7e5be695bf7`) | `https://github.com/stablyai/orca/blob/main/docs/reference/plugin-declarative-ui.md` |
 | Official Worker+Panel Example | `hello-worker-panel` | `https://github.com/stablyai/orca/tree/main/examples/plugins/hello-worker-panel` |
 | Orca Usage Tracking Docs | Live docs | `https://orca.dev/docs/agents/usage-tracking` |
+| Orca Rate-Limits Source | `main` (`c7e5be695bf7`) | `https://github.com/stablyai/orca/tree/main/src/main/rate-limits` |
+| Orca Issue #21746 (CLI/RPC usage JSON) | Open | `https://github.com/stablyai/orca/issues/21746` |
+| Orca Issue #33138 (`orca account usage`) | Open | `https://github.com/stablyai/orca/issues/33138` |
+| Orca Issue #25727 (Web client rate-limits RPC) | Closed | `https://github.com/stablyai/orca/issues/25727` |
+| Orca Issue #23580 (Usage provider contract) | Open | `https://github.com/stablyai/orca/issues/23580` |
+| Antigravity Reference (non-dependency) | `main` | `https://github.com/DevDog-Lab/ANTIGRAVITY_USAGE_PLUGIN` |
 | Installed Orca Typings | `1.4.286` | `/Applications/Orca.app/Contents/Resources/plugins/types/orca-host.d.ts`, `orca-worker.d.ts` |
 | Installed Orca CLI | `1.4.286` | `/Applications/Orca.app/Contents/Resources/bin/orca` |
 
@@ -62,27 +68,41 @@ Usage Guard requires `"execution": "trusted-worker"` because background scheduli
 - Inspected all 41 methods in `orca-host.d.ts`. None return provider quota percentages, windows, or reset times.
 - `agent.listSessions` (`history:read`) returns only per-session `messageCount` and `totalTokens`, which cannot determine 5-hour / weekly / monthly plan limits.
 
-#### Finding B: Official `orca account list --json` Returns Live `rateLimits` (Verified on 1.4.286)
-- Verified live on installed Orca `1.4.286`: running `orca account list --json` returns `result.rateLimits` containing Orca's own tracked usage state without invoking any LLM inference or touching internal DBs directly.
-- `plugin-authoring.md` explicitly confirms that a `trusted-worker` inherits `ORCA_USER_DATA_PATH` (and `APPDATA`/`LOCALAPPDATA` on Windows) specifically *"so the `orca` CLI reaches the running app."*
-- Observed schema in `result.rateLimits`:
-  - Providers present: `claude`, `codex`, `zcode` (GLM Coding Plan), `opencodeGo`, `kimi`, `minimax`, `grok`, `cursor`, `muse`.
-  - Window objects (`session`, `weekly`, `monthly`): `{ usedPercent: number, windowMinutes: number, resetsAt: number, resetDescription: string | null }`.
-  - Metadata: `planType`, `updatedAt`, `status`, `error`, `usageMetadata`.
-  - Multi-account arrays: `inactiveClaudeAccounts`, `inactiveCodexAccounts`.
-- **Live Observations (no credentials printed or stored):**
-  - `codex`: returned live `session` and `weekly` `usedPercent`, `windowMinutes`, and `resetsAt`.
-  - `zcode` (GLM Coding Plan): returned live `session` and `monthly` `usedPercent`, `windowMinutes`, and `resetsAt`.
-  - `claude`: returned structured `status` / `error` / `usageMetadata` when unconfigured or unavailable (cleanly distinguishable from `0%`).
-- **Stability Caveat:** `result.rateLimits` is part of the `orca` CLI JSON output, **not** the frozen Host API 1.x contract. Usage Guard must validate the response with a strict schema parser and fail-safe to `state: "unknown" | "error"` (never `0%`) if fields are missing, stale, or changed.
+#### Finding B: Official `orca account list --json` & Orca Internal Rate-Limit Architecture (Verified on `1.4.286` & `src/main/rate-limits`)
+- **Live Verification (`orca account list --json` on Orca `1.4.286`):**
+  - Execution latency: **~155–192 ms** across two consecutive calls spaced 2 seconds apart.
+  - **Caching & Zero Side Effects:** All 9 provider `updatedAt` timestamps remained identical across consecutive calls (`updatedAt_changed = false`). This confirms Issue #33138 (*"`orca account list` explicitly skips the usage refresh; it reads the host's last snapshot"*): polling `orca account list --json` triggers **no external provider API requests** and incurs **no rate-limit or LLM cost**.
+  - **Critical Staleness Finding (`src/main/rate-limits/service/service-polling.ts`):**
+    - Orca's `RateLimitServicePolling.shouldBackgroundPoll()` returns `false` when `this.usageViewers === 0` AND the desktop window is unfocused, minimized, or hidden (*"UI-only polling pauses while inactive to save CLI/API budget; activation refreshes it"*).
+    - `STALE_THRESHOLD_MS` in Orca is **30 minutes** (`30 * 60 * 1000`), and `LONG_STALE_THRESHOLD_MS` is **24 hours**.
+    - **Implication for Usage Guard:** During unattended or background runs when Orca is not focused, `orca account list --json` may return a snapshot whose `updatedAt` stops advancing. Usage Guard MUST check `updatedAt` freshness against a configurable staleness window and NEVER treat a stale snapshot as fresh `0%` for auto-resume.
+  - **Internal RPCs (`accounts.list`, `accounts.subscribe`) vs Official Public Support:**
+    - `accounts.list` and `accounts.subscribe` are **Orca internal daemon/runtime RPCs** used by the desktop renderer, web client (Issue #25727), mobile companion, and the `orca` CLI.
+    - They are **NOT** exposed in Plugin Host API `1.10` (`orca.host.call` rejects them with `unknown_method`). Usage Guard MUST NOT connect directly to Orca's internal daemon socket or call private RPCs.
+    - `orca account list --json` is an **official CLI command** (and `plugin-authoring.md` documents that `trusted-worker` inherits `ORCA_USER_DATA_PATH` so the `orca` CLI reaches the running app), but `result.rateLimits` is **not** covered by the frozen Host API 1.x contract. Usage Guard will isolate it behind `OrcaCliUsageAdapter` with strict runtime schema validation, ready to swap to official `orca account usage --json` (Issues #21746 / #33138) or Host API `usage.read` once shipped.
+- **Exact `ProviderRateLimits` / `RateLimitWindow` Schema (`src/shared/agent-usage/rate-limits/rate-limit-types.ts`):**
+  - `RateLimitWindow`: `{ usedPercent: number (0–100), windowMinutes: number (e.g. 300=5h, 10080=7d), resetsAt: number | null, resetDescription: string | null }`.
+  - `ProviderRateLimitStatus`: `'idle' | 'fetching' | 'ok' | 'error' | 'unavailable'`.
+  - `UsageRateLimitFailureKind`: `'missing-credentials' | 'stale-token' | 'refreshable-credentials-without-token' | 'delegated-refresh-required' | 'deferred-by-live-session' | 'keychain-unavailable' | 'missing-scope' | 'no-subscription' | 'network' | 'server' | 'parse' | 'rate-limited' | 'cli-unavailable' | 'usage-unavailable' | 'unknown'`.
+  - `UsageReadingAccount`: `{ accountId: string | null, runtime: 'host' | 'wsl', wslDistro: string | null }` (carried in `usageMetadata.readingAccount` / `attemptedAccount` / `authFailureAccount` for Claude/Codex account attribution).
+  - Multi-account arrays: `inactiveClaudeAccounts`, `inactiveCodexAccounts` in `result.rateLimits`.
 
-#### Finding C: Direct Provider Adapters (Secondary / Optional, Zero-LLM)
-| Provider / Harness | Primary Source | Optional Direct Source | Status |
-| --- | --- | --- | --- |
-| **GLM Coding Plan (Z.ai / ZCode)** | `orca account list --json` (`rateLimits.zcode`) | `GET https://api.z.ai/api/monitor/usage/quota/limit` with user-supplied API key in `secrets:own` *(unverified live in Phase 0; requires isolated test with test key)* | **Verified (via Orca CLI)** / Candidate (Direct API) |
-| **Codex (OpenAI)** | `orca account list --json` (`rateLimits.codex`) | Local Codex session logs *(secondary, unverified format stability)* | **Verified (via Orca CLI)** |
-| **Claude Code (Anthropic)** | `orca account list --json` (`rateLimits.claude`) | Claude Code `statusLine` stdin `rate_limits` (`five_hour`, `seven_day`) requires user shell config; no official public quota REST API for Pro/Max | **Verified schema (via Orca CLI)**; live populated reading **Unverified** on this machine (no active Claude usage data configured) |
-| **Gemini / Antigravity** | **Not provided by Orca** (`orca.dev/docs/agents/usage-tracking`: *"Orca no longer reads Antigravity usage or displays its quota"*) | No official public quota API verified | **Unsupported for Usage** (schedule control only where execution control applies) |
+#### Finding C: Expanded Provider Coverage (All Orca-Tracked Providers + Other Agents)
+Usage Guard uses a provider-agnostic `UsageProviderAdapter` interface decoupled from execution control, prioritizing Orca's built-in `rateLimits` (10 providers in `src/main/rate-limits/providers/`) and adding standalone adapters only where Orca cannot supply usage.
+
+| Provider / Agent | In Orca `src/main/rate-limits` | Primary Usage Source | Fallback / Reference Source | Verification Status (2026-12-02) |
+| --- | --- | --- | --- | --- |
+| **Codex (OpenAI)** | Yes (`codex`) | `orca account list --json` (`rateLimits.codex`: `session`, `weekly`, `planType`, `rateLimitResetCredits`) | Local Codex session `rate_limits` (lower bound only; Issue #21746) | **Live-verified** on this Mac (`session` + `weekly` `ok`) |
+| **ZCode / GLM Coding Plan (Z.ai / Zhipu)** | Yes (`zcode`) | `orca account list --json` (`rateLimits.zcode`: `session`, `monthly`, `planType`) | Optional direct `GET https://api.z.ai/api/monitor/usage/quota/limit` (`secrets:own`) | **Live-verified** on this Mac (`session` + `monthly` `ok`); direct API **Unverified** |
+| **Claude Code (Anthropic)** | Yes (`claude`) | `orca account list --json` (`rateLimits.claude`: `session`, `weekly`, `readingAccount`) | Claude Code `statusLine` `rate_limits` (requires user shell setup) | **Schema-verified** via Orca source & CLI (`status: unavailable` locally); **Live-account Unverified** |
+| **OpenCode Go** | Yes (`opencode-go`) | `orca account list --json` (`rateLimits.opencodeGo`: `session`, `weekly`, `monthly`) | `GET https://opencode.ai/zen/go/v1/usage` (Issue #21746) | **Schema-verified** via Orca source & CLI; **Live-account Unverified** |
+| **Kimi Code** | Yes (`kimi`) | `orca account list --json` (`rateLimits.kimi`) | Orca source / mock tests | **Schema-verified**; **Live-account Unverified** |
+| **MiniMax** | Yes (`minimax`) | `orca account list --json` (`rateLimits.minimax`) | Orca source / mock tests | **Schema-verified**; **Live-account Unverified** |
+| **Grok** | Yes (`grok`) | `orca account list --json` (`rateLimits.grok`) | Orca source / mock tests | **Schema-verified**; **Live-account Unverified** |
+| **Cursor** | Yes (`cursor`) | `orca account list --json` (`rateLimits.cursor`, monthly plan) | Orca source / mock tests | **Schema-verified**; **Live-account Unverified** |
+| **Muse Code** | Yes (`muse`) | `orca account list --json` (`rateLimits.muse`, local token accounting — no price estimate; do NOT auto-resume from estimated tokens alone) | Orca source / mock tests | **Schema-verified**; **Live-account Unverified** |
+| **Antigravity / Gemini** | Directory exists (`antigravity`), but **disabled in Orca** (`orca.dev/docs/agents/usage-tracking`: *"Orca no longer reads Antigravity usage or displays its quota"*) | Standalone optional adapter (inspired by `DevDog-Lab/ANTIGRAVITY_USAGE_PLUGIN` official `agy` Status Line + `/usage` pattern, **without depending on that plugin**) | Schedule-only control always available | **Orca-unsupported**; standalone adapter **Design-only / Unverified** |
+| **Other Orca Agents** (`pi`, `droid`, `devin`, `copilot`, `qwen-code`, `qoder`, `kiro`, `hermes`, etc.) | No | None (Usage `unsupported`) | **Schedule control still available** (for terminal sessions); pluggable `UsageProviderAdapter` ready when official CLI/API or Orca support arrives | **Schedule-only / Usage Unsupported** |
 
 > **Network Constraint:** Sandboxed UI panels have `connect-src 'none'`. All CLI invocations and optional direct HTTP polling must execute exclusively inside the `trusted-worker` Node process.
 
