@@ -19,16 +19,16 @@
       }
     ],
     "events": [
-      "workspace.created",
-      "workspace.removed",
-      "workspace.changed",
-      "agent.status.changed"
+      { "on": "workspace.created" },
+      { "on": "workspace.removed" },
+      { "on": "workspace.changed" },
+      { "on": "agent.status.changed" }
     ],
     "hooks": [
-      "agent.launch.before",
-      "agent.prompt.before",
-      "terminal.send",
-      "agent.tool.before"
+      { "event": "agent.launch.before" },
+      { "event": "agent.prompt.before" },
+      { "event": "terminal.send" },
+      { "event": "agent.tool.before" }
     ],
     "settings": [
       {

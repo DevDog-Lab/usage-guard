@@ -182,3 +182,85 @@ export function normalizeAntigravitySnapshot(
     windows,
   };
 }
+
+/**
+ * Parses the official `agy usage --json` CLI output (`command.data.groups[].buckets[]`).
+ * Live-verified on macOS to consume 0 tokens (`num_turns: 0`, `total_tokens: 0`) and
+ * works even while Antigravity is paused or idle.
+ *
+ * Normalizes epoch-zero reset_time (`1970-01-01T00:00:00Z`) to `resetsAt: null`.
+ */
+export function parseAgyUsageJsonPayload(
+  payload: unknown,
+  readAt: number = Date.now(),
+): UsageSnapshot {
+  if (!isRecord(payload) || payload['status'] !== 'SUCCESS') {
+    return {
+      provider: 'antigravity',
+      source: 'agy-usage-cli',
+      status: 'error',
+      readAt,
+      sourceUpdatedAt: null,
+      serverTimestampAvailable: true,
+      accountFingerprint: null,
+      windows: [],
+      errorCode: 'agy_usage_cli_failed',
+    };
+  }
+
+  const command = isRecord(payload['command']) ? payload['command'] : null;
+  const data = command && isRecord(command['data']) ? command['data'] : null;
+  const groups = data && Array.isArray(data['groups']) ? data['groups'] : null;
+  if (!groups) {
+    return {
+      provider: 'antigravity',
+      source: 'agy-usage-cli',
+      status: 'error',
+      readAt,
+      sourceUpdatedAt: null,
+      serverTimestampAvailable: true,
+      accountFingerprint: null,
+      windows: [],
+      errorCode: 'agy_usage_missing_groups',
+    };
+  }
+
+  const windows: QuotaWindowReading[] = [];
+  for (const group of groups) {
+    if (!isRecord(group) || !Array.isArray(group['buckets'])) continue;
+    for (const bucket of group['buckets']) {
+      if (!isRecord(bucket) || typeof bucket['id'] !== 'string') continue;
+      const id = bucket['id'];
+      const rawFrac = bucket['remaining_fraction'];
+      const validFrac = isNonNegativeFinite(rawFrac) && rawFrac <= 1 ? rawFrac : null;
+      const usedPercent =
+        validFrac !== null ? Math.round((1 - validFrac) * 1000) / 10 : null;
+
+      // Epoch-zero (1970-01-01T00:00:00Z -> 0ms) is emitted for unused 100% buckets; treat as null.
+      const parsedReset = parseIsoTimestamp(bucket['reset_time']);
+      const resetsAt = parsedReset !== null && parsedReset > 86_400_000 ? parsedReset : null;
+
+      const { windowKind, windowMinutes } = classifyBucket(id);
+      windows.push({
+        quotaKey: `antigravity:default:${id}`,
+        windowKind,
+        windowMinutes,
+        usedPercent,
+        resetsAt,
+        estimatedOnly: false,
+      });
+    }
+  }
+
+  return {
+    provider: 'antigravity',
+    source: 'agy-usage-cli',
+    status: windows.length > 0 ? 'ok' : 'unavailable',
+    readAt,
+    sourceUpdatedAt: windows.length > 0 ? readAt : null,
+    serverTimestampAvailable: true,
+    accountFingerprint: 'default',
+    windows,
+  };
+}
+

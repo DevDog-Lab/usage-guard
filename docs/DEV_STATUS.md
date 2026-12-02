@@ -19,6 +19,7 @@
 | Architecture Design (`docs/ARCHITECTURE.md`) | **Done** | Covers Usage cache staleness, Antigravity standalone adapter & coexistence, self-hook exemption (`ControlTransactionRegistry`), dual-axis extensibility. |
 | Implementation Plan & Handoff Guide (`docs/IMPLEMENTATION_PLAN.md`) | **Done** | Execution control verification prioritized ahead of full panel UI; task breakdown ready for Gemini Hydrogen. |
 | Phase 1 Core Engines, Adapters & Mock Suite (`T1.1`–`T1.7`) | **Done** | Implemented pure core (`freshness`, `schedule`, `quota-latch`, `overrides`, `policy`, `identity`, `transactions`), adapters (`orca-cli`, `antigravity`, `bin/antigravity-statusline-receiver.mjs`), execution (`HookGuard`, `ExecutionController`), and 17/17 passing unit/mock tests (`pnpm run typecheck && pnpm run build && pnpm test`). |
+| Phase 2–3 Orchestration Adapter, Conflict Guard, Worker, Runners, i18n, Audit & Zero-Quota Live Validation (`T2.1`–`T2.4`) | **Done** | Verified TOKUZO Native Chat worker stop (`ctx_6122780f1339`) read-only; verified `agy usage --json` zero-token live output; implemented `OrchestrationExecutionAdapter`, `NativeChatExecutionAdapter`, `LegacySkillConflictGuard`, `OrcaCliUsageAdapter` & `AntigravityStandaloneAdapter` runners, EN/JA i18n, `AuditLogger`, `StatusBar`, and `src/worker.ts`. Passed 25/25 tests, `orca plugin validate .` (`ok`), and zero-quota live runner + legacy heartbeat detection checks. |
 
 ---
 
@@ -45,11 +46,15 @@
 3. **Native Chat Hook Coverage:** Verify whether `agent.launch.before` / `agent.prompt.before` fire for `kind: "chat"` sessions.
 4. **Orca Upstream Usage Refresh API:** Monitor `stablyai/orca` Issues `#21746` and `#33138` for official `orca account usage --json` or Host API `usage.read`.
 5. **Unverified Providers (Live Account):** `claude` (Anthropic), `opencode-go`, `kimi`, `minimax`, `grok`, `cursor`, `muse`, and Z.ai direct API endpoint remain `schema-verified` / `mock-verified` only until tested with live accounts.
+6. **Orca Plugin Packaging with `node_modules` Symlinks:** `orca plugin validate .` passed (`ok`), while `orca plugin inspect .` flagged pnpm symlinks under `node_modules/.pnpm/`. Before running `orca plugin dev load`, use a clean built package directory (excluding `node_modules`, since Usage Guard has zero runtime dependencies) or `npm install --no-symlink` / `.orcaignore` verification.
 
 ---
 
 ## 4. Next Immediate Tasks
 
-- [x] **T1.1–T1.7 (Phase 1):** Scaffolded project (`package.json`, `tsconfig.json`, `.gitignore`, `orca-plugin.json`), implemented pure core engines, usage adapter parsers, standalone Antigravity receiver, execution controller + `HookGuard`, and verified 17/17 tests.
-- [ ] **Phase 2 (Priority Execution Control Live Verification):** Request explicit user approval before running minimal quota-consuming tests (`V2` Active Interrupt, `V4` Opt-In Continuation) on isolated `codex`, `claude` (Z.ai GLM), `antigravity`, and `zcode` terminal sessions; non-quota tests (`V1` Hook Self-Exemption, `V3` Session Restore) can run in an isolated workspace without quota spend.
-- [ ] **Phase 3/4 (Hydrogen Handoff Candidates):** `T3.1` (`OrcaCliUsageAdapter` subprocess runner), `T3.2` (Antigravity `configure` helper with isolated temp `$HOME` tests), `T4.1` (`src/worker.ts` entrypoint + `storage:own` + sleep/wake reconciler), `T4.2` (Status Bar & EN/JA i18n), `T4.3` (Redacted `AuditLogger`).
+- [x] **T1.1–T1.7 (Phase 1):** Scaffolded project, implemented pure core engines, usage adapter parsers, standalone Antigravity receiver, execution controller + `HookGuard`, and verified 17/17 tests.
+- [x] **T2.1–T2.4 (Phase 2–3):** Implemented `OrchestrationExecutionAdapter`, `NativeChatExecutionAdapter`, `LegacySkillConflictGuard`, `agy usage --json` + `orca account list --json` runners, EN/JA i18n, `AuditLogger`, `StatusBar`, and `src/worker.ts`; passed 25/25 tests, `orca plugin validate .`, and zero-quota live checks.
+- [ ] **Phase 4/5 (Next — Hydrogen Handoff Candidates):**
+  - Wire full `OrchestrationExecutionAdapter` + `storage:own` persistence into `src/worker.ts` (with live `orca orchestration worker-list`/`worker-show`/`worker-stop`/`worker-start` CLI bridge, guarded by `dryRun: true` & `LegacySkillConflictGuard`).
+  - Build Declarative TSX Panel UI (`components`) with EN/JA parity, 5-target support matrix, rules editor, dry-run/auto-resume toggles, legacy conflict warning banner, and redacted audit log viewer.
+  - Author full-parity `README.md` (EN) & `README.ja.md` (JA) + `CHANGELOG.md` + clean build-output packaging (without `node_modules` symlinks) for `orca plugin inspect` / `dev load`.
