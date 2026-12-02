@@ -58,6 +58,11 @@ export interface QuotaWindowReading {
   readonly estimatedOnly: boolean;
 }
 
+export type ResetDetectionCapability =
+  | 'reset_timestamp_advance'
+  | 'reset_timestamp_unreliable'
+  | 'none';
+
 export interface UsageSnapshot {
   /** Provider ID matching SessionIdentity.provider or Orca rate-limit provider ID. */
   readonly provider: string;
@@ -71,6 +76,8 @@ export interface UsageSnapshot {
   readonly sourceUpdatedAt: number | null;
   /** False when source only provides local receipt time, not server fetch time (e.g. Antigravity Status Line). */
   readonly serverTimestampAvailable: boolean;
+  /** Declares how reliably this adapter can prove a quota window rollover. */
+  readonly resetDetectionCapability?: ResetDetectionCapability;
   /** Non-secret account fingerprint associated with this snapshot, if known. */
   readonly accountFingerprint: string | null;
   /** Quota windows reported in this snapshot. */
@@ -127,9 +134,14 @@ export interface QuotaRule {
 
 export interface QuotaLatchState {
   readonly quotaKey: string;
+  readonly provider?: string;
+  readonly accountFingerprint?: string | null;
   readonly latched: boolean;
   readonly latchedAt: number | null;
+  /** Underlying `sourceUpdatedAt` observed when this latch activated. */
+  readonly latchedObservedAt?: number | null;
   readonly latchedPercent: number | null;
+  /** Reset timestamp (`resetsAt`) of the quota window that triggered this latch. */
   readonly expectedResetsAt: number | null;
   readonly lastEvaluatedAt: number;
   readonly lastReleaseReason: string | null;

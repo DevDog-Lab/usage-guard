@@ -58,11 +58,23 @@ export interface TrackedOrchestrationWorker {
   readonly resumeError: string | null;
   readonly resumeUncertain: boolean;
   readonly resumeFailed: boolean;
+  /** Structured reason why auto-resume is currently held (shown in UI & audit log). */
+  readonly holdReason?: string | null;
+}
+
+export interface RunAuthorityInfo {
+  readonly status: string | null;
+  readonly coordinatorHandle: string | null;
+  readonly worktreeExists?: boolean;
 }
 
 export interface OrchestrationCliBridge {
   listWorkers(): Promise<readonly OrchestrationWorkerSnapshot[]>;
   getWorkerLaunchEffort(dispatchId: string): Promise<string | null>;
+  /** Reads latest Task status (`completed`, `cancelled`, `in_progress`, etc.) before resuming. */
+  getTaskStatus?(runId: string, taskId: string): Promise<string | null>;
+  /** Reads Run status & coordinator_handle before resuming to enforce Orca authority rules. */
+  getRunAuthority?(runId: string, worktreeId: string | null): Promise<RunAuthorityInfo>;
   stopWorker(dispatchId: string, retryRequestId: string | null): Promise<OrchestrationStopReceipt>;
   startWorkerRetry(params: {
     readonly runId: string;
@@ -73,6 +85,7 @@ export interface OrchestrationCliBridge {
     readonly model: string | null;
     readonly effort: string | null;
     readonly retryRequestId: string | null;
+    readonly callerHandle?: string | null;
   }): Promise<OrchestrationStartReceipt>;
 }
 
@@ -81,6 +94,11 @@ export interface OrchestrationAdapterOptions {
   readonly autoResume: boolean;
   readonly maxAttempts?: number;
   readonly retryGapMs?: number;
+  /**
+   * Optional user-approved caller handle owned by Usage Guard for a specific Run.
+   * Usage Guard NEVER creates monitoring terminals or usurps existing coordinators without approval.
+   */
+  readonly authorizedCallerForRun?: (runId: string) => string | null;
   readonly nowFn?: () => number;
 }
 
@@ -95,6 +113,9 @@ export interface OrchestrationTickEvent {
     | 'resume_confirmed'
     | 'resume_failed'
     | 'resume_uncertain'
+    | 'resume_held'
+    | 'task_already_finished'
+    | 'run_already_ended'
     | 'superseded'
     | 'manual_stop_respected';
   readonly dispatchId: string;
@@ -358,11 +379,20 @@ export class OrchestrationExecutionAdapter {
 
       // 2e. Check resume eligibility
       const policy = params.policyForTracked(record);
-      if (!this.options.autoResume || !policy.eligibleForAutoResume) {
+      if (!this.options.autoResume) {
+        continue;
+      }
+      if (!policy.eligibleForAutoResume) {
+        const reason =
+          policy.resumeBlockers.join(', ') ||
+          policy.activeStopReasons.map((r) => r.code).join(', ') ||
+          'policy_blocked';
+        nextTracked.set(dispatchId, { ...record, holdReason: reason });
         continue;
       }
 
       if (params.legacySkillActive) {
+        nextTracked.set(dispatchId, { ...record, holdReason: 'legacy_skill_conflict' });
         events.push({
           kind: 'conflict_blocked',
           dispatchId,
@@ -385,7 +415,106 @@ export class OrchestrationExecutionAdapter {
       }
 
       if (!record.taskId || !record.worktreeId || !record.agent) {
+        nextTracked.set(dispatchId, { ...record, holdReason: 'missing_task_worktree_or_agent' });
         continue;
+      }
+
+      // 2f. Pre-resume Task status verification (never re-run completed/cancelled tasks!)
+      if (this.bridge.getTaskStatus) {
+        try {
+          const taskStatus = await this.bridge.getTaskStatus(record.runId, record.taskId);
+          if (
+            taskStatus === 'completed' ||
+            taskStatus === 'cancelled' ||
+            taskStatus === 'canceled'
+          ) {
+            events.push({
+              kind: 'task_already_finished',
+              dispatchId,
+              detail: `Task ${record.taskId} is ${taskStatus}; removed from resume standby`,
+            });
+            nextTracked.delete(dispatchId);
+            continue;
+          }
+          if (!taskStatus) {
+            nextTracked.set(dispatchId, { ...record, holdReason: 'task_status_unverifiable' });
+            events.push({
+              kind: 'resume_held',
+              dispatchId,
+              detail: `Cannot verify Task ${record.taskId} status; holding resume safely`,
+            });
+            continue;
+          }
+        } catch (err) {
+          const msg = redactSensitiveText(err instanceof Error ? err.message : 'orca_unreachable');
+          nextTracked.set(dispatchId, { ...record, holdReason: `orca_unreachable:${msg}` });
+          events.push({
+            kind: 'resume_held',
+            dispatchId,
+            detail: `Orca unreachable during task check (${msg}); holding resume safely`,
+          });
+          continue;
+        }
+      }
+
+      // 2g. Pre-resume Run status, worktree & coordinator authority verification
+      let callerHandle: string | null = this.options.authorizedCallerForRun?.(record.runId) ?? null;
+      if (this.bridge.getRunAuthority) {
+        try {
+          const auth = await this.bridge.getRunAuthority(record.runId, record.worktreeId);
+          if (
+            auth.status === 'completed' ||
+            auth.status === 'ended' ||
+            auth.status === 'cancelled' ||
+            auth.status === 'canceled'
+          ) {
+            events.push({
+              kind: 'run_already_ended',
+              dispatchId,
+              detail: `Run ${record.runId} is ${auth.status}; removed from resume standby`,
+            });
+            nextTracked.delete(dispatchId);
+            continue;
+          }
+          if (auth.worktreeExists === false) {
+            nextTracked.set(dispatchId, { ...record, holdReason: 'worktree_missing' });
+            events.push({
+              kind: 'resume_held',
+              dispatchId,
+              detail: `Worktree missing for ${dispatchId}; holding resume`,
+            });
+            continue;
+          }
+          if (auth.coordinatorHandle && auth.coordinatorHandle !== callerHandle) {
+            // NEVER replace or usurp an existing coordinator!
+            nextTracked.set(dispatchId, { ...record, holdReason: 'authority_coordinator_present' });
+            events.push({
+              kind: 'resume_held',
+              dispatchId,
+              detail: `Existing coordinator owns Run ${record.runId}; deferring resume without takeover`,
+            });
+            continue;
+          }
+          if (!auth.coordinatorHandle && !callerHandle) {
+            // NEVER create a monitoring terminal or bind coordinator without explicit user approval!
+            nextTracked.set(dispatchId, { ...record, holdReason: 'authority_missing_vacant_run' });
+            events.push({
+              kind: 'resume_held',
+              dispatchId,
+              detail: `Run ${record.runId} has no authorized Usage Guard caller handle; holding resume`,
+            });
+            continue;
+          }
+        } catch (err) {
+          const msg = redactSensitiveText(err instanceof Error ? err.message : 'orca_unreachable');
+          nextTracked.set(dispatchId, { ...record, holdReason: `orca_unreachable:${msg}` });
+          events.push({
+            kind: 'resume_held',
+            dispatchId,
+            detail: `Orca unreachable during authority check (${msg}); holding resume safely`,
+          });
+          continue;
+        }
       }
 
       if (record.lastAttemptAt !== null && now - record.lastAttemptAt < retryGapMs) {
@@ -393,7 +522,7 @@ export class OrchestrationExecutionAdapter {
       }
 
       if (record.attempts >= maxAttempts) {
-        nextTracked.set(dispatchId, { ...record, resumeFailed: true });
+        nextTracked.set(dispatchId, { ...record, resumeFailed: true, holdReason: 'max_attempts_reached' });
         events.push({
           kind: 'resume_failed',
           dispatchId,
@@ -416,13 +545,14 @@ export class OrchestrationExecutionAdapter {
         ...record,
         attempts: record.attempts + 1,
         lastAttemptAt: now,
+        holdReason: null,
       };
       nextTracked.set(dispatchId, preAttempt);
       if (params.onStateChange) {
         await params.onStateChange(nextTracked);
       }
 
-      const updated = await this.executeResume(record, now, events);
+      const updated = await this.executeResume(record, now, events, callerHandle);
       nextTracked.set(dispatchId, updated);
       if (params.onStateChange) {
         await params.onStateChange(nextTracked);
@@ -477,6 +607,7 @@ export class OrchestrationExecutionAdapter {
     record: TrackedOrchestrationWorker,
     now: number,
     events: OrchestrationTickEvent[],
+    callerHandle: string | null = null,
   ): Promise<TrackedOrchestrationWorker> {
     const attemptRecord: TrackedOrchestrationWorker = {
       ...record,
@@ -494,6 +625,7 @@ export class OrchestrationExecutionAdapter {
         model: record.model,
         effort: record.effort,
         retryRequestId: record.resumeRequestId,
+        ...(callerHandle ? { callerHandle } : {}),
       });
 
       if (

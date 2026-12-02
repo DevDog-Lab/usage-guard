@@ -150,7 +150,6 @@ export function normalizeAntigravitySnapshot(
     };
   }
 
-  const accountPart = sanitized.accountFingerprint ?? 'default';
   const windows: QuotaWindowReading[] = [];
 
   for (const bucket of sanitized.buckets) {
@@ -163,8 +162,10 @@ export function normalizeAntigravitySnapshot(
           : Math.max(0.01, Math.round((1 - bucket.remainingFraction) * 1000) / 10)
         : null;
 
+    // Codex #11: Use consistent `antigravity:default:<bucketId>` quotaKey across CLI & passive fallback
+    // while keeping `accountFingerprint` on the snapshot for same-account verification.
     windows.push({
-      quotaKey: `antigravity:${accountPart}:${bucket.id}`,
+      quotaKey: `antigravity:default:${bucket.id}`,
       windowKind,
       windowMinutes,
       usedPercent,
@@ -180,6 +181,7 @@ export function normalizeAntigravitySnapshot(
     readAt,
     sourceUpdatedAt: sanitized.receivedAt,
     serverTimestampAvailable: false,
+    resetDetectionCapability: 'reset_timestamp_advance',
     accountFingerprint: sanitized.accountFingerprint,
     windows,
   };
@@ -270,6 +272,7 @@ export function parseAgyUsageJsonPayload(
     readAt,
     sourceUpdatedAt: hasAnyValidReading ? readAt : null,
     serverTimestampAvailable: false,
+    resetDetectionCapability: 'reset_timestamp_advance',
     accountFingerprint: 'default',
     windows,
   };

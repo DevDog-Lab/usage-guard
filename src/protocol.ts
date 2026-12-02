@@ -31,12 +31,15 @@ export interface PanelWorkerView {
   readonly stopConfirmed: boolean;
   readonly replacementDispatchId: string | null;
   readonly resumeUncertain: boolean;
+  readonly holdReason: string | null;
   readonly stopReasons: readonly string[];
   readonly lastError: string | null;
 }
 
 export interface LegacyComparisonSummary {
   readonly active: boolean;
+  readonly legacyStopActive: boolean;
+  readonly legacyResumeActive: boolean;
   readonly launchAgentLoaded: boolean;
   readonly heartbeatAgeMs: number | null;
   readonly pendingLegacyHolds: readonly string[];

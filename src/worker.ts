@@ -213,6 +213,8 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
   let latestWorkers: readonly OrchestrationWorkerSnapshot[] = [];
   let latestLegacyConflict: LegacyConflictCheckResult = {
     active: false,
+    legacyStopActive: false,
+    legacyResumeActive: false,
     launchAgentLoaded: false,
     heartbeatAt: null,
     ageMs: null,
@@ -266,6 +268,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       identity,
       scheduleRules: state.config.scheduleRules,
       quotaLatches: latches,
+      requiredQuotaKeys: providerRules.map((r) => r.quotaKey),
       usageSnapshot: snap,
       hasQuotaRules: providerRules.length > 0,
       manualPaused:
@@ -310,6 +313,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         stopConfirmed: tracked?.stopConfirmedAt !== null && tracked !== undefined,
         replacementDispatchId: tracked?.replacementDispatchId ?? null,
         resumeUncertain: tracked?.resumeUncertain ?? false,
+        holdReason: tracked?.holdReason ?? null,
         stopReasons: policy.activeStopReasons.map((r) => r.code),
         lastError: tracked?.resumeError ?? tracked?.stopError ?? null,
       };
@@ -359,6 +363,8 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       config: state.config,
       legacyConflict: {
         active: latestLegacyConflict.active,
+        legacyStopActive: latestLegacyConflict.legacyStopActive,
+        legacyResumeActive: latestLegacyConflict.legacyResumeActive,
         launchAgentLoaded: latestLegacyConflict.launchAgentLoaded,
         heartbeatAgeMs: latestLegacyConflict.ageMs,
         pendingLegacyHolds: latestLegacyConflict.pendingLegacyHolds,
@@ -554,7 +560,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         lastUsageReadAt = nowWall;
       }
 
-      // 2. Update quota latches deterministically from latest snapshots
+      // 2. Update quota latches deterministically from latest snapshots (verified window rollover)
       const nextLatches: Record<string, QuotaLatchState> = { ...state.quotaLatches };
       for (const rule of state.config.quotaRules) {
         const providerId = rule.quotaKey.split(':')[0] ?? '';
@@ -567,6 +573,16 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
           reading,
           freshness,
           nowWall,
+          snap
+            ? {
+                provider: snap.provider,
+                accountFingerprint: snap.accountFingerprint,
+                sourceUpdatedAt: snap.sourceUpdatedAt,
+                ...(snap.resetDetectionCapability !== undefined
+                  ? { resetDetectionCapability: snap.resetDetectionCapability }
+                  : {}),
+              }
+            : undefined,
         );
       }
       state = { ...state, quotaLatches: nextLatches };

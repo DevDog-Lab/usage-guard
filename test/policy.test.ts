@@ -118,43 +118,74 @@ describe('Freshness, QuotaLatch & PolicyEvaluator', () => {
     assert.equal(policy.eligibleForAutoResume, false);
   });
 
-  it('latches at >= 80%, refuses release on dip to 79%, and releases only on fresh 0%', () => {
+  it('latches at >= 80%, refuses release on dip to 79% or same-window 0%, and releases on verified new quota window', () => {
     const t0 = Date.parse('2026-12-07T10:00:00+09:00');
+    const oldReset = t0 + 3_600_000;
     const snap80 = makeSnapshot(t0, t0 - 10_000, 80);
     const fresh0 = evaluateFreshness(snap80, t0);
-    const latched = evaluateQuotaLatch(undefined, fiveHourRule, snap80.windows[0], fresh0, t0);
+    const latched = evaluateQuotaLatch(undefined, fiveHourRule, snap80.windows[0], fresh0, t0, {
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      sourceUpdatedAt: snap80.sourceUpdatedAt,
+      resetDetectionCapability: 'reset_timestamp_advance',
+    });
     assert.equal(latched.latched, true);
+    assert.equal(latched.expectedResetsAt, oldReset);
 
     // Dip to 79% without reset -> MUST stay latched
     const t1 = t0 + 60_000;
     const snap79 = makeSnapshot(t1, t1 - 10_000, 79);
-    const stillLatched = evaluateQuotaLatch(latched, fiveHourRule, snap79.windows[0], evaluateFreshness(snap79, t1), t1);
+    const stillLatched = evaluateQuotaLatch(
+      latched,
+      fiveHourRule,
+      snap79.windows[0],
+      evaluateFreshness(snap79, t1),
+      t1,
+      {
+        provider: 'zai-glm',
+        accountFingerprint: 'default',
+        sourceUpdatedAt: snap79.sourceUpdatedAt,
+        resetDetectionCapability: 'reset_timestamp_advance',
+      },
+    );
     assert.equal(stillLatched.latched, true);
 
-    // Stale 0% -> MUST NOT release latch
-    const t2 = t1 + 60_000;
-    const staleZero = makeSnapshot(t2, t2 - 20 * 60_000, 0);
+    // Stale new window -> MUST NOT release latch
+    const t2 = oldReset + 120_000;
+    const staleNewWindow = makeSnapshot(t2, t2 - 20 * 60_000, 1);
     const blockedByStale = evaluateQuotaLatch(
       stillLatched,
       fiveHourRule,
-      staleZero.windows[0],
-      evaluateFreshness(staleZero, t2),
+      staleNewWindow.windows[0],
+      evaluateFreshness(staleNewWindow, t2),
       t2,
+      {
+        provider: 'zai-glm',
+        accountFingerprint: 'default',
+        sourceUpdatedAt: staleNewWindow.sourceUpdatedAt,
+        resetDetectionCapability: 'reset_timestamp_advance',
+      },
     );
     assert.equal(blockedByStale.latched, true);
 
-    // Fresh 0% -> releases latch
-    const t3 = t2 + 60_000;
-    const freshZero = makeSnapshot(t3, t3 - 5_000, 0);
+    // Fresh new quota window (resetsAt advanced & in future, used 1% < 80%) -> releases latch
+    const t3 = oldReset + 180_000;
+    const freshNewWindow = makeSnapshot(t3, t3 - 5_000, 1);
     const released = evaluateQuotaLatch(
       blockedByStale,
       fiveHourRule,
-      freshZero.windows[0],
-      evaluateFreshness(freshZero, t3),
+      freshNewWindow.windows[0],
+      evaluateFreshness(freshNewWindow, t3),
       t3,
+      {
+        provider: 'zai-glm',
+        accountFingerprint: 'default',
+        sourceUpdatedAt: freshNewWindow.sourceUpdatedAt,
+        resetDetectionCapability: 'reset_timestamp_advance',
+      },
     );
     assert.equal(released.latched, false);
-    assert.equal(released.lastReleaseReason, 'fresh_zero_percent_reset');
+    assert.equal(released.lastReleaseReason, 'verified_new_quota_window');
   });
 
   it('keeps stopped when 5h resets to 0% while weekly latch or schedule window remains active', () => {

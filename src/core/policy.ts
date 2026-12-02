@@ -18,6 +18,8 @@ export interface PolicyEvaluationInput {
   readonly scheduleRules: readonly ScheduleRule[];
   /** Applicable quota latches for this target (e.g., 5h + weekly). */
   readonly quotaLatches: readonly QuotaLatchState[];
+  /** Required quota keys configured for this target (Codex #8: missing bucket blocks auto-resume). */
+  readonly requiredQuotaKeys?: readonly string[];
   /** Latest usage snapshot for this target's provider (if provider supports usage). */
   readonly usageSnapshot: UsageSnapshot | null;
   /** True when the target has quota rules configured (so freshness matters for auto-resume). */
@@ -67,7 +69,7 @@ export function evaluateTargetPolicy(input: PolicyEvaluationInput): PolicyEvalua
     }
   }
 
-  // 3. Usage freshness evaluation (only when quota rules apply)
+  // 3. Usage freshness & required bucket completeness evaluation (only when quota rules apply)
   if (input.hasQuotaRules) {
     const freshness = evaluateFreshness(input.usageSnapshot, input.now, freshnessCfg);
     if (!freshness.allowAutoResume) {
@@ -79,6 +81,15 @@ export function evaluateTargetPolicy(input: PolicyEvaluationInput): PolicyEvalua
         code: `stale_safety:${input.identity.provider}`,
         detail: `Usage cache stale (${freshness.dataAgeMs ?? 'unknown'}ms)`,
       });
+    }
+    // Codex #8: If a required quota bucket is missing, invalid, or estimatedOnly, block auto-resume.
+    if (input.requiredQuotaKeys && input.requiredQuotaKeys.length > 0 && input.usageSnapshot) {
+      for (const reqKey of input.requiredQuotaKeys) {
+        const w = input.usageSnapshot.windows.find((win) => win.quotaKey === reqKey);
+        if (!w || w.usedPercent === null || w.estimatedOnly) {
+          resumeBlockers.push(`missing_or_invalid_bucket:${reqKey}`);
+        }
+      }
     }
   }
 

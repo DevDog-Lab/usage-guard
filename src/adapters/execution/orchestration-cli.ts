@@ -176,6 +176,46 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
     return asStringOrNull(effective['effort']);
   }
 
+  async getTaskStatus(runId: string, taskId: string): Promise<string | null> {
+    const result = await this.runJson([
+      'orchestration',
+      'task-list',
+      '--environment',
+      'local',
+      '--run',
+      runId,
+      '--json',
+    ]);
+    const tasks = Array.isArray(result['tasks']) ? result['tasks'] : [];
+    for (const t of tasks) {
+      if (isRecord(t) && t['id'] === taskId) {
+        return asStringOrNull(t['status']);
+      }
+    }
+    return null;
+  }
+
+  async getRunAuthority(
+    runId: string,
+    _worktreeId: string | null,
+  ): Promise<{ readonly status: string | null; readonly coordinatorHandle: string | null }> {
+    const result = await this.runJson([
+      'orchestration',
+      'run-show',
+      '--environment',
+      'local',
+      '--id',
+      runId,
+      '--full',
+      '--json',
+    ]);
+    const run = isRecord(result['run']) ? result['run'] : {};
+    return {
+      status: asStringOrNull(run['status']),
+      coordinatorHandle: asStringOrNull(run['coordinator_handle']),
+    };
+  }
+
   async stopWorker(
     dispatchId: string,
     retryRequestId: string | null,
@@ -200,6 +240,7 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
     readonly model: string | null;
     readonly effort: string | null;
     readonly retryRequestId: string | null;
+    readonly callerHandle?: string | null;
   }): Promise<OrchestrationStartReceipt> {
     const args = buildWorkerStartRetryArgs(params);
     const result = await this.runJson(args);
@@ -218,6 +259,7 @@ export function buildWorkerStartRetryArgs(params: {
   readonly model: string | null;
   readonly effort: string | null;
   readonly retryRequestId: string | null;
+  readonly callerHandle?: string | null;
 }): readonly string[] {
   // Note: Creation-only flags such as `--setup` are rejected by Orca for existing worktrees
   // (`orca orchestration worker-start --help`), so we omit `--setup` when passing `id:<worktree>`.
@@ -237,6 +279,9 @@ export function buildWorkerStartRetryArgs(params: {
     '--agent',
     params.agent,
   ];
+  if (params.callerHandle) {
+    args.push('--from', params.callerHandle);
+  }
   if (params.model) {
     args.push('--model', params.model);
     if (params.effort) {

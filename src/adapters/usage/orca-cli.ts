@@ -132,6 +132,7 @@ export function parseOrcaAccountListPayload(
       readAt,
       sourceUpdatedAt,
       serverTimestampAvailable: true,
+      resetDetectionCapability: spec.estimatedOnly ? 'none' : 'reset_timestamp_advance',
       accountFingerprint: accountFp,
       windows,
       ...(errorKind ? { errorCode: errorKind } : {}),

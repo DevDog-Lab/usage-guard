@@ -85,8 +85,9 @@ const UI_TEXT = {
     masterCard: 'Global Controls',
     enabledLabel: 'Enable Usage Guard',
     dryRunLabel: 'Dry-Run Mode (Safe Observation)',
-    autoResumeLabel: 'Allow Auto-Resume (Fresh 0% Only)',
-    manualPauseAll: 'Manual Pause All',
+    autoResumeLabel:
+      'Automatically resume after a verified quota reset, provided all execution conditions are satisfied.',
+    manualPauseAll: 'Manual Pause (Supported Workers)',
     manualResumeAll: 'Clear Manual Pause',
     overrideCard: 'Temporary Override',
     overrideDuration: 'Duration (minutes)',
@@ -137,8 +138,9 @@ const UI_TEXT = {
     masterCard: '全体制御',
     enabledLabel: 'Usage Guard を有効化',
     dryRunLabel: 'Dry-Run モード（安全監視）',
-    autoResumeLabel: '自動再開を許可（新鮮な 0% 確認時のみ）',
-    manualPauseAll: '全体を手動停止',
+    autoResumeLabel:
+      '利用枠のリセットを確認し、すべての稼働条件を満たした場合に自動再開します。',
+    manualPauseAll: '対応対象を手動停止',
     manualResumeAll: '手動停止を解除',
     overrideCard: '一時的な制限解除',
     overrideDuration: '解除時間（分）',
@@ -349,7 +351,7 @@ export default function UsageGuardPanel() {
                     { key: 'surface', label: 'Target', width: 'md' },
                     { key: 'agent', label: 'Agent / Model', width: 'md' },
                     { key: 'state', label: 'State', width: 'sm' },
-                    { key: 'reasons', label: 'Stop Reasons', width: 'md' },
+                    { key: 'reasons', label: 'Stop / Hold Reason', width: 'md' },
                   ]}
                   rows={snap.workers.map((w) => ({
                     key: w.dispatchId,
@@ -358,7 +360,10 @@ export default function UsageGuardPanel() {
                       surface: w.surfaceClass,
                       agent: `${w.agent ?? '?'} ${w.model ?? ''}`.trim(),
                       state: w.resumeUncertain ? 'UNCERTAIN' : w.state,
-                      reasons: w.stopReasons.join(', ') || '-',
+                      reasons:
+                        [...w.stopReasons, ...(w.holdReason ? [`hold:${w.holdReason}`] : [])].join(
+                          ', ',
+                        ) || '-',
                     },
                   }))}
                 />

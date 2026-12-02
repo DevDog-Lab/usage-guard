@@ -8,6 +8,10 @@ const execFileAsync = promisify(execFile);
 
 export interface LegacyConflictCheckResult {
   readonly active: boolean;
+  /** True when the legacy skill is active in full stop+resume mode (not --resume-only). */
+  readonly legacyStopActive: boolean;
+  /** True when the legacy skill is active in either full mode or --resume-only mode. */
+  readonly legacyResumeActive: boolean;
   readonly launchAgentLoaded: boolean;
   readonly heartbeatAt: number | null;
   readonly ageMs: number | null;
@@ -18,6 +22,11 @@ export interface LegacyConflictCheckResult {
 export const DEFAULT_LEGACY_HOST_STATE_PATH = join(
   homedir(),
   'Library/Application Support/devdoglab/usage-guard/_host/state.json',
+);
+
+export const DEFAULT_LEGACY_PLIST_PATH = join(
+  homedir(),
+  'Library/LaunchAgents/com.devdoglab.usage-guard.host.plist',
 );
 
 export const DEFAULT_LEGACY_LAUNCHAGENT_LABEL = 'com.devdoglab.usage-guard.host';
@@ -73,15 +82,30 @@ async function defaultCheckLaunchAgentLoaded(label: string): Promise<boolean | n
  */
 export async function checkLegacySkillConflict(options?: {
   readonly statePath?: string;
+  readonly plistPath?: string;
   readonly now?: number;
   readonly ttlMs?: number;
   readonly checkLaunchAgent?: boolean;
   readonly launchAgentProbe?: () => Promise<boolean | null>;
 }): Promise<LegacyConflictCheckResult> {
   const statePath = options?.statePath ?? DEFAULT_LEGACY_HOST_STATE_PATH;
+  const plistPath = options?.plistPath ?? DEFAULT_LEGACY_PLIST_PATH;
   const now = options?.now ?? Date.now();
   const ttlMs = options?.ttlMs ?? DEFAULT_LEGACY_HEARTBEAT_TTL_MS;
   const shouldProbeLaunchd = options?.checkLaunchAgent ?? options?.statePath === undefined;
+
+  let isResumeOnlyMode = false;
+  const shouldReadPlist = options?.plistPath !== undefined || options?.statePath === undefined;
+  if (shouldReadPlist) {
+    try {
+      const plistRaw = await readFile(plistPath, 'utf8');
+      if (plistRaw.includes('--resume-only')) {
+        isResumeOnlyMode = true;
+      }
+    } catch {
+      // Missing or unreadable plist -> conservatively assume full mode if active
+    }
+  }
 
   let launchAgentLoaded = false;
   let launchAgentUncertain = false;
@@ -122,53 +146,37 @@ export async function checkLegacySkillConflict(options?: {
   }
 
   const heartbeatFresh = ageMs !== null && ageMs < ttlMs;
+  const makeActive = (reason: string, loaded: boolean): LegacyConflictCheckResult => ({
+    active: true,
+    legacyStopActive: !isResumeOnlyMode,
+    legacyResumeActive: true,
+    launchAgentLoaded: loaded,
+    heartbeatAt,
+    ageMs,
+    pendingLegacyHolds,
+    reason: isResumeOnlyMode ? `${reason}:resume_only` : reason,
+  });
 
   if (heartbeatFresh) {
-    return {
-      active: true,
-      launchAgentLoaded,
-      heartbeatAt,
-      ageMs,
-      pendingLegacyHolds,
-      reason: 'legacy_host_heartbeat_active',
-    };
+    return makeActive('legacy_host_heartbeat_active', launchAgentLoaded);
   }
 
   if (launchAgentLoaded) {
-    return {
-      active: true,
-      launchAgentLoaded: true,
-      heartbeatAt,
-      ageMs,
-      pendingLegacyHolds,
-      reason: 'legacy_launchagent_loaded',
-    };
+    return makeActive('legacy_launchagent_loaded', true);
   }
 
   if (pendingLegacyHolds.length > 0) {
-    return {
-      active: true,
-      launchAgentLoaded,
-      heartbeatAt,
-      ageMs,
-      pendingLegacyHolds,
-      reason: 'legacy_pending_account_holds',
-    };
+    return makeActive('legacy_pending_account_holds', launchAgentLoaded);
   }
 
   if (launchAgentUncertain || stateReadError) {
-    return {
-      active: true,
-      launchAgentLoaded,
-      heartbeatAt,
-      ageMs,
-      pendingLegacyHolds,
-      reason: 'legacy_state_uncertain_fail_safe',
-    };
+    return makeActive('legacy_state_uncertain_fail_safe', launchAgentLoaded);
   }
 
   return {
     active: false,
+    legacyStopActive: false,
+    legacyResumeActive: false,
     launchAgentLoaded: false,
     heartbeatAt,
     ageMs,

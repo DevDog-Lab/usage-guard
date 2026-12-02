@@ -51,10 +51,23 @@ export class OrcaCliUsageAdapter implements UsageProviderAdapter {
         { timeout: this.timeoutMs, maxBuffer: 4 * 1024 * 1024 },
       );
       const parsed: unknown = JSON.parse(stdout);
-      return parseOrcaAccountListPayload(parsed, now);
+      const snaps = parseOrcaAccountListPayload(parsed, now);
+      if (snaps.length > 0) return snaps;
     } catch {
-      return [];
+      // Fall through to explicit outage snapshots below (Codex #8: never hide CLI outage as empty list)
     }
+    return this.supportedProviders.map((provider) => ({
+      provider,
+      source: 'orca-cli',
+      status: 'error',
+      readAt: now,
+      sourceUpdatedAt: null,
+      serverTimestampAvailable: true,
+      resetDetectionCapability: 'none',
+      accountFingerprint: null,
+      windows: [],
+      errorCode: 'orca_cli_unreachable_or_parse_error',
+    }));
   }
 }
 

@@ -58,7 +58,7 @@
       {
         "key": "autoResume",
         "title": "Allow Auto-Resume",
-        "description": "Automatically re-execute stopped orchestration workers once all stop conditions clear and fresh 0% is observed.",
+        "description": "Automatically resume after a verified quota reset, provided all execution conditions are satisfied.",
         "type": "boolean",
         "default": false
       },
