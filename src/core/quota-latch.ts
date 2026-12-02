@@ -192,11 +192,13 @@ export function evaluateQuotaLatch(
     observedAt >= prev.expectedResetsAt;
 
   // Condition B: Strictly scoped to adapters declaring `reset_timestamp_or_unused_null`
-  // (e.g., Antigravity clearing reset_time to epoch-0 at exact 0% after old window expired).
+  // AND ONLY when the provider emitted an explicit unused-window sentinel (e.g. `1970-01-01T00:00:00Z`),
+  // NEVER when reset_time is merely missing/unparseable/uninitialized!
   const unusedNewWindowZero =
     capability === 'reset_timestamp_or_unused_null' &&
     reading.usedPercent === 0 &&
     reading.resetsAt === null &&
+    reading.unusedWindowSentinel === true &&
     observedAt >= prev.expectedResetsAt;
 
   if (resetTimestampAdvanced || unusedNewWindowZero) {

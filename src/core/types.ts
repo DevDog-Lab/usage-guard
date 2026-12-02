@@ -54,6 +54,12 @@ export interface QuotaWindowReading {
   readonly usedPercent: number | null;
   /** Epoch ms when window resets, or null if unknown. */
   readonly resetsAt: number | null;
+  /**
+   * True ONLY when the provider CLI explicitly emitted a documented unused-window sentinel
+   * (e.g., `agy usage --json` `status: "SUCCESS"` + `remaining_fraction === 1` + `reset_time === "1970-01-01T00:00:00Z"`).
+   * Strictly distinguished from missing/unparseable reset timestamps.
+   */
+  readonly unusedWindowSentinel?: boolean;
   /** True when the source only provides local token estimates (never eligible for auto-resume). */
   readonly estimatedOnly: boolean;
 }

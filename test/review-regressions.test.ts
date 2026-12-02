@@ -276,4 +276,101 @@ describe('Codex Independent Review Regression Tests', () => {
     );
     assert.equal(nullResetGeneric.latched, true);
   });
+
+  it('Antigravity Audit & Transaction Scoping: requires explicit epoch-0 sentinel and scopes resume tokens by taskId/runId', async () => {
+    const { evaluateQuotaLatch } = await import('../src/core/quota-latch.ts');
+    const { evaluateFreshness } = await import('../src/core/freshness.ts');
+    const { ControlTransactionRegistry } = await import('../src/core/transactions.ts');
+
+    const t0 = 1_800_000_000_000;
+    const oldReset = t0 + 3_600_000;
+    const rule = { id: 'agy-5h', enabled: true, quotaKey: 'antigravity:default:gemini-5h', stopThresholdPercent: 90 };
+    const snapLatched = parseAgyUsageJsonPayload(
+      {
+        status: 'SUCCESS',
+        command: {
+          data: {
+            groups: [
+              { buckets: [{ id: 'gemini-5h', remaining_fraction: 0.05, reset_time: new Date(oldReset).toISOString() }] },
+            ],
+          },
+        },
+      },
+      t0,
+    );
+    const latched = evaluateQuotaLatch(undefined, rule, snapLatched.windows[0], evaluateFreshness(snapLatched, t0), t0, {
+      provider: 'antigravity',
+      accountFingerprint: 'default',
+      sourceUpdatedAt: t0,
+      resetDetectionCapability: 'reset_timestamp_or_unused_null',
+    });
+    assert.equal(latched.latched, true);
+
+    // Missing reset_time (NOT epoch-0 sentinel) MUST NOT release latch even at 0%
+    const t1 = oldReset + 60_000;
+    const snapMissingReset = parseAgyUsageJsonPayload(
+      {
+        status: 'SUCCESS',
+        command: { data: { groups: [{ buckets: [{ id: 'gemini-5h', remaining_fraction: 1 }] }] } },
+      },
+      t1,
+    );
+    assert.equal(snapMissingReset.windows[0]?.unusedWindowSentinel, undefined);
+    const heldMissing = evaluateQuotaLatch(
+      latched,
+      rule,
+      snapMissingReset.windows[0],
+      evaluateFreshness(snapMissingReset, t1),
+      t1,
+      {
+        provider: 'antigravity',
+        accountFingerprint: 'default',
+        sourceUpdatedAt: t1,
+        resetDetectionCapability: 'reset_timestamp_or_unused_null',
+      },
+    );
+    assert.equal(heldMissing.latched, true);
+
+    // Explicit epoch-0 sentinel (1970-01-01T00:00:00Z + remaining_fraction: 1) after oldReset releases latch
+    const snapSentinel = parseAgyUsageJsonPayload(
+      {
+        status: 'SUCCESS',
+        command: {
+          data: {
+            groups: [
+              { buckets: [{ id: 'gemini-5h', remaining_fraction: 1, reset_time: '1970-01-01T00:00:00Z' }] },
+            ],
+          },
+        },
+      },
+      t1,
+    );
+    assert.equal(snapSentinel.windows[0]?.unusedWindowSentinel, true);
+    const releasedSentinel = evaluateQuotaLatch(
+      latched,
+      rule,
+      snapSentinel.windows[0],
+      evaluateFreshness(snapSentinel, t1),
+      t1,
+      {
+        provider: 'antigravity',
+        accountFingerprint: 'default',
+        sourceUpdatedAt: t1,
+        resetDetectionCapability: 'reset_timestamp_or_unused_null',
+      },
+    );
+    assert.equal(releasedSentinel.latched, false);
+
+    // ControlTransactionRegistry: token bound to task_1 must NOT exempt a concurrent launch for task_2
+    const tx = new ControlTransactionRegistry();
+    tx.register({ kind: 'resume', workspaceId: 'wt_1', agent: 'codex', runId: 'run_1', taskId: 'task_1', dispatchId: 'ctx_1' });
+    assert.equal(
+      tx.matchAndConsumeLaunch({ workspaceId: 'wt_1', agent: 'codex', runId: 'run_1', taskId: 'task_2' }),
+      null,
+    );
+    assert.equal(
+      tx.matchAndConsumeLaunch({ workspaceId: 'wt_1', agent: 'codex', runId: 'run_1', taskId: 'task_1', dispatchId: 'ctx_1' }),
+      'resume',
+    );
+  });
 });

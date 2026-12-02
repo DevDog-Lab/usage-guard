@@ -7,6 +7,9 @@ export interface RegisterTransactionInput {
   readonly terminalId?: string;
   readonly workspaceId?: string;
   readonly agent?: string;
+  readonly runId?: string;
+  readonly taskId?: string;
+  readonly dispatchId?: string;
   /** Exact payload text (for continue) or control sequence (for interrupt) to bind via SHA-256. */
   readonly expectedPayload?: string;
   readonly ttlMs?: number;
@@ -18,6 +21,9 @@ interface TransactionEntry {
   readonly terminalId: string | undefined;
   readonly workspaceId: string | undefined;
   readonly agent: string | undefined;
+  readonly runId: string | undefined;
+  readonly taskId: string | undefined;
+  readonly dispatchId: string | undefined;
   readonly expectedPayloadHash: string | undefined;
   readonly expiresAt: number;
 }
@@ -56,6 +62,9 @@ export class ControlTransactionRegistry {
       terminalId: input.terminalId,
       workspaceId: input.workspaceId,
       agent: input.agent?.toLowerCase(),
+      runId: input.runId,
+      taskId: input.taskId,
+      dispatchId: input.dispatchId,
       expectedPayloadHash:
         input.expectedPayload !== undefined ? hashPayload(input.expectedPayload) : undefined,
       expiresAt: this.nowFn() + ttlMs,
@@ -125,11 +134,16 @@ export class ControlTransactionRegistry {
   }
 
   /**
-   * Checks if an `agent.launch.before` hook event matches an active Usage Guard `agent.resume` transaction.
+   * Checks if an `agent.launch.before` hook event matches an active Usage Guard `agent.resume`
+   * or `worker-start --retry-of` transaction. If runId/taskId/dispatchId are bound on the token
+   * and present on the event, they MUST match to prevent cross-Task/cross-Run mis-exemption.
    */
   matchAndConsumeLaunch(event: {
     readonly workspaceId: string | null;
     readonly agent: string;
+    readonly runId?: string | null;
+    readonly taskId?: string | null;
+    readonly dispatchId?: string | null;
   }): ControlTransactionKind | null {
     this.pruneExpired();
     const normalizedAgent = event.agent.toLowerCase();
@@ -138,7 +152,10 @@ export class ControlTransactionRegistry {
       if (
         entry.kind === 'resume' &&
         entry.workspaceId === event.workspaceId &&
-        entry.agent === normalizedAgent
+        entry.agent === normalizedAgent &&
+        (!entry.runId || !event.runId || entry.runId === event.runId) &&
+        (!entry.taskId || !event.taskId || entry.taskId === event.taskId) &&
+        (!entry.dispatchId || !event.dispatchId || entry.dispatchId === event.dispatchId)
       ) {
         this.entries.delete(id);
         return 'resume';

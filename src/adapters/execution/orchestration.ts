@@ -628,6 +628,9 @@ export class OrchestrationExecutionAdapter {
       kind: 'resume',
       ...(record.worktreeId ? { workspaceId: record.worktreeId } : {}),
       ...(record.agent ? { agent: record.agent } : {}),
+      ...(record.runId ? { runId: record.runId } : {}),
+      ...(record.taskId ? { taskId: record.taskId } : {}),
+      dispatchId: record.dispatchId,
       ttlMs: 15_000,
     });
 

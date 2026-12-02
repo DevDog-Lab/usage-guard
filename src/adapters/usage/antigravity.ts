@@ -249,8 +249,12 @@ export function parseAgyUsageJsonPayload(
             : Math.max(0.01, Math.round((1 - validFrac) * 1000) / 10)
           : null;
 
-      // Epoch-zero (1970-01-01T00:00:00Z -> 0ms) is emitted for unused 100% buckets; treat as null.
-      const parsedReset = parseIsoTimestamp(bucket['reset_time']);
+      // Epoch-zero (1970-01-01T00:00:00Z) is explicitly emitted by `agy usage --json` for unused 100% buckets;
+      // distinguish this explicit sentinel from missing/unparseable reset_time!
+      const rawResetTime = bucket['reset_time'];
+      const isEpochZeroSentinel =
+        rawResetTime === '1970-01-01T00:00:00Z' && validFrac === 1;
+      const parsedReset = parseIsoTimestamp(rawResetTime);
       const resetsAt = parsedReset !== null && parsedReset > 86_400_000 ? parsedReset : null;
 
       const { windowKind, windowMinutes } = classifyBucket(id);
@@ -260,6 +264,7 @@ export function parseAgyUsageJsonPayload(
         windowMinutes,
         usedPercent,
         resetsAt,
+        ...(isEpochZeroSentinel ? { unusedWindowSentinel: true } : {}),
         estimatedOnly: false,
       });
     }
