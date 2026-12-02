@@ -4,7 +4,7 @@
 
 - **Last Updated:** 2026-12-02
 - **Current Coordinator:** Gemini Neon
-- **Current Phase:** Phase 1 (Pure Core Engines, Adapters Skeleton & Mock Test Suite)
+- **Current Phase:** Phase 1 Complete → Ready for Phase 2 (Isolated Execution Control Verification) & Phase 3/4 (Hydrogen Handoff)
 - **Target Orca Version:** `>= 1.4.260` (Verified on `1.4.286`, Host API `1.10`)
 - **Remote Push Status:** Local commits only (push prohibited until explicit user request)
 
@@ -18,6 +18,7 @@
 | Requirements Update (Team Structure & Staleness/Antigravity) | **Done** | Updated [USAGE_GUARD_REQUIREMENTS.md](../USAGE_GUARD_REQUIREMENTS.md) Section 3 & Section 8. |
 | Architecture Design (`docs/ARCHITECTURE.md`) | **Done** | Covers Usage cache staleness, Antigravity standalone adapter & coexistence, self-hook exemption (`ControlTransactionRegistry`), dual-axis extensibility. |
 | Implementation Plan & Handoff Guide (`docs/IMPLEMENTATION_PLAN.md`) | **Done** | Execution control verification prioritized ahead of full panel UI; task breakdown ready for Gemini Hydrogen. |
+| Phase 1 Core Engines, Adapters & Mock Suite (`T1.1`–`T1.7`) | **Done** | Implemented pure core (`freshness`, `schedule`, `quota-latch`, `overrides`, `policy`, `identity`, `transactions`), adapters (`orca-cli`, `antigravity`, `bin/antigravity-statusline-receiver.mjs`), execution (`HookGuard`, `ExecutionController`), and 17/17 passing unit/mock tests (`pnpm run typecheck && pnpm run build && pnpm test`). |
 
 ---
 
@@ -46,5 +47,6 @@
 
 ## 4. Next Immediate Tasks
 
-- [ ] **T1.1–T1.7 (Phase 1):** Scaffold project (`package.json`, `tsconfig.json`, `.gitignore`, `orca-plugin.json`), implement pure core engines (`freshness`, `schedule`, `quota-latch`, `overrides`, `policy`, `identity`, `transactions`), usage adapter parsers (`orca-cli`, `antigravity`, `bin/antigravity-statusline-receiver.mjs`), execution controller + `HookGuard`, and full unit + mock host integration test suite.
-- [ ] **Phase 2 Prep:** Draft isolated verification checklist & request explicit user approval before running any quota-consuming live tests (`V2`, `V4`).
+- [x] **T1.1–T1.7 (Phase 1):** Scaffolded project (`package.json`, `tsconfig.json`, `.gitignore`, `orca-plugin.json`), implemented pure core engines, usage adapter parsers, standalone Antigravity receiver, execution controller + `HookGuard`, and verified 17/17 tests.
+- [ ] **Phase 2 (Priority Execution Control Live Verification):** Request explicit user approval before running minimal quota-consuming tests (`V2` Active Interrupt, `V4` Opt-In Continuation) on isolated `codex`, `claude` (Z.ai GLM), `antigravity`, and `zcode` terminal sessions; non-quota tests (`V1` Hook Self-Exemption, `V3` Session Restore) can run in an isolated workspace without quota spend.
+- [ ] **Phase 3/4 (Hydrogen Handoff Candidates):** `T3.1` (`OrcaCliUsageAdapter` subprocess runner), `T3.2` (Antigravity `configure` helper with isolated temp `$HOME` tests), `T4.1` (`src/worker.ts` entrypoint + `storage:own` + sleep/wake reconciler), `T4.2` (Status Bar & EN/JA i18n), `T4.3` (Redacted `AuditLogger`).

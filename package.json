@@ -1,0 +1,19 @@
+{
+  "name": "usage-guard",
+  "version": "0.1.0",
+  "description": "An Orca plugin for AI agent usage limits, scheduled execution control, and automatic resumption.",
+  "license": "MIT",
+  "type": "module",
+  "engines": {
+    "node": ">=24.0.0"
+  },
+  "scripts": {
+    "build": "tsc",
+    "typecheck": "tsc --noEmit",
+    "test": "node --test test/*.test.ts"
+  },
+  "devDependencies": {
+    "@types/node": "^22.15.0",
+    "typescript": "^5.8.3"
+  }
+}

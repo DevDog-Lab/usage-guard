@@ -1,0 +1,112 @@
+{
+  "manifestVersion": 2,
+  "execution": "trusted-worker",
+  "id": "usage-guard",
+  "name": "Usage Guard",
+  "description": "Control when and how much your AI agents run with deterministic usage limits, schedules, and safe resumption.",
+  "license": "MIT",
+  "version": "0.1.0",
+  "engines": {
+    "orca": ">=1.4.260"
+  },
+  "main": "dist/src/worker.js",
+  "contributes": {
+    "statusBarItems": [
+      {
+        "id": "status",
+        "text": "Usage Guard: Dry-Run",
+        "tooltip": "Usage Guard — Deterministic schedule and usage control"
+      }
+    ],
+    "events": [
+      "workspace.created",
+      "workspace.removed",
+      "workspace.changed",
+      "agent.status.changed"
+    ],
+    "hooks": [
+      "agent.launch.before",
+      "agent.prompt.before",
+      "terminal.send",
+      "agent.tool.before"
+    ],
+    "settings": [
+      {
+        "key": "dryRun",
+        "title": "Dry-Run Mode",
+        "description": "Evaluate rules and log decisions without interrupting or blocking agents.",
+        "type": "boolean",
+        "default": true
+      },
+      {
+        "key": "autoResume",
+        "title": "Allow Auto-Resume",
+        "description": "Automatically restore sessions interrupted by Usage Guard once all stop conditions clear.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "allowContinuationPrompt",
+        "title": "Allow Continuation Prompt (Consumes Quota)",
+        "description": "Send a fixed continuation prompt when resuming an interrupted terminal turn. Consumes normal LLM inference quota.",
+        "type": "boolean",
+        "default": false
+      },
+      {
+        "key": "readIntervalSeconds",
+        "title": "Usage Read Interval (Seconds)",
+        "description": "How often to read usage snapshots (distinct from provider data refresh time).",
+        "type": "number",
+        "default": 60
+      },
+      {
+        "key": "staleThresholdMinutes",
+        "title": "Stale Cache Threshold (Minutes)",
+        "description": "Mark usage data stale if older than this duration; stale data never triggers auto-resume.",
+        "type": "number",
+        "default": 15
+      },
+      {
+        "key": "staleSafetyAction",
+        "title": "Stale Cache Safety Action",
+        "description": "Behavior when usage data has not updated past the stale threshold.",
+        "type": "string",
+        "default": "warn_and_block_resume",
+        "enum": [
+          "warn_and_block_resume",
+          "fail_safe_stop"
+        ],
+        "enumLabels": [
+          "Warn & Block Auto-Resume",
+          "Fail-Safe Stop Running Agents"
+        ]
+      },
+      {
+        "key": "locale",
+        "title": "Language",
+        "description": "Display language override.",
+        "type": "string",
+        "default": "auto",
+        "enum": [
+          "auto",
+          "en",
+          "ja"
+        ],
+        "enumLabels": [
+          "Auto (Match Orca)",
+          "English",
+          "日本語"
+        ]
+      }
+    ]
+  },
+  "capabilities": [
+    { "kind": "workspace:read" },
+    { "kind": "agent:read" },
+    { "kind": "storage:own" },
+    { "kind": "settings:own" },
+    { "kind": "notifications:show" },
+    { "kind": "terminal:send" },
+    { "kind": "agent:launch" }
+  ]
+}

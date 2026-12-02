@@ -1,0 +1,268 @@
+import type { UsageSnapshot, VerificationTier } from '../../core/types.ts';
+
+export interface UsageProviderAdapter {
+  readonly id: string;
+  readonly supportedProviders: readonly string[];
+  /** Reads latest usage snapshots without performing any LLM inference. */
+  readSnapshots(now?: number): Promise<readonly UsageSnapshot[]>;
+}
+
+export interface AgentCapabilityMatrixEntry {
+  readonly id: string;
+  readonly displayName: string;
+  readonly usageSupport: {
+    readonly supported: boolean;
+    readonly adapter: string | null;
+    readonly tier: VerificationTier;
+    readonly notes: string;
+  };
+  readonly controlSupport: {
+    readonly scheduleControl: boolean;
+    readonly preventiveHooks: boolean;
+    readonly activeInterrupt: boolean;
+    readonly sessionRestore: boolean;
+    readonly tier: VerificationTier;
+    readonly notes: string;
+  };
+}
+
+/**
+ * Dual-axis support matrix separating Usage Acquisition from Execution Control,
+ * explicitly tracking verification tiers for UI and README rendering.
+ */
+export const AGENT_CAPABILITY_MATRIX: readonly AgentCapabilityMatrixEntry[] = [
+  {
+    id: 'codex',
+    displayName: 'Codex (OpenAI)',
+    usageSupport: {
+      supported: true,
+      adapter: 'orca-cli',
+      tier: 'live-verified',
+      notes: '5h session + weekly via orca account list --json (subject to Orca background polling staleness).',
+    },
+    controlSupport: {
+      scheduleControl: true,
+      preventiveHooks: true,
+      activeInterrupt: true,
+      sessionRestore: true,
+      tier: 'mock-verified',
+      notes: 'Terminal interrupt & resume pending isolated live CLI verification.',
+    },
+  },
+  {
+    id: 'claude-zai-glm',
+    displayName: 'Claude Code + Z.ai GLM',
+    usageSupport: {
+      supported: true,
+      adapter: 'orca-cli',
+      tier: 'live-verified',
+      notes: '5h session + monthly via rateLimits.zcode; distinguished by ANTHROPIC_BASE_URL host.',
+    },
+    controlSupport: {
+      scheduleControl: true,
+      preventiveHooks: true,
+      activeInterrupt: true,
+      sessionRestore: true,
+      tier: 'mock-verified',
+      notes: 'Requires verified launch provenance; terminal interrupt pending isolated live verification.',
+    },
+  },
+  {
+    id: 'zcode',
+    displayName: 'ZCode (Z.ai GLM)',
+    usageSupport: {
+      supported: true,
+      adapter: 'orca-cli',
+      tier: 'live-verified',
+      notes: '5h session + monthly via rateLimits.zcode.',
+    },
+    controlSupport: {
+      scheduleControl: true,
+      preventiveHooks: true,
+      activeInterrupt: true,
+      sessionRestore: true,
+      tier: 'mock-verified',
+      notes: 'Terminal interrupt & resume pending isolated live CLI verification.',
+    },
+  },
+  {
+    id: 'antigravity',
+    displayName: 'Antigravity (agy)',
+    usageSupport: {
+      supported: true,
+      adapter: 'antigravity-standalone',
+      tier: 'mock-verified',
+      notes: 'Standalone official agy Status Line adapter (no dependency on ANTIGRAVITY_USAGE_PLUGIN); server fetch timestamp unavailable.',
+    },
+    controlSupport: {
+      scheduleControl: true,
+      preventiveHooks: true,
+      activeInterrupt: true,
+      sessionRestore: true,
+      tier: 'mock-verified',
+      notes: 'Terminal interrupt & resume pending isolated live CLI verification.',
+    },
+  },
+  {
+    id: 'claude-anthropic',
+    displayName: 'Claude Code (Anthropic)',
+    usageSupport: {
+      supported: true,
+      adapter: 'orca-cli',
+      tier: 'schema-only',
+      notes: 'Schema verified via Orca source; live Anthropic account unverified.',
+    },
+    controlSupport: {
+      scheduleControl: true,
+      preventiveHooks: true,
+      activeInterrupt: true,
+      sessionRestore: true,
+      tier: 'mock-verified',
+      notes: 'Includes agent.tool.before defense-in-depth hook.',
+    },
+  },
+  {
+    id: 'opencode-go',
+    displayName: 'OpenCode Go',
+    usageSupport: {
+      supported: true,
+      adapter: 'orca-cli',
+      tier: 'schema-only',
+      notes: 'Schema verified via Orca source; live account unverified.',
+    },
+    controlSupport: {
+      scheduleControl: true,
+      preventiveHooks: true,
+      activeInterrupt: true,
+      sessionRestore: true,
+      tier: 'schema-only',
+      notes: 'Unverified on live account.',
+    },
+  },
+  {
+    id: 'kimi',
+    displayName: 'Kimi Code',
+    usageSupport: {
+      supported: true,
+      adapter: 'orca-cli',
+      tier: 'schema-only',
+      notes: 'Schema verified via Orca source; live account unverified.',
+    },
+    controlSupport: {
+      scheduleControl: true,
+      preventiveHooks: true,
+      activeInterrupt: true,
+      sessionRestore: true,
+      tier: 'schema-only',
+      notes: 'Unverified on live account.',
+    },
+  },
+  {
+    id: 'minimax',
+    displayName: 'MiniMax',
+    usageSupport: {
+      supported: true,
+      adapter: 'orca-cli',
+      tier: 'schema-only',
+      notes: 'Schema verified via Orca source; live account unverified.',
+    },
+    controlSupport: {
+      scheduleControl: true,
+      preventiveHooks: true,
+      activeInterrupt: true,
+      sessionRestore: false,
+      tier: 'schema-only',
+      notes: 'Unverified on live account.',
+    },
+  },
+  {
+    id: 'grok',
+    displayName: 'Grok',
+    usageSupport: {
+      supported: true,
+      adapter: 'orca-cli',
+      tier: 'schema-only',
+      notes: 'Schema verified via Orca source; live account unverified.',
+    },
+    controlSupport: {
+      scheduleControl: true,
+      preventiveHooks: true,
+      activeInterrupt: true,
+      sessionRestore: true,
+      tier: 'schema-only',
+      notes: 'Unverified on live account.',
+    },
+  },
+  {
+    id: 'cursor',
+    displayName: 'Cursor',
+    usageSupport: {
+      supported: true,
+      adapter: 'orca-cli',
+      tier: 'schema-only',
+      notes: 'Schema verified via Orca source; live account unverified.',
+    },
+    controlSupport: {
+      scheduleControl: true,
+      preventiveHooks: true,
+      activeInterrupt: true,
+      sessionRestore: true,
+      tier: 'schema-only',
+      notes: 'Unverified on live account.',
+    },
+  },
+  {
+    id: 'muse',
+    displayName: 'Muse Code',
+    usageSupport: {
+      supported: true,
+      adapter: 'orca-cli',
+      tier: 'schema-only',
+      notes: 'Local token accounting only (estimatedOnly=true; never triggers auto-resume).',
+    },
+    controlSupport: {
+      scheduleControl: true,
+      preventiveHooks: true,
+      activeInterrupt: true,
+      sessionRestore: true,
+      tier: 'schema-only',
+      notes: 'Unverified on live account.',
+    },
+  },
+  {
+    id: 'other-orca-terminal',
+    displayName: 'Other Orca Terminal Agents (pi, droid, devin, copilot, qwen-code, kiro, etc.)',
+    usageSupport: {
+      supported: false,
+      adapter: null,
+      tier: 'unsupported',
+      notes: 'Pluggable UsageProviderAdapter ready; schedule control works independently.',
+    },
+    controlSupport: {
+      scheduleControl: true,
+      preventiveHooks: true,
+      activeInterrupt: true,
+      sessionRestore: true,
+      tier: 'schema-only',
+      notes: 'Schedule control & hooks available for terminal sessions.',
+    },
+  },
+  {
+    id: 'native-chat',
+    displayName: 'Native Orca Chat (kind: "chat")',
+    usageSupport: {
+      supported: true,
+      adapter: 'orca-cli',
+      tier: 'live-verified',
+      notes: 'Shares underlying provider usage reading.',
+    },
+    controlSupport: {
+      scheduleControl: false,
+      preventiveHooks: false,
+      activeInterrupt: false,
+      sessionRestore: false,
+      tier: 'unsupported',
+      notes: 'Orca Host API 1.10 provides no native Chat interrupt or restore API (read-only visibility only).',
+    },
+  },
+];
