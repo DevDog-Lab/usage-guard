@@ -36,6 +36,11 @@ export interface PersistedUserConfig {
   readonly scheduleRules: readonly ScheduleRule[];
   /** Explicit user-approved Usage Guard caller handles keyed by runId (empty by default). */
   readonly authorizedCallersByRun?: Record<string, string>;
+  /**
+   * Optional allowlist restricting live orchestration control exclusively to specific Run IDs
+   * (e.g., an isolated disposable test Run). Empty/undefined allows all Runs.
+   */
+  readonly allowedRunIds?: readonly string[];
 }
 
 export interface PersistedGuardState {
@@ -186,6 +191,9 @@ export function hydratePersistedState(raw: unknown): PersistedGuardState {
     authorizedCallersByRun: isRecord(rawCfg['authorizedCallersByRun'])
       ? (rawCfg['authorizedCallersByRun'] as Record<string, string>)
       : {},
+    allowedRunIds: Array.isArray(rawCfg['allowedRunIds'])
+      ? rawCfg['allowedRunIds'].filter((x): x is string => typeof x === 'string')
+      : [],
   };
 
   return {

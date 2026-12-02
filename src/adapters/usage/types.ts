@@ -90,9 +90,9 @@ export const AGENT_CAPABILITY_MATRIX: readonly AgentCapabilityMatrixEntry[] = [
     displayName: 'Antigravity (agy)',
     usageSupport: {
       supported: true,
-      adapter: 'antigravity-standalone',
-      tier: 'mock-verified',
-      notes: 'Standalone official agy Status Line adapter (no dependency on ANTIGRAVITY_USAGE_PLUGIN); server fetch timestamp unavailable.',
+      adapter: 'agy-usage-cli',
+      tier: 'live-verified',
+      notes: 'Live-verified via official agy usage --json (0 tokens, works while paused/idle); standalone Status Line receiver as secondary fallback.',
     },
     controlSupport: {
       scheduleControl: true,

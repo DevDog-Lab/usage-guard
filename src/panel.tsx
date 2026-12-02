@@ -14,7 +14,6 @@ import {
   Button,
   Callout,
   Card,
-  Checkbox,
   Collapsible,
   EmptyState,
   env,
@@ -824,18 +823,22 @@ export default function UsageGuardPanel() {
                         {L.presetClear}
                       </Button>
                     </Row>
-                    <Row gap="xs" wrap>
+                    <Row gap="xs" wrap={false}>
                       {([0, 1, 2, 3, 4, 5, 6] as Weekday[]).map((wd) => {
                         const days = read(schedDaysAtom);
+                        const active = days[wd];
                         return (
-                          <Checkbox
+                          <Button
                             key={wd}
-                            label={L.weekdays[wd]}
-                            checked={days[wd]}
-                            onChange={(checked) =>
-                              set(schedDaysAtom, { ...days, [wd]: checked })
+                            size="xs"
+                            variant={active ? 'solid' : 'outline'}
+                            tone={active ? 'accent' : 'neutral'}
+                            onPress={() =>
+                              set(schedDaysAtom, { ...days, [wd]: !active })
                             }
-                          />
+                          >
+                            {L.weekdays[wd]}
+                          </Button>
                         );
                       })}
                     </Row>

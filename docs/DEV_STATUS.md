@@ -4,7 +4,7 @@
 
 - **Last Updated:** 2026-12-02
 - **Current Coordinator:** Gemini Neon
-- **Current Phase:** Dry-Run Live Loaded in Orca (`local.usage-guard 0.1.0 running`), Antigravity Sentinel & Transaction Scoping Hardened (47/47 Tests), Isolated Native Chat Live Test Plan Ready for Approval
+- **Current Phase:** Minor UI Fixes & `allowedRunIds` Isolation Scope Complete (49/49 Tests); Live Isolated Stop/Resume Held at Safety Gate Pending Explicit Approval for Legacy LaunchAgent Pause & Test Run Authority Binding
 - **Target Orca Version:** `>= 1.4.260` (Verified on `1.4.286`, Host API `1.10`)
 - **Remote Push Status:** Local commits only (push prohibited until explicit user request)
 

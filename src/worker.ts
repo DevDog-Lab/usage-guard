@@ -657,11 +657,16 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       }
 
       if (state.config.enabled && lastError === null) {
+        const allowlist = state.config.allowedRunIds ?? [];
+        const scopedWorkers =
+          allowlist.length > 0
+            ? latestWorkers.filter((w) => allowlist.includes(w.runId))
+            : latestWorkers;
         const trackedMap = new Map<string, TrackedOrchestrationWorker>(
           Object.entries(state.trackedOrchestration),
         );
         const orchResult = await orchAdapter.reconcileTick({
-          workers: latestWorkers,
+          workers: scopedWorkers,
           tracked: trackedMap,
           policyForWorker: (w) => {
             const id = inferOrchestrationWorkerIdentity(w.agent, w.model);
