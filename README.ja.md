@@ -131,7 +131,7 @@ Usage Guard は以下の 5 対象を厳密に区別します：
 
 | 対象種別 | 実行アダプター | 停止・再開方式 | 対応状況 |
 | --- | --- | --- | --- |
-| **1. オーケストレーション管理下 Native Chat Worker** (`structworker_*`・ローカル所有) | `OrchestrationExecutionAdapter` | `orca orchestration worker-stop` + `worker-start --retry-of`（**Task 再実行**：worktree・モデル・Effort を引き継ぎ） | **停止実績を確認済み**／**AI 非介在の完全自律自動再開および Native Chat 起動への `agent.launch.before` 適用はモック検証済み・実機未検証** |
+| **1. オーケストレーション管理下 Native Chat Worker** (`structworker_*`・ローカル所有) | `OrchestrationExecutionAdapter` | `orca orchestration worker-stop` + `worker-start --retry-of`（**Task 再実行**：worktree・モデル・Effort を引き継ぎ） | **Orca `1.4.286` 隔離実機検証済み**: 時間帯による直接停止と `run-use` 権限を用いた AI 非介在の自律自動再開を確認／**`mode: "structured"` 起動への `agent.launch.before` 起動前拒否は発火せず（Orca API 制約・起動後の定期監視による停止は動作）** |
 | **2. オーケストレーション管理下 Terminal Worker**（ローカル所有） | `OrchestrationExecutionAdapter` | 同一の公式 `worker-stop` / `worker-start --retry-of` | **実装済み・モック検証済み** |
 | **3. 司令塔の Native Chat** | `NativeChatExecutionAdapter` | 読み取り専用監視（`agents.list`） | **未対応（Orca 公式 API 未提供）** — 非公開 API・GUI 回避は不採用 |
 | **4. 独立した Native Chat** | `NativeChatExecutionAdapter` | 読み取り専用監視（`agents.list`） | **未対応（Orca 公式 API 未提供）** |
@@ -173,7 +173,7 @@ Usage Guard は以下の 5 対象を厳密に区別します：
 ## 14. 既知の制約
 
 1. **Orca 非フォーカス時の Usage キャッシュ鮮度低下**: Orca の `shouldBackgroundPoll()` はウィンドウが非フォーカス・最小化・非表示のときバックグラウンド更新を停止します。無人稼働時は `staleSafetyAction: "fail_safe_stop"` の設定を推奨します。
-2. **司令塔・独立 Native Chat の直接停止**: Orca `1.4.286`（Host API `1.10`）に公式 API がないため、読み取り監視のみとなります。
+2. **司令塔・独立 Native Chat および Structured 起動前フック制約**: Orca `1.4.286`（Host API `1.10`）には非オーケストレーション Native Chat の直接停止・継続 API がなく、`agent.launch.before` は `mode: "structured"` の `worker-start` 起動前には発火しません（起動後の定期監視による停止は動作します）。
 3. **未契約プロバイダー**: 実アカウント未契約のプロバイダーはスキーマ／モック検証済みであり、実機検証済みではありません。
 4. **OS スリープ・Orca 終了中**: スリープ中や Orca 終了中は制御できません。復帰・再起動時に自動的に状態照合を行います。
 

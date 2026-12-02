@@ -131,7 +131,7 @@ Usage Guard strictly separates five execution targets:
 
 | Target Class | Execution Adapter | Stop / Resume Mechanism | Status |
 | --- | --- | --- | --- |
-| **1. Orchestration Native Chat Worker** (`structworker_*`, local owned) | `OrchestrationExecutionAdapter` | `orca orchestration worker-stop` + `worker-start --retry-of` (**Task Re-Execution**, preserves worktree/model/effort) | **Stop evidence verified**; **AI-free autonomous auto-resume & `agent.launch.before` Native Chat relaunch blocking remain Mock-verified / Unverified live** |
+| **1. Orchestration Native Chat Worker** (`structworker_*`, local owned) | `OrchestrationExecutionAdapter` | `orca orchestration worker-stop` + `worker-start --retry-of` (**Task Re-Execution**, preserves worktree/model/effort) | **Live-verified on Orca `1.4.286` (isolated test)**: direct schedule stop & AI-free autonomous auto-resume via authorized `run-use` handle; **pre-launch `agent.launch.before` blocking does not fire for `mode: "structured"` launches (Orca API gap; post-launch stop via reconcile tick works)** |
 | **2. Orchestration Terminal Worker** (local owned) | `OrchestrationExecutionAdapter` | Same official `worker-stop` / `worker-start --retry-of` | **Implemented / Mock-verified** |
 | **3. Coordinator Native Chat** | `NativeChatExecutionAdapter` | Read-only visibility (`agents.list`) | **Unsupported (Orca API Gap)** — no private RPC or GUI click workaround |
 | **4. Standalone Native Chat** | `NativeChatExecutionAdapter` | Read-only visibility (`agents.list`) | **Unsupported (Orca API Gap)** |
@@ -173,7 +173,7 @@ Usage Guard strictly separates five execution targets:
 ## 14. Known Limitations
 
 1. **Orca Unfocused Usage Polling:** Orca's `RateLimitServicePolling.shouldBackgroundPoll()` pauses background polling when the desktop window is unfocused, minimized, or hidden (`service-polling.ts`). Configure `staleSafetyAction: "fail_safe_stop"` if running unattended.
-2. **Coordinator & Standalone Native Chat:** Orca `1.4.286` (Host API `1.10`) has no official API to interrupt or continue non-orchestration Native Chat sessions.
+2. **Coordinator & Standalone Native Chat + Structured Pre-Launch Hook Gap:** Orca `1.4.286` (Host API `1.10`) has no official API to interrupt or continue non-orchestration Native Chat sessions, and `agent.launch.before` does not fire for `mode: "structured"` orchestration `worker-start` launches (post-launch stop via reconcile tick still applies).
 3. **Unverified Live Accounts:** Providers not signed in on the development Mac remain `schema-verified` / `mock-verified` only.
 4. **Sleep / App Closed:** No control runs while macOS is asleep or Orca is closed; full reconciliation runs automatically upon wake/restart.
 

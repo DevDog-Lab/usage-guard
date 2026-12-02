@@ -78,3 +78,24 @@ We strictly separate **Hook Invocation** (*did Orca invoke `agent.launch.before`
 11. **Multi-Condition Independence:** Keep a second stop condition active while the first clears → verify worker remains stopped until BOTH clear.
 12. **Legacy Skill Conflict Guard:** Confirm live mutations remain blocked while `com.devdoglab.usage-guard.host` is active (test only runs in an isolated scope or after user-approved temporary pause of legacy conflict check for the disposable test Run).
 13. **Cleanup:** Run `orca orchestration worker-stop` on any remaining test worker, remove the disposable test worktree (`orca worktree rm`), delete the temporary test schedule rule, and restore `dryRun: true` and `autoResume: false`.
+
+---
+
+## 6. Live Execution Summary (2026-12-02, Orca `1.4.286`)
+
+An isolated live test was executed against a disposable test worktree, a dedicated monitoring terminal bound via `run-use` on an isolated test Run (`allowedRunIds` scoped to that Run only), and a 2-minute Codex schedule stop window (`dryRun: false`, `autoResume: true`, legacy LaunchAgent temporarily unloaded during the test and reloaded immediately afterward).
+
+| Verification Item | Live Result | Notes |
+| --- | --- | --- |
+| Schedule-based auto-stop (`scheduleRules`) | **PASSED (Live)** | Usage Guard detected the active schedule window and triggered direct stop on the isolated Native Chat Worker. |
+| Direct stop via Orca (`worker-stop` + receipt) | **PASSED (Live)** | Orca confirmed `worker.state = stopped` and `liveness.verdict = exited`; uncommitted worktree diff remained intact. |
+| Pre-launch blocking during active stop window (`agent.launch.before`) | **FAILED / API Gap (Live)** | Confirmed empirically on Orca `1.4.286` that `agent.launch.before` does **not** fire for `mode: "structured"` Native Chat `worker-start` launches (reconcile tick still detects and stops unauthorized workers afterward). |
+| AI-free autonomous auto-resume after window end | **PASSED (Live)** | Within ~6–8s after window end, Usage Guard's own trusted-worker process invoked `worker-start --retry-of` with the authorized monitoring terminal handle — zero Coordinator AI involvement. |
+| Legitimate resume authority (`run-use` binding) | **PASSED (Live)** | Resume succeeded via `--from <authorizedTerminalHandle>` without coordinator usurpation. |
+| Model / Effort / Worktree / Task preservation | **PASSED (Live)** | Replacement worker preserved `agent`, `model`, `effort`, `taskId`, `worktreeId` (`worktree: reused`), and uncommitted worktree diff. |
+| Duplicate launch prevention | **PASSED (Live)** | Exactly one replacement worker launched; manually stopped sibling dispatch was not touched. |
+| Audit log recording | **PASSED (Live)** | `stop_confirmed`, `resume_requested`, and `resume_confirmed` recorded with timestamps (fixed minor `dry_run_skip` `eventKind` classification bug discovered during the test). |
+| Scope isolation (`allowedRunIds`) | **PASSED (Live)** | Unrelated active production workers in other Runs remained completely untouched. |
+| Completed task exclusion & multi-condition hold | **Unit/Integration Verified Only** | Covered by automated tests (`test/orchestration.test.ts`); not re-run live to minimize quota spend. |
+
+Full restoration (`dryRun: true`, `autoResume: false`, `allowedRunIds: []`, `authorizedCallersByRun: {}`, test schedule deleted, test worker stopped, test terminal closed, test worktree removed, legacy LaunchAgent reloaded and heartbeat confirmed active) was verified immediately after the test. Total Codex 5h quota delta: `+1%` (weekly `+0%`).

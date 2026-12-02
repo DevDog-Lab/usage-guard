@@ -4,7 +4,7 @@
 
 - **Last Updated:** 2026-12-02
 - **Current Coordinator:** Gemini Neon
-- **Current Phase:** Minor UI Fixes & `allowedRunIds` Isolation Scope Complete (49/49 Tests); Live Isolated Stop/Resume Held at Safety Gate Pending Explicit Approval for Legacy LaunchAgent Pause & Test Run Authority Binding
+- **Current Phase:** Isolated Native Chat Worker Live Stop & AI-Free Auto-Resume Verified on Orca `1.4.286` (Restored to `dryRun: true`, `autoResume: false`, Legacy LaunchAgent Active)
 - **Target Orca Version:** `>= 1.4.260` (Verified on `1.4.286`, Host API `1.10`)
 - **Remote Push Status:** Local commits only (push prohibited until explicit user request)
 

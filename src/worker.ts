@@ -702,9 +702,13 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
             eventKind:
               ev.kind === 'conflict_blocked'
                 ? 'conflict_guard'
-                : ev.kind.startsWith('stop')
-                  ? 'orchestration_stop'
-                  : 'orchestration_resume',
+                : ev.kind === 'dry_run_skip'
+                  ? ev.detail.toLowerCase().includes('stop')
+                    ? 'orchestration_stop'
+                    : 'orchestration_resume'
+                  : ev.kind.startsWith('stop')
+                    ? 'orchestration_stop'
+                    : 'orchestration_resume',
             targetRef: ev.dispatchId,
             reasonCodes: [ev.kind],
             outcome: ev.detail,
