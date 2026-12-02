@@ -78,6 +78,7 @@ Review the permissions and fingerprint printed by Orca, then re-run `orca plugin
 | `readIntervalSeconds` | `60` | How often Usage Guard reads usage sources (distinct from `sourceUpdatedAt`). |
 | `staleThresholdMinutes` | `15` | Data older than this is marked `stale` and strictly blocked from auto-resume. |
 | `staleSafetyAction` | `warn_and_block_resume` | Choose `warn_and_block_resume` or `fail_safe_stop` when usage data goes stale. |
+| `statusBarMode` | `compact` | Status bar display density: `icon_only` (colored icon only), `compact` (`Usage Guard · Dry Run`, `Usage Guard · Conflict`, `Usage Guard · 2`), or `detailed` (includes live usage summary). Detailed info always appears on hover tooltip. |
 | `locale` | `auto` | `auto` (matches Orca), `en`, or `ja`. |
 
 ---

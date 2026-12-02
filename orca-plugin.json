@@ -24,7 +24,8 @@
     "statusBarItems": [
       {
         "id": "status",
-        "text": "Usage Guard: Dry-Run",
+        "icon": "gauge",
+        "text": "Usage Guard · Dry Run",
         "tooltip": "Usage Guard — Deterministic schedule and usage control",
         "command": "open-panel"
       }
@@ -96,6 +97,23 @@
         "enumLabels": [
           "Warn & Block Auto-Resume",
           "Fail-Safe Stop Running Agents"
+        ]
+      },
+      {
+        "key": "statusBarMode",
+        "title": "Status Bar Display",
+        "description": "Choose how compactly Usage Guard appears in the Orca status bar.",
+        "type": "string",
+        "default": "compact",
+        "enum": [
+          "icon_only",
+          "compact",
+          "detailed"
+        ],
+        "enumLabels": [
+          "Icon Only",
+          "Compact",
+          "Detailed (with Usage)"
         ]
       },
       {

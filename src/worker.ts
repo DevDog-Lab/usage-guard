@@ -463,6 +463,12 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         raw['locale'] === 'en' || raw['locale'] === 'ja' || raw['locale'] === 'auto'
           ? raw['locale']
           : state.config.locale,
+      statusBarMode:
+        raw['statusBarMode'] === 'icon_only' ||
+        raw['statusBarMode'] === 'compact' ||
+        raw['statusBarMode'] === 'detailed'
+          ? raw['statusBarMode']
+          : state.config.statusBarMode,
     };
     state = { ...state, config: nextCfg };
     orchAdapter.updateOptions({
@@ -715,8 +721,13 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         .filter((t): t is number => t !== null && t > nowWall)
         .sort((a, b) => a - b)[0] ?? null;
 
+      const stoppedWorkerCount = Object.values(state.trackedOrchestration).filter(
+        (t) => t.stopConfirmedAt !== null && t.replacementDispatchId === null,
+      ).length;
+
       const statusPayload = buildStatusBarPayload({
         locale,
+        displayMode: state.config.statusBarMode,
         stateKind: dashboard.statusKind,
         dryRun: state.config.dryRun,
         legacySkillActive: latestLegacyConflict.active,
@@ -724,6 +735,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
           (u) => u.snapshot.status === 'ok' && u.freshness.state === 'stale',
         ),
         activeStopCodes: allStopCodes,
+        stoppedWorkerCount,
         usageSummary: summarizeSnapshots(latestSnapshots),
         nextResetLabel: formatShortTime(earliestReset, 'Asia/Tokyo'),
         nextTransitionLabel: formatShortTime(dashboard.nextTransitionAt, 'Asia/Tokyo'),
@@ -785,6 +797,9 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
           }
           if (typeof patch.locale === 'string') {
             await orca.settings.set('locale', patch.locale).catch(() => {});
+          }
+          if (typeof patch.statusBarMode === 'string') {
+            await orca.settings.set('statusBarMode', patch.statusBarMode).catch(() => {});
           }
         }
         orchAdapter.updateOptions({

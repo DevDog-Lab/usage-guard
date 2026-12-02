@@ -78,6 +78,7 @@ Orca が表示する権限一覧とフィンガープリントを確認し、`or
 | `readIntervalSeconds` | `60` | Usage ソースの読み取り間隔（プロバイダー側の更新時刻 `sourceUpdatedAt` とは別管理）。 |
 | `staleThresholdMinutes` | `15` | この時間を超えて更新されないデータを鮮度不足（`stale`）とみなし、自動再開を禁止。 |
 | `staleSafetyAction` | `warn_and_block_resume` | 鮮度不足時の動作：`warn_and_block_resume`（警告＆自動再開禁止）または `fail_safe_stop`（安全停止）。 |
+| `statusBarMode` | `compact` | ステータスバー表示モード：`icon_only`（状態色アイコンのみ）、`compact`（既定：`Usage Guard · Dry Run` / `Usage Guard · Conflict` / `Usage Guard · 2`）、`detailed`（Usage 情報含む）。詳細情報はホバー時のツールチップに表示されます。 |
 | `locale` | `auto` | 表示言語（`auto`: Orca に追従 / `en` / `ja`）。 |
 
 ---

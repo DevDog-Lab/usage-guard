@@ -3,6 +3,8 @@ import { t, type I18nKey, type SupportedLocale } from '../i18n/index.ts';
 export const MAX_ORCA_STATUSBAR_TEXT_LENGTH = 64;
 export const MAX_ORCA_TOOLTIP_LENGTH = 250;
 
+export type StatusBarDisplayMode = 'icon_only' | 'compact' | 'detailed';
+
 export type StatusBarStateKind =
   | 'normal'
   | 'stopped_usage'
@@ -16,13 +18,23 @@ export type StatusBarStateKind =
   | 'unsupported'
   | 'error';
 
+export type StatusBarIconName =
+  | 'gauge'
+  | 'pause'
+  | 'activity'
+  | 'warning'
+  | 'error'
+  | 'info';
+
 export interface StatusBarViewModel {
   readonly locale: SupportedLocale;
+  readonly displayMode?: StatusBarDisplayMode;
   readonly stateKind?: StatusBarStateKind;
   readonly dryRun: boolean;
   readonly legacySkillActive: boolean;
   readonly hasStaleCache: boolean;
   readonly activeStopCodes: readonly string[];
+  readonly stoppedWorkerCount?: number;
   readonly usageSummary: string | null;
   readonly nextResetLabel?: string | null;
   readonly nextTransitionLabel?: string | null;
@@ -32,26 +44,32 @@ export interface StatusBarViewModel {
 export interface StatusBarPayload {
   readonly id: 'status';
   readonly text: string;
+  readonly icon: StatusBarIconName;
   readonly tone: 'neutral' | 'accent' | 'success' | 'warning' | 'danger';
   readonly tooltip: string;
   readonly visible: true;
 }
 
-const STATE_LABEL_MAP: Record<
+const STATE_SPEC: Record<
   StatusBarStateKind,
-  { readonly key: I18nKey; readonly tone: StatusBarPayload['tone'] }
+  {
+    readonly key: I18nKey;
+    readonly compactText: string;
+    readonly icon: StatusBarIconName;
+    readonly tone: StatusBarPayload['tone'];
+  }
 > = {
-  normal: { key: 'statusNormal', tone: 'success' },
-  stopped_usage: { key: 'statusStoppedUsage', tone: 'danger' },
-  stopped_schedule: { key: 'statusStoppedSchedule', tone: 'warning' },
-  stopped_multiple: { key: 'statusStoppedMultiple', tone: 'danger' },
-  waiting_reset: { key: 'statusWaitingReset', tone: 'warning' },
-  resuming: { key: 'statusResuming', tone: 'accent' },
-  stale_cache: { key: 'statusStaleCache', tone: 'warning' },
-  legacy_conflict: { key: 'statusLegacyConflict', tone: 'warning' },
-  dry_run: { key: 'statusDryRun', tone: 'neutral' },
-  unsupported: { key: 'statusUnsupported', tone: 'neutral' },
-  error: { key: 'statusError', tone: 'danger' },
+  normal: { key: 'statusNormal', compactText: 'Usage Guard', icon: 'gauge', tone: 'success' },
+  stopped_usage: { key: 'statusStoppedUsage', compactText: 'Usage Guard · Stopped', icon: 'pause', tone: 'danger' },
+  stopped_schedule: { key: 'statusStoppedSchedule', compactText: 'Usage Guard · Schedule', icon: 'pause', tone: 'warning' },
+  stopped_multiple: { key: 'statusStoppedMultiple', compactText: 'Usage Guard · Stopped', icon: 'pause', tone: 'danger' },
+  waiting_reset: { key: 'statusWaitingReset', compactText: 'Usage Guard · Wait', icon: 'pause', tone: 'warning' },
+  resuming: { key: 'statusResuming', compactText: 'Usage Guard · Resuming', icon: 'activity', tone: 'accent' },
+  stale_cache: { key: 'statusStaleCache', compactText: 'Usage Guard · Stale', icon: 'warning', tone: 'warning' },
+  legacy_conflict: { key: 'statusLegacyConflict', compactText: 'Usage Guard · Conflict', icon: 'warning', tone: 'warning' },
+  dry_run: { key: 'statusDryRun', compactText: 'Usage Guard · Dry Run', icon: 'gauge', tone: 'neutral' },
+  unsupported: { key: 'statusUnsupported', compactText: 'Usage Guard', icon: 'info', tone: 'neutral' },
+  error: { key: 'statusError', compactText: 'Usage Guard · Error', icon: 'error', tone: 'danger' },
 };
 
 /**
@@ -90,18 +108,40 @@ export function resolveStatusBarStateKind(vm: {
 }
 
 /**
- * Formats the Orca status bar item and enforces the <= 250 character tooltip limit
- * required by Orca >= 1.4.284.
+ * Formats the Orca status bar item in one of 3 display modes:
+ * - `icon_only`: colored status icon only (zero text width)
+ * - `compact` (default): icon + short state text (e.g. `Usage Guard · Dry Run`, `Usage Guard · Conflict`, `Usage Guard · 2`)
+ * - `detailed`: icon + state + live usage summary
+ *
+ * Enforces Orca's <= 64 character text limit and <= 250 character tooltip limit.
  */
 export function buildStatusBarPayload(vm: StatusBarViewModel): StatusBarPayload {
   const { locale } = vm;
+  const mode: StatusBarDisplayMode = vm.displayMode ?? 'compact';
   const kind = vm.stateKind ?? resolveStatusBarStateKind(vm);
-  const spec = STATE_LABEL_MAP[kind];
+  const spec = STATE_SPEC[kind];
 
-  let text = t(locale, spec.key);
-  if (vm.usageSummary) {
-    text = `${text} | ${vm.usageSummary}`;
+  let text = '';
+  if (mode === 'icon_only') {
+    text = '';
+  } else if (mode === 'compact') {
+    const isStoppedKind =
+      kind === 'stopped_usage' ||
+      kind === 'stopped_schedule' ||
+      kind === 'stopped_multiple' ||
+      kind === 'waiting_reset';
+    if (isStoppedKind && (vm.stoppedWorkerCount ?? 0) > 0) {
+      text = `Usage Guard · ${vm.stoppedWorkerCount}`;
+    } else {
+      text = spec.compactText;
+    }
+  } else {
+    text = t(locale, spec.key);
+    if (vm.usageSummary) {
+      text = `${text} | ${vm.usageSummary}`;
+    }
   }
+
   if (text.length > MAX_ORCA_STATUSBAR_TEXT_LENGTH) {
     text = `${text.slice(0, MAX_ORCA_STATUSBAR_TEXT_LENGTH - 1)}…`;
   }
@@ -111,6 +151,9 @@ export function buildStatusBarPayload(vm: StatusBarViewModel): StatusBarPayload 
     vm.dryRun ? t(locale, 'tooltipModeDryRun') : t(locale, 'tooltipModeActive'),
   ];
 
+  if (vm.usageSummary) {
+    lines.push(vm.usageSummary);
+  }
   if (vm.legacySkillActive) {
     lines.push(t(locale, 'tooltipLegacyConflict'));
   }
@@ -140,6 +183,7 @@ export function buildStatusBarPayload(vm: StatusBarViewModel): StatusBarPayload 
   return {
     id: 'status',
     text,
+    icon: spec.icon,
     tone: spec.tone,
     tooltip,
     visible: true,

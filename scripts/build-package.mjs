@@ -58,6 +58,7 @@ await cp(join(ROOT, 'src/core/freshness.ts'), join(OUT, 'src/core/freshness.ts')
 await cp(join(ROOT, 'src/adapters/usage/types.ts'), join(OUT, 'src/adapters/usage/types.ts'));
 await cp(join(ROOT, 'src/adapters/execution/orchestration.ts'), join(OUT, 'src/adapters/execution/orchestration.ts'));
 await cp(join(ROOT, 'src/ui/status-bar.ts'), join(OUT, 'src/ui/status-bar.ts'));
+await cp(join(ROOT, 'src/ui/labels.ts'), join(OUT, 'src/ui/labels.ts'));
 await cp(join(ROOT, 'src/i18n'), join(OUT, 'src/i18n'), { recursive: true });
 
 await copyIfPresent('orca-plugin.json');

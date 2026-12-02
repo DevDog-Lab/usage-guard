@@ -30,6 +30,7 @@ export interface PersistedUserConfig {
   readonly readIntervalSeconds: number;
   readonly freshness: FreshnessConfig;
   readonly locale: 'auto' | 'en' | 'ja';
+  readonly statusBarMode: 'icon_only' | 'compact' | 'detailed';
   readonly providers: readonly ProviderControlConfig[];
   readonly quotaRules: readonly QuotaRule[];
   readonly scheduleRules: readonly ScheduleRule[];
@@ -70,6 +71,7 @@ export function createDefaultConfig(): PersistedUserConfig {
     readIntervalSeconds: 60,
     freshness: { ...DEFAULT_FRESHNESS_CONFIG },
     locale: 'auto',
+    statusBarMode: 'compact',
     providers: [
       { providerId: 'codex', enabled: true },
       { providerId: 'zai-glm', enabled: true },
@@ -166,6 +168,12 @@ export function hydratePersistedState(raw: unknown): PersistedGuardState {
     },
     locale:
       rawCfg['locale'] === 'en' || rawCfg['locale'] === 'ja' ? rawCfg['locale'] : 'auto',
+    statusBarMode:
+      rawCfg['statusBarMode'] === 'icon_only' ||
+      rawCfg['statusBarMode'] === 'compact' ||
+      rawCfg['statusBarMode'] === 'detailed'
+        ? rawCfg['statusBarMode']
+        : 'compact',
     providers: Array.isArray(rawCfg['providers'])
       ? (rawCfg['providers'] as ProviderControlConfig[])
       : defaults.config.providers,
