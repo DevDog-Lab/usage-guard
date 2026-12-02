@@ -1,6 +1,7 @@
 {
   "manifestVersion": 2,
   "execution": "trusted-worker",
+  "pluginApi": 1,
   "id": "usage-guard",
   "name": "Usage Guard",
   "description": "Control when and how much your AI agents run with deterministic usage limits, schedules, and safe resumption.",
@@ -11,11 +12,27 @@
   },
   "main": "dist/src/worker.js",
   "contributes": {
+    "panels": [
+      {
+        "id": "usage-guard",
+        "title": "Usage Guard",
+        "icon": "gauge",
+        "entry": "src/panel.tsx",
+        "ui": "components"
+      }
+    ],
     "statusBarItems": [
       {
         "id": "status",
         "text": "Usage Guard: Dry-Run",
-        "tooltip": "Usage Guard — Deterministic schedule and usage control"
+        "tooltip": "Usage Guard — Deterministic schedule and usage control",
+        "command": "open-panel"
+      }
+    ],
+    "commands": [
+      {
+        "id": "open-panel",
+        "title": "Open Usage Guard Panel"
       }
     ],
     "events": [
@@ -41,14 +58,14 @@
       {
         "key": "autoResume",
         "title": "Allow Auto-Resume",
-        "description": "Automatically restore sessions interrupted by Usage Guard once all stop conditions clear.",
+        "description": "Automatically re-execute stopped orchestration workers once all stop conditions clear and fresh 0% is observed.",
         "type": "boolean",
         "default": false
       },
       {
         "key": "allowContinuationPrompt",
         "title": "Allow Continuation Prompt (Consumes Quota)",
-        "description": "Send a fixed continuation prompt when resuming an interrupted terminal turn. Consumes normal LLM inference quota.",
+        "description": "Send a fixed continuation prompt when resuming an interrupted standalone terminal turn. Consumes normal LLM inference quota.",
         "type": "boolean",
         "default": false
       },

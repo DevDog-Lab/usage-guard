@@ -1,11 +1,17 @@
+import { execFile } from 'node:child_process';
 import { readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
+import { promisify } from 'node:util';
+
+const execFileAsync = promisify(execFile);
 
 export interface LegacyConflictCheckResult {
   readonly active: boolean;
+  readonly launchAgentLoaded: boolean;
   readonly heartbeatAt: number | null;
   readonly ageMs: number | null;
+  readonly pendingLegacyHolds: readonly string[];
   readonly reason: string;
 }
 
@@ -13,6 +19,8 @@ export const DEFAULT_LEGACY_HOST_STATE_PATH = join(
   homedir(),
   'Library/Application Support/devdoglab/usage-guard/_host/state.json',
 );
+
+export const DEFAULT_LEGACY_LAUNCHAGENT_LABEL = 'com.devdoglab.usage-guard.host';
 
 /** Matches usage_guard.py HOST_INTERVAL (30s) * 3 + 60s = 150s */
 export const DEFAULT_LEGACY_HEARTBEAT_TTL_MS = 150_000;
@@ -36,66 +44,135 @@ export function parseLegacyLocalTimestamp(value: unknown): number | null {
   return Number.isFinite(ms) ? ms : null;
 }
 
+async function defaultCheckLaunchAgentLoaded(label: string): Promise<boolean | null> {
+  if (process.platform !== 'darwin' || typeof process.getuid !== 'function') {
+    return false;
+  }
+  try {
+    await execFileAsync('/bin/launchctl', ['print', `gui/${process.getuid()}/${label}`], {
+      timeout: 3_000,
+    });
+    return true;
+  } catch (err) {
+    const code = (err as { code?: number | string }).code;
+    // launchctl exits non-zero when service is not loaded (e.g., 113 / 1)
+    if (typeof code === 'number') return false;
+    // Unknown execution failure -> return null (uncertain) so caller can fail safe if needed
+    return null;
+  }
+}
+
 /**
- * Strictly READ-ONLY check for an active legacy `com.devdoglab.usage-guard.host` LaunchAgent.
- * Never modifies, stops, or deletes any legacy file or LaunchAgent.
+ * Strictly READ-ONLY multi-signal check for an active legacy `com.devdoglab.usage-guard.host`
+ * LaunchAgent. Never modifies, stops, or deletes any legacy file or LaunchAgent.
+ *
+ * Fail-safe signals checked:
+ * 1. `_host/state.json` heartbeat freshness (< 150s)
+ * 2. Active `launchctl print gui/<uid>/com.devdoglab.usage-guard.host` registration
+ * 3. Non-empty `account_holds` recorded in `_host/state.json`
  */
 export async function checkLegacySkillConflict(options?: {
   readonly statePath?: string;
   readonly now?: number;
   readonly ttlMs?: number;
+  readonly checkLaunchAgent?: boolean;
+  readonly launchAgentProbe?: () => Promise<boolean | null>;
 }): Promise<LegacyConflictCheckResult> {
   const statePath = options?.statePath ?? DEFAULT_LEGACY_HOST_STATE_PATH;
   const now = options?.now ?? Date.now();
   const ttlMs = options?.ttlMs ?? DEFAULT_LEGACY_HEARTBEAT_TTL_MS;
+  const shouldProbeLaunchd = options?.checkLaunchAgent ?? options?.statePath === undefined;
 
-  let raw: string;
+  let launchAgentLoaded = false;
+  let launchAgentUncertain = false;
+  if (shouldProbeLaunchd) {
+    const probe = options?.launchAgentProbe
+      ? await options.launchAgentProbe()
+      : await defaultCheckLaunchAgentLoaded(DEFAULT_LEGACY_LAUNCHAGENT_LABEL);
+    if (probe === true) launchAgentLoaded = true;
+    else if (probe === null) launchAgentUncertain = true;
+  }
+
+  let heartbeatAt: number | null = null;
+  let ageMs: number | null = null;
+  let pendingLegacyHolds: string[] = [];
+  let stateReadError = false;
+
   try {
-    raw = await readFile(statePath, 'utf8');
-  } catch {
-    return {
-      active: false,
-      heartbeatAt: null,
-      ageMs: null,
-      reason: 'legacy_state_not_found',
-    };
+    const raw = await readFile(statePath, 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (parsed !== null && typeof parsed === 'object' && !Array.isArray(parsed)) {
+      const obj = parsed as Record<string, unknown>;
+      heartbeatAt = parseLegacyLocalTimestamp(obj['heartbeat']);
+      if (heartbeatAt !== null) {
+        ageMs = Math.max(0, now - heartbeatAt);
+      }
+      const holds = obj['account_holds'];
+      if (holds !== null && typeof holds === 'object' && !Array.isArray(holds)) {
+        pendingLegacyHolds = Object.keys(holds as Record<string, unknown>);
+      }
+    } else {
+      stateReadError = true;
+    }
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (code !== 'ENOENT') {
+      stateReadError = true;
+    }
   }
 
-  let parsed: unknown;
-  try {
-    parsed = JSON.parse(raw);
-  } catch {
-    return {
-      active: false,
-      heartbeatAt: null,
-      ageMs: null,
-      reason: 'legacy_state_unreadable',
-    };
-  }
+  const heartbeatFresh = ageMs !== null && ageMs < ttlMs;
 
-  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
-    return { active: false, heartbeatAt: null, ageMs: null, reason: 'legacy_state_invalid' };
-  }
-
-  const heartbeatAt = parseLegacyLocalTimestamp((parsed as Record<string, unknown>)['heartbeat']);
-  if (heartbeatAt === null) {
-    return { active: false, heartbeatAt: null, ageMs: null, reason: 'legacy_heartbeat_missing' };
-  }
-
-  const ageMs = Math.max(0, now - heartbeatAt);
-  if (ageMs < ttlMs) {
+  if (heartbeatFresh) {
     return {
       active: true,
+      launchAgentLoaded,
       heartbeatAt,
       ageMs,
+      pendingLegacyHolds,
       reason: 'legacy_host_heartbeat_active',
+    };
+  }
+
+  if (launchAgentLoaded) {
+    return {
+      active: true,
+      launchAgentLoaded: true,
+      heartbeatAt,
+      ageMs,
+      pendingLegacyHolds,
+      reason: 'legacy_launchagent_loaded',
+    };
+  }
+
+  if (pendingLegacyHolds.length > 0) {
+    return {
+      active: true,
+      launchAgentLoaded,
+      heartbeatAt,
+      ageMs,
+      pendingLegacyHolds,
+      reason: 'legacy_pending_account_holds',
+    };
+  }
+
+  if (launchAgentUncertain || stateReadError) {
+    return {
+      active: true,
+      launchAgentLoaded,
+      heartbeatAt,
+      ageMs,
+      pendingLegacyHolds,
+      reason: 'legacy_state_uncertain_fail_safe',
     };
   }
 
   return {
     active: false,
+    launchAgentLoaded: false,
     heartbeatAt,
     ageMs,
-    reason: 'legacy_heartbeat_expired',
+    pendingLegacyHolds: [],
+    reason: heartbeatAt === null ? 'legacy_state_not_found' : 'legacy_heartbeat_expired',
   };
 }

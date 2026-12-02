@@ -1,0 +1,65 @@
+/**
+ * Shared Panel <-> Worker RPC protocol types for Usage Guard.
+ * All payloads are plain JSON values (zero secrets).
+ */
+import type { AgentCapabilityMatrixEntry } from './adapters/usage/types.ts';
+import type { AuditEntry } from './core/audit.ts';
+import type { PersistedUserConfig } from './core/store.ts';
+import type {
+  FreshnessAssessment,
+  QuotaLatchState,
+  TemporaryOverride,
+  UsageSnapshot,
+} from './core/types.ts';
+import type { StatusBarStateKind } from './ui/status-bar.ts';
+
+export interface PanelWorkerView {
+  readonly dispatchId: string;
+  readonly runId: string;
+  readonly taskId: string | null;
+  readonly agent: string | null;
+  readonly model: string | null;
+  readonly surfaceClass:
+    | 'orchestration_chat_worker'
+    | 'orchestration_terminal_worker'
+    | 'coordinator_chat'
+    | 'standalone_chat'
+    | 'standalone_terminal';
+  readonly state: string;
+  readonly controllable: boolean;
+  readonly trackedByGuard: boolean;
+  readonly stopConfirmed: boolean;
+  readonly replacementDispatchId: string | null;
+  readonly resumeUncertain: boolean;
+  readonly stopReasons: readonly string[];
+  readonly lastError: string | null;
+}
+
+export interface LegacyComparisonSummary {
+  readonly active: boolean;
+  readonly launchAgentLoaded: boolean;
+  readonly heartbeatAgeMs: number | null;
+  readonly pendingLegacyHolds: readonly string[];
+  readonly reason: string;
+}
+
+export interface UsageWithFreshness {
+  readonly snapshot: UsageSnapshot;
+  readonly freshness: FreshnessAssessment;
+}
+
+export interface DashboardSnapshot {
+  readonly generatedAt: number;
+  readonly statusKind: StatusBarStateKind;
+  readonly config: PersistedUserConfig;
+  readonly legacyConflict: LegacyComparisonSummary;
+  readonly usage: readonly UsageWithFreshness[];
+  readonly latches: readonly QuotaLatchState[];
+  readonly workers: readonly PanelWorkerView[];
+  readonly overrides: readonly TemporaryOverride[];
+  readonly manualPausedTargets: readonly string[];
+  readonly nextTransitionAt: number | null;
+  readonly supportMatrix: readonly AgentCapabilityMatrixEntry[];
+  readonly auditEntries: readonly AuditEntry[];
+  readonly lastError: string | null;
+}

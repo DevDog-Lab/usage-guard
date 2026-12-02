@@ -1,26 +1,63 @@
 /**
- * Orca `trusted-worker` entrypoint for Usage Guard.
+ * Orca `trusted-worker` entrypoint for Usage Guard (Phase 4/5 Full Integration).
  *
- * - Default export `activate(orca)` and named export `deactivate()` match Orca Host API 1.10.
- * - Defaults to `dryRun: true` and `autoResume: false` until verified & explicitly enabled.
- * - Checks `LegacySkillConflictGuard` (read-only) on every tick to prevent racing with
- *   `com.devdoglab.usage-guard.host`.
- * - Detects OS sleep/wake and clock jumps via monotonic vs wall-clock drift.
+ * Integrates:
+ * - PersistentGuardStore (`storage:own`) for rules, latches, tracked workers, overrides, and audit logs
+ * - OrcaCliUsageAdapter (`orca account list --json`) + AntigravityStandaloneAdapter (`agy usage --json`)
+ * - Multi-signal read-only LegacySkillConflictGuard (`com.devdoglab.usage-guard.host`)
+ * - OrchestrationExecutionAdapter (Native Chat & Terminal Workers via `worker-stop` / `worker-start --retry-of`)
+ * - Synchronous HookGuard with ControlTransactionRegistry self-hook exemption
+ * - Panel <-> Worker RPC handlers (`dashboard.get`, `config.patch`, `schedule.*`, `quota.*`, `override.*`, `manual.*`, `audit.clear`, `refresh.now`)
+ * - 11-state EN/JA StatusBarPresenter
  */
 import { performance } from 'node:perf_hooks';
 import { HookGuard } from './adapters/execution/hook-guard.ts';
-import { checkLegacySkillConflict } from './adapters/execution/legacy-conflict.ts';
+import {
+  checkLegacySkillConflict,
+  type LegacyConflictCheckResult,
+} from './adapters/execution/legacy-conflict.ts';
+import { OrcaOrchestrationCliBridge } from './adapters/execution/orchestration-cli.ts';
+import {
+  canStopOrchestrationWorker,
+  OrchestrationExecutionAdapter,
+  type OrchestrationWorkerSnapshot,
+  type TrackedOrchestrationWorker,
+} from './adapters/execution/orchestration.ts';
 import {
   AntigravityStandaloneAdapter,
   OrcaCliUsageAdapter,
 } from './adapters/usage/runners.ts';
+import { AGENT_CAPABILITY_MATRIX } from './adapters/usage/types.ts';
 import { AuditLogger } from './core/audit.ts';
-import { DEFAULT_FRESHNESS_CONFIG, evaluateFreshness } from './core/freshness.ts';
-import { resolveLaunchIdentity } from './core/identity.ts';
+import { evaluateFreshness } from './core/freshness.ts';
+import { createUnknownIdentity, resolveLaunchIdentity } from './core/identity.ts';
+import { pruneExpiredOverrides } from './core/overrides.ts';
+import { evaluateTargetPolicy } from './core/policy.ts';
+import { evaluateQuotaLatch } from './core/quota-latch.ts';
+import { findNextScheduleTransition, validateScheduleRule } from './core/schedule.ts';
+import {
+  createDefaultPersistedState,
+  PersistentGuardStore,
+  type PersistedGuardState,
+  type PersistedUserConfig,
+} from './core/store.ts';
 import { ControlTransactionRegistry } from './core/transactions.ts';
-import type { FreshnessConfig, SessionIdentity, UsageSnapshot } from './core/types.ts';
+import type {
+  PolicyEvaluation,
+  QuotaLatchState,
+  QuotaRule,
+  ScheduleRule,
+  SessionIdentity,
+  TemporaryOverride,
+  UsageSnapshot,
+} from './core/types.ts';
 import { resolveLocale } from './i18n/index.ts';
-import { buildStatusBarPayload } from './ui/status-bar.ts';
+import type { DashboardSnapshot, PanelWorkerView, UsageWithFreshness } from './protocol.ts';
+import {
+  buildStatusBarPayload,
+  resolveStatusBarStateKind,
+  type StatusBarStateKind,
+} from './ui/status-bar.ts';
 
 interface MinimalOrcaWorkerApi {
   readonly locale?: string;
@@ -34,6 +71,13 @@ interface MinimalOrcaWorkerApi {
   readonly storage: {
     get(key: string): Promise<unknown>;
     set(key: string, value: unknown): Promise<void>;
+  };
+  readonly panels?: {
+    handle(name: string, handler: (input: unknown) => unknown | Promise<unknown>): { dispose(): void };
+    post(event: string, payload?: unknown): void;
+  };
+  readonly commands?: {
+    register(commandId: string, handler: () => unknown | Promise<unknown>): { dispose(): void };
   };
   readonly events: {
     on(event: string, handler: (payload: Record<string, unknown>) => void): { dispose(): void };
@@ -50,43 +94,15 @@ interface MinimalOrcaWorkerApi {
   log(message: string): void;
 }
 
-interface WorkerSettings {
-  dryRun: boolean;
-  autoResume: boolean;
-  readIntervalMs: number;
-  freshnessConfig: FreshnessConfig;
-  localeSetting: string;
-}
-
 let activeTimer: ReturnType<typeof setInterval> | null = null;
 const disposables: Array<{ dispose(): void }> = [];
 
-function parseSettings(raw: Record<string, unknown>): WorkerSettings {
-  const dryRun = typeof raw['dryRun'] === 'boolean' ? raw['dryRun'] : true;
-  const autoResume = typeof raw['autoResume'] === 'boolean' ? raw['autoResume'] : false;
-  const readSec =
-    typeof raw['readIntervalSeconds'] === 'number' && raw['readIntervalSeconds'] >= 15
-      ? raw['readIntervalSeconds']
-      : 60;
-  const staleMin =
-    typeof raw['staleThresholdMinutes'] === 'number' && raw['staleThresholdMinutes'] >= 1
-      ? raw['staleThresholdMinutes']
-      : 15;
-  const staleAction =
-    raw['staleSafetyAction'] === 'fail_safe_stop' ? 'fail_safe_stop' : 'warn_and_block_resume';
-  const localeSetting = typeof raw['locale'] === 'string' ? raw['locale'] : 'auto';
-
-  return {
-    dryRun,
-    autoResume,
-    readIntervalMs: readSec * 1000,
-    freshnessConfig: {
-      freshThresholdMs: Math.min(DEFAULT_FRESHNESS_CONFIG.freshThresholdMs, staleMin * 60_000),
-      staleThresholdMs: staleMin * 60_000,
-      staleSafetyAction: staleAction,
-    },
-    localeSetting,
-  };
+function mapAgentToProvider(agent: string | null): string {
+  const norm = (agent ?? '').trim().toLowerCase();
+  if (norm === 'codex') return 'codex';
+  if (norm === 'zcode' || norm === 'claude') return 'zai-glm';
+  if (norm === 'antigravity') return 'antigravity';
+  return norm || 'unknown';
 }
 
 function summarizeSnapshots(snapshots: readonly UsageSnapshot[]): string | null {
@@ -101,29 +117,270 @@ function summarizeSnapshots(snapshots: readonly UsageSnapshot[]): string | null 
   return parts.length > 0 ? parts.slice(0, 3).join(' · ') : null;
 }
 
+function formatShortTime(epochMs: number | null, timezone: string): string | null {
+  if (epochMs === null || !Number.isFinite(epochMs)) return null;
+  try {
+    return new Intl.DateTimeFormat('en-US', {
+      timeZone: timezone,
+      month: 'numeric',
+      day: 'numeric',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).format(new Date(epochMs));
+  } catch {
+    return null;
+  }
+}
+
 export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void> {
+  const store = new PersistentGuardStore(orca.storage);
   const transactions = new ControlTransactionRegistry();
-  const audit = new AuditLogger();
   const orcaUsage = new OrcaCliUsageAdapter();
   const agyUsage = new AntigravityStandaloneAdapter();
-  const observedIdentities = new Map<string, SessionIdentity>();
+  const orchBridge = new OrcaOrchestrationCliBridge();
 
-  let settings = parseSettings(await orca.settings.get().catch(() => ({})));
-  let lastUsageReadAt = 0;
+  let state: PersistedGuardState = await store.load().catch(() => createDefaultPersistedState());
+  const audit = new AuditLogger({}, state.auditEntries);
+  const orchAdapter = new OrchestrationExecutionAdapter(orchBridge, {
+    dryRun: state.config.dryRun,
+    autoResume: state.config.autoResume,
+  });
+
   let latestSnapshots: readonly UsageSnapshot[] = [];
+  let latestWorkers: readonly OrchestrationWorkerSnapshot[] = [];
+  let latestLegacyConflict: LegacyConflictCheckResult = {
+    active: false,
+    launchAgentLoaded: false,
+    heartbeatAt: null,
+    ageMs: null,
+    pendingLegacyHolds: [],
+    reason: 'not_checked',
+  };
+  let lastUsageReadAt = 0;
+  let lastError: string | null = null;
   let lastWallClock = Date.now();
   let lastMonotonic = performance.now();
+  let tickInFlight = false;
+
+  // Synchronous in-memory cache of latest policies for <1ms HookGuard decisions
+  const terminalPolicyCache = new Map<string, PolicyEvaluation>();
+  const providerPolicyCache = new Map<string, PolicyEvaluation>();
+
+  function getEffectiveProviderConfig(providerId: string): boolean {
+    const entry = state.config.providers.find((p) => p.providerId === providerId);
+    return entry ? entry.enabled : true;
+  }
+
+  function evaluateProviderPolicy(
+    providerId: string,
+    harness: string,
+    sessionKey: string,
+    identity: SessionIdentity,
+    now: number,
+  ): PolicyEvaluation {
+    if (!state.config.enabled || !getEffectiveProviderConfig(providerId)) {
+      return {
+        activeStopReasons: [],
+        waivedStopReasons: [],
+        shouldStop: false,
+        eligibleForAutoResume: false,
+        resumeBlockers: ['control_disabled'],
+      };
+    }
+
+    const snap = latestSnapshots.find((s) => s.provider === providerId) ?? null;
+    const providerRules = state.config.quotaRules.filter(
+      (r) => r.enabled && r.quotaKey.startsWith(`${providerId}:`),
+    );
+    const latches = providerRules
+      .map((r) => state.quotaLatches[r.quotaKey])
+      .filter((l): l is QuotaLatchState => l !== undefined);
+
+    return evaluateTargetPolicy({
+      sessionKey,
+      identity,
+      scheduleRules: state.config.scheduleRules,
+      quotaLatches: latches,
+      usageSnapshot: snap,
+      hasQuotaRules: providerRules.length > 0,
+      manualPaused:
+        state.manualPausedTargets.includes(sessionKey) ||
+        state.manualPausedTargets.includes(providerId) ||
+        state.manualPausedTargets.includes('*'),
+      overrides: state.overrides,
+      freshnessConfig: state.config.freshness,
+      now,
+    });
+  }
+
+  function buildDashboard(now: number): DashboardSnapshot {
+    const usageWithFreshness: UsageWithFreshness[] = latestSnapshots.map((snapshot) => ({
+      snapshot,
+      freshness: evaluateFreshness(snapshot, now, state.config.freshness),
+    }));
+
+    // Show active/live workers and any worker tracked by Usage Guard (avoid flooding UI with hundreds of historical exited rows)
+    const relevantWorkers = latestWorkers.filter(
+      (w) =>
+        w.liveness === 'live' ||
+        w.outcome === 'in_progress' ||
+        state.trackedOrchestration[w.dispatchId] !== undefined,
+    );
+
+    const workerViews: PanelWorkerView[] = relevantWorkers.map((w) => {
+      const tracked = state.trackedOrchestration[w.dispatchId];
+      const providerId = mapAgentToProvider(w.agent);
+      const identity: SessionIdentity = {
+        harness: w.agent ?? 'unknown',
+        surface: 'chat',
+        provider: providerId,
+        accountFingerprint: 'default',
+        model: w.model,
+        confidence: 'verified',
+      };
+      const policy = evaluateProviderPolicy(providerId, identity.harness, w.dispatchId, identity, now);
+      const isWorker = w.role === 'worker';
+      return {
+        dispatchId: w.dispatchId,
+        runId: w.runId,
+        taskId: w.taskId,
+        agent: w.agent,
+        model: w.model,
+        surfaceClass: isWorker ? 'orchestration_chat_worker' : 'coordinator_chat',
+        state: `${w.outcome ?? 'unknown'} (${w.activity ?? w.liveness ?? 'unknown'})`,
+        controllable: canStopOrchestrationWorker(w),
+        trackedByGuard: tracked !== undefined,
+        stopConfirmed: tracked?.stopConfirmedAt !== null && tracked !== undefined,
+        replacementDispatchId: tracked?.replacementDispatchId ?? null,
+        resumeUncertain: tracked?.resumeUncertain ?? false,
+        stopReasons: policy.activeStopReasons.map((r) => r.code),
+        lastError: tracked?.resumeError ?? tracked?.stopError ?? null,
+      };
+    });
+
+    const allActiveStopCodes = Array.from(
+      new Set([
+        ...Array.from(providerPolicyCache.values()).flatMap((p) =>
+          p.activeStopReasons.map((r) => r.code),
+        ),
+        ...workerViews.flatMap((w) => w.stopReasons),
+      ]),
+    );
+    const hasStaleCache = usageWithFreshness.some(
+      (u) => u.snapshot.status === 'ok' && u.freshness.state === 'stale',
+    );
+    const hasTrackedPending = Object.values(state.trackedOrchestration).some(
+      (t) => t.stopConfirmedAt !== null && t.replacementDispatchId === null,
+    );
+    const isResuming = Object.values(state.trackedOrchestration).some(
+      (t) => t.replacementDispatchId !== null,
+    );
+
+    const statusKind: StatusBarStateKind = resolveStatusBarStateKind({
+      dryRun: state.config.dryRun,
+      legacySkillActive: latestLegacyConflict.active,
+      hasStaleCache,
+      hasError: lastError !== null,
+      isResuming,
+      waitingReset: hasTrackedPending,
+      activeStopCodes: allActiveStopCodes,
+    });
+
+    const nextTransitionAt = findNextScheduleTransition(
+      state.config.scheduleRules,
+      { provider: '*', harness: '*' },
+      now,
+      168,
+    );
+
+    return {
+      generatedAt: now,
+      statusKind,
+      config: state.config,
+      legacyConflict: {
+        active: latestLegacyConflict.active,
+        launchAgentLoaded: latestLegacyConflict.launchAgentLoaded,
+        heartbeatAgeMs: latestLegacyConflict.ageMs,
+        pendingLegacyHolds: latestLegacyConflict.pendingLegacyHolds,
+        reason: latestLegacyConflict.reason,
+      },
+      usage: usageWithFreshness,
+      latches: Object.values(state.quotaLatches),
+      workers: workerViews,
+      overrides: state.overrides,
+      manualPausedTargets: state.manualPausedTargets,
+      nextTransitionAt,
+      supportMatrix: AGENT_CAPABILITY_MATRIX,
+      auditEntries: audit.list(),
+      lastError,
+    };
+  }
+
+  async function persistState(now: number): Promise<void> {
+    state = {
+      ...state,
+      overrides: pruneExpiredOverrides(state.overrides, now),
+      auditEntries: audit.list(),
+      lastReconciledAt: now,
+    };
+    await store.save(state).catch((err) => {
+      orca.log(`Storage save failed: ${err instanceof Error ? err.message : String(err)}`);
+    });
+  }
+
+  async function syncSettingsFromOrca(): Promise<void> {
+    const raw: Record<string, unknown> = await orca.settings
+      .get()
+      .catch((): Record<string, unknown> => ({}));
+    const nextCfg: PersistedUserConfig = {
+      ...state.config,
+      dryRun: typeof raw['dryRun'] === 'boolean' ? raw['dryRun'] : state.config.dryRun,
+      autoResume:
+        typeof raw['autoResume'] === 'boolean' ? raw['autoResume'] : state.config.autoResume,
+      allowContinuationPrompt:
+        typeof raw['allowContinuationPrompt'] === 'boolean'
+          ? raw['allowContinuationPrompt']
+          : state.config.allowContinuationPrompt,
+      readIntervalSeconds:
+        typeof raw['readIntervalSeconds'] === 'number' && raw['readIntervalSeconds'] >= 15
+          ? raw['readIntervalSeconds']
+          : state.config.readIntervalSeconds,
+      freshness: {
+        ...state.config.freshness,
+        staleThresholdMs:
+          typeof raw['staleThresholdMinutes'] === 'number' && raw['staleThresholdMinutes'] >= 1
+            ? raw['staleThresholdMinutes'] * 60_000
+            : state.config.freshness.staleThresholdMs,
+        staleSafetyAction:
+          raw['staleSafetyAction'] === 'fail_safe_stop'
+            ? 'fail_safe_stop'
+            : raw['staleSafetyAction'] === 'warn_and_block_resume'
+              ? 'warn_and_block_resume'
+              : state.config.freshness.staleSafetyAction,
+      },
+      locale:
+        raw['locale'] === 'en' || raw['locale'] === 'ja' || raw['locale'] === 'auto'
+          ? raw['locale']
+          : state.config.locale,
+    };
+    state = { ...state, config: nextCfg };
+    orchAdapter.updateOptions({
+      dryRun: nextCfg.dryRun,
+      autoResume: nextCfg.autoResume,
+    });
+  }
 
   const hookGuard = new HookGuard({
     get dryRun() {
-      return settings.dryRun;
+      return state.config.dryRun || !state.config.enabled;
     },
     transactions,
-    getPolicyForTerminal: () => null,
-    getPolicyForLaunch: () => null,
+    getPolicyForTerminal: (terminalId) => terminalPolicyCache.get(terminalId) ?? null,
+    getPolicyForLaunch: (_wsId, agent) => providerPolicyCache.get(mapAgentToProvider(agent)) ?? null,
   });
 
-  // Observe launch identities (non-secret) and enforce preventive hook guard
+  // Register synchronous preventive hooks
   disposables.push(
     orca.hooks.on('agent.launch.before', (event, next) => {
       const agent = typeof event['agent'] === 'string' ? event['agent'] : 'unknown';
@@ -134,11 +391,12 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
           ? (event['env'] as Record<string, string | undefined>)
           : {};
 
+      const resolved = resolveLaunchIdentity({ agent, command, env, surface: 'terminal' });
       if (terminalId) {
-        observedIdentities.set(
-          terminalId,
-          resolveLaunchIdentity({ agent, command, env, surface: 'terminal' }),
-        );
+        state = {
+          ...state,
+          observedIdentities: { ...state.observedIdentities, [terminalId]: resolved },
+        };
       }
 
       const decision = hookGuard.onAgentLaunchBefore({
@@ -148,10 +406,10 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       if (decision.action === 'deny') {
         audit.record({
           eventKind: 'hook_deny',
-          targetRef: `launch:${agent}`,
+          targetRef: `launch:${agent}:${resolved.provider}`,
           reasonCodes: [decision.deny],
           outcome: 'denied',
-          dryRun: settings.dryRun,
+          dryRun: state.config.dryRun,
         });
         return { deny: decision.deny };
       }
@@ -166,10 +424,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         text: String(event['text'] ?? ''),
         enter: Boolean(event['enter']),
       });
-      if (decision.action === 'deny') {
-        return { deny: decision.deny };
-      }
-      return next(event);
+      return decision.action === 'deny' ? { deny: decision.deny } : next(event);
     }),
   );
 
@@ -179,10 +434,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         terminalId: String(event['terminalId'] ?? ''),
         prompt: String(event['prompt'] ?? ''),
       });
-      if (decision.action === 'deny') {
-        return { deny: decision.deny };
-      }
-      return next(event);
+      return decision.action === 'deny' ? { deny: decision.deny } : next(event);
     }),
   );
 
@@ -192,69 +444,337 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         ...(typeof event['terminalId'] === 'string' ? { terminalId: event['terminalId'] } : {}),
         agent: String(event['agent'] ?? ''),
       });
-      if (decision.action === 'deny') {
-        return { deny: decision.deny };
-      }
-      return next(event);
+      return decision.action === 'deny' ? { deny: decision.deny } : next(event);
     }),
   );
 
-  async function tick(): Promise<void> {
-    const nowWall = Date.now();
-    const nowMono = performance.now();
-    const wallDelta = nowWall - lastWallClock;
-    const monoDelta = nowMono - lastMonotonic;
-    const wokeFromSleep = Math.abs(wallDelta - monoDelta) > 5_000;
-    lastWallClock = nowWall;
-    lastMonotonic = nowMono;
+  async function runTick(forceUsageRefresh = false): Promise<void> {
+    if (tickInFlight) return;
+    tickInFlight = true;
+    try {
+      const nowWall = Date.now();
+      const nowMono = performance.now();
+      const wokeFromSleep = Math.abs(nowWall - lastWallClock - (nowMono - lastMonotonic)) > 5_000;
+      lastWallClock = nowWall;
+      lastMonotonic = nowMono;
 
-    if (wokeFromSleep) {
-      audit.record({
-        eventKind: 'reconcile',
-        targetRef: 'worker',
-        reasonCodes: ['sleep_wake_or_clock_jump'],
-        outcome: 'forced_recheck',
-        dryRun: settings.dryRun,
+      if (wokeFromSleep) {
+        audit.record({
+          eventKind: 'reconcile',
+          targetRef: 'worker',
+          reasonCodes: ['sleep_wake_or_clock_jump'],
+          outcome: 'reconciling_after_wake',
+          dryRun: state.config.dryRun,
+        });
+      }
+
+      await syncSettingsFromOrca();
+      latestLegacyConflict = await checkLegacySkillConflict({ now: nowWall });
+
+      // 1. Refresh usage snapshots on interval or wake
+      if (
+        forceUsageRefresh ||
+        wokeFromSleep ||
+        nowWall - lastUsageReadAt >= state.config.readIntervalSeconds * 1000
+      ) {
+        const [orcaSnaps, agySnaps] = await Promise.all([
+          orcaUsage.readSnapshots(nowWall),
+          agyUsage.readSnapshots(nowWall),
+        ]);
+        latestSnapshots = [...orcaSnaps, ...agySnaps];
+        lastUsageReadAt = nowWall;
+      }
+
+      // 2. Update quota latches deterministically from latest snapshots
+      const nextLatches: Record<string, QuotaLatchState> = { ...state.quotaLatches };
+      for (const rule of state.config.quotaRules) {
+        const providerId = rule.quotaKey.split(':')[0] ?? '';
+        const snap = latestSnapshots.find((s) => s.provider === providerId) ?? null;
+        const freshness = evaluateFreshness(snap, nowWall, state.config.freshness);
+        const reading = snap?.windows.find((w) => w.quotaKey === rule.quotaKey);
+        nextLatches[rule.quotaKey] = evaluateQuotaLatch(
+          nextLatches[rule.quotaKey],
+          rule,
+          reading,
+          freshness,
+          nowWall,
+        );
+      }
+      state = { ...state, quotaLatches: nextLatches };
+
+      // 3. Recompute synchronous provider & terminal policy caches
+      providerPolicyCache.clear();
+      for (const providerCfg of state.config.providers) {
+        const id: SessionIdentity = {
+          harness: providerCfg.providerId,
+          surface: 'chat',
+          provider: providerCfg.providerId,
+          accountFingerprint: 'default',
+          model: null,
+          confidence: 'verified',
+        };
+        providerPolicyCache.set(
+          providerCfg.providerId,
+          evaluateProviderPolicy(providerCfg.providerId, id.harness, providerCfg.providerId, id, nowWall),
+        );
+      }
+
+      terminalPolicyCache.clear();
+      for (const [termId, identity] of Object.entries(state.observedIdentities)) {
+        terminalPolicyCache.set(
+          termId,
+          evaluateProviderPolicy(identity.provider, identity.harness, termId, identity, nowWall),
+        );
+      }
+
+      // 4. Discover & reconcile all orchestration workers (Native Chat & Terminal)
+      try {
+        latestWorkers = await orchBridge.listWorkers();
+        lastError = null;
+      } catch (err) {
+        lastError = err instanceof Error ? err.message : 'worker_list_failed';
+      }
+
+      if (state.config.enabled && lastError === null) {
+        const trackedMap = new Map<string, TrackedOrchestrationWorker>(
+          Object.entries(state.trackedOrchestration),
+        );
+        const orchResult = await orchAdapter.reconcileTick({
+          workers: latestWorkers,
+          tracked: trackedMap,
+          policyForWorker: (w) => {
+            const prov = mapAgentToProvider(w.agent);
+            const id: SessionIdentity = {
+              harness: w.agent ?? 'unknown',
+              surface: 'chat',
+              provider: prov,
+              accountFingerprint: 'default',
+              model: w.model,
+              confidence: 'verified',
+            };
+            return evaluateProviderPolicy(prov, id.harness, w.dispatchId, id, nowWall);
+          },
+          policyForTracked: (rec) => {
+            const prov = mapAgentToProvider(rec.agent);
+            const id: SessionIdentity = rec.agent
+              ? {
+                  harness: rec.agent,
+                  surface: 'chat',
+                  provider: prov,
+                  accountFingerprint: 'default',
+                  model: rec.model,
+                  confidence: 'verified',
+                }
+              : createUnknownIdentity(null, 'chat');
+            return evaluateProviderPolicy(prov, id.harness, rec.dispatchId, id, nowWall);
+          },
+          legacySkillActive: latestLegacyConflict.active,
+        });
+
+        const nextTrackedObj: Record<string, TrackedOrchestrationWorker> = {};
+        for (const [k, v] of orchResult.nextTracked) {
+          nextTrackedObj[k] = v;
+        }
+        state = { ...state, trackedOrchestration: nextTrackedObj };
+
+        for (const ev of orchResult.events) {
+          audit.record({
+            eventKind:
+              ev.kind === 'conflict_blocked'
+                ? 'conflict_guard'
+                : ev.kind.startsWith('stop')
+                  ? 'orchestration_stop'
+                  : 'orchestration_resume',
+            targetRef: ev.dispatchId,
+            reasonCodes: [ev.kind],
+            outcome: ev.detail,
+            dryRun: state.config.dryRun,
+          });
+        }
+      }
+
+      await persistState(nowWall);
+
+      // 5. Update Status Bar & push live dashboard snapshot to open panels
+      const dashboard = buildDashboard(nowWall);
+      const locale = resolveLocale(state.config.locale, orca.locale);
+      const allStopCodes = Array.from(
+        new Set(dashboard.workers.flatMap((w) => w.stopReasons)),
+      );
+      const earliestReset = latestSnapshots
+        .flatMap((s) => s.windows.map((w) => w.resetsAt))
+        .filter((t): t is number => t !== null && t > nowWall)
+        .sort((a, b) => a - b)[0] ?? null;
+
+      const statusPayload = buildStatusBarPayload({
+        locale,
+        stateKind: dashboard.statusKind,
+        dryRun: state.config.dryRun,
+        legacySkillActive: latestLegacyConflict.active,
+        hasStaleCache: dashboard.usage.some(
+          (u) => u.snapshot.status === 'ok' && u.freshness.state === 'stale',
+        ),
+        activeStopCodes: allStopCodes,
+        usageSummary: summarizeSnapshots(latestSnapshots),
+        nextResetLabel: formatShortTime(earliestReset, 'Asia/Tokyo'),
+        nextTransitionLabel: formatShortTime(dashboard.nextTransitionAt, 'Asia/Tokyo'),
+        errorDetail: lastError,
       });
+
+      await orca.host.call('statusBar.update', statusPayload).catch(() => {});
+      orca.panels?.post('dashboard.updated', dashboard);
+    } finally {
+      tickInFlight = false;
     }
-
-    settings = parseSettings(await orca.settings.get().catch(() => ({})));
-    const legacyConflict = await checkLegacySkillConflict({ now: nowWall });
-
-    if (wokeFromSleep || nowWall - lastUsageReadAt >= settings.readIntervalMs) {
-      const [orcaSnaps, agySnaps] = await Promise.all([
-        orcaUsage.readSnapshots(nowWall),
-        agyUsage.readSnapshots(nowWall),
-      ]);
-      latestSnapshots = [...orcaSnaps, ...agySnaps];
-      lastUsageReadAt = nowWall;
-    }
-
-    const hasStaleCache = latestSnapshots.some((snap) => {
-      if (snap.status !== 'ok') return false;
-      const assessment = evaluateFreshness(snap, nowWall, settings.freshnessConfig);
-      return assessment.state === 'stale';
-    });
-
-    const locale = resolveLocale(settings.localeSetting, orca.locale);
-    const statusBar = buildStatusBarPayload({
-      locale,
-      dryRun: settings.dryRun,
-      legacySkillActive: legacyConflict.active,
-      hasStaleCache,
-      activeStopCodes: [],
-      usageSummary: summarizeSnapshots(latestSnapshots),
-    });
-
-    await orca.host.call('statusBar.update', statusBar).catch(() => {});
   }
 
-  await tick();
+  if (orca.commands) {
+    disposables.push(
+      orca.commands.register('open-panel', async () => {
+        await orca.host.call('commands.run', { action: 'sidebar.right.toggle' }).catch(() => {});
+        return { opened: true };
+      }),
+    );
+  }
+
+  // Register Panel <-> Worker RPC handlers
+  if (orca.panels) {
+    disposables.push(
+      orca.panels.handle('dashboard.get', async () => buildDashboard(Date.now())),
+      orca.panels.handle('refresh.now', async () => {
+        await runTick(true);
+        return buildDashboard(Date.now());
+      }),
+      orca.panels.handle('config.patch', async (input) => {
+        const patch = (input && typeof input === 'object' ? input : {}) as Partial<PersistedUserConfig>;
+        state = {
+          ...state,
+          config: { ...state.config, ...patch },
+        };
+        orchAdapter.updateOptions({
+          dryRun: state.config.dryRun,
+          autoResume: state.config.autoResume,
+        });
+        await persistState(Date.now());
+        await runTick(false);
+        return buildDashboard(Date.now());
+      }),
+      orca.panels.handle('schedule.upsert', async (input) => {
+        const rule = input as ScheduleRule;
+        const validation = validateScheduleRule(rule);
+        if (!validation.valid) {
+          throw new Error(`Invalid schedule rule: ${validation.errors.join(', ')}`);
+        }
+        const filtered = state.config.scheduleRules.filter((r) => r.id !== rule.id);
+        state = {
+          ...state,
+          config: { ...state.config, scheduleRules: [...filtered, rule] },
+        };
+        await persistState(Date.now());
+        await runTick(false);
+        return buildDashboard(Date.now());
+      }),
+      orca.panels.handle('schedule.delete', async (input) => {
+        const id = typeof input === 'string' ? input : String((input as { id?: string })?.id ?? '');
+        state = {
+          ...state,
+          config: {
+            ...state.config,
+            scheduleRules: state.config.scheduleRules.filter((r) => r.id !== id),
+          },
+        };
+        await persistState(Date.now());
+        await runTick(false);
+        return buildDashboard(Date.now());
+      }),
+      orca.panels.handle('quota.upsert', async (input) => {
+        const rule = input as QuotaRule;
+        const filtered = state.config.quotaRules.filter((r) => r.id !== rule.id);
+        state = {
+          ...state,
+          config: { ...state.config, quotaRules: [...filtered, rule] },
+        };
+        await persistState(Date.now());
+        await runTick(false);
+        return buildDashboard(Date.now());
+      }),
+      orca.panels.handle('quota.delete', async (input) => {
+        const id = typeof input === 'string' ? input : String((input as { id?: string })?.id ?? '');
+        state = {
+          ...state,
+          config: {
+            ...state.config,
+            quotaRules: state.config.quotaRules.filter((r) => r.id !== id),
+          },
+        };
+        await persistState(Date.now());
+        await runTick(false);
+        return buildDashboard(Date.now());
+      }),
+      orca.panels.handle('override.create', async (input) => {
+        const now = Date.now();
+        const req = (input ?? {}) as {
+          targetScope?: TemporaryOverride['targetScope'];
+          targetId?: string;
+          durationMinutes?: number;
+          reason?: string;
+        };
+        const mins = Math.max(5, Math.min(480, Number(req.durationMinutes ?? 30)));
+        const ov: TemporaryOverride = {
+          id: `ov_${now}`,
+          createdAt: now,
+          expiresAt: now + mins * 60_000,
+          targetScope: req.targetScope ?? 'all',
+          targetId: req.targetId ?? '*',
+          waives: ['schedule', 'quota', 'stale_safety'],
+          reason: (req.reason ?? 'User temporary override').slice(0, 120),
+        };
+        state = { ...state, overrides: [...state.overrides, ov] };
+        audit.record({
+          eventKind: 'override',
+          targetRef: `${ov.targetScope}:${ov.targetId}`,
+          reasonCodes: [`duration:${mins}m`],
+          outcome: ov.reason,
+          dryRun: state.config.dryRun,
+        });
+        await persistState(now);
+        await runTick(false);
+        return buildDashboard(now);
+      }),
+      orca.panels.handle('override.revoke', async (input) => {
+        const id = typeof input === 'string' ? input : String((input as { id?: string })?.id ?? '');
+        state = { ...state, overrides: state.overrides.filter((o) => o.id !== id) };
+        await persistState(Date.now());
+        await runTick(false);
+        return buildDashboard(Date.now());
+      }),
+      orca.panels.handle('manual.togglePause', async (input) => {
+        const target = typeof input === 'string' ? input : '*';
+        const exists = state.manualPausedTargets.includes(target);
+        state = {
+          ...state,
+          manualPausedTargets: exists
+            ? state.manualPausedTargets.filter((t) => t !== target)
+            : [...state.manualPausedTargets, target],
+        };
+        await persistState(Date.now());
+        await runTick(false);
+        return buildDashboard(Date.now());
+      }),
+      orca.panels.handle('audit.clear', async () => {
+        audit.clear();
+        await persistState(Date.now());
+        return buildDashboard(Date.now());
+      }),
+    );
+  }
+
+  await runTick(true);
   activeTimer = setInterval(() => {
-    void tick();
+    void runTick(false);
   }, 15_000);
 
-  orca.log('Usage Guard worker activated (dryRun default, legacy conflict guard enabled)');
+  orca.log('Usage Guard worker activated (Phase 4/5 integrated, dryRun default, legacy conflict guard active)');
 }
 
 export async function deactivate(): Promise<void> {

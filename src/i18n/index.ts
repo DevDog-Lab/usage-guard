@@ -1,6 +1,7 @@
 import { EN_MESSAGES, type I18nCatalog, type I18nKey } from './en.ts';
 import { JA_MESSAGES } from './ja.ts';
 
+export type { I18nCatalog, I18nKey };
 export type SupportedLocale = 'en' | 'ja';
 
 export function resolveLocale(

@@ -1,0 +1,236 @@
+import { execFile } from 'node:child_process';
+import { promisify } from 'node:util';
+import { DEFAULT_ORCA_BIN } from '../usage/runners.ts';
+import {
+  OrchestrationMutationError,
+  type OrchestrationCliBridge,
+  type OrchestrationStartReceipt,
+  type OrchestrationStopReceipt,
+  type OrchestrationWorkerSnapshot,
+} from './orchestration.ts';
+
+const execFileAsync = promisify(execFile);
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function asStringOrNull(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value : null;
+}
+
+/**
+ * Parses one page of `orca orchestration worker-list --environment local --json --full`.
+ */
+export function parseOrchestrationWorkerListPage(payload: unknown): {
+  readonly workers: readonly OrchestrationWorkerSnapshot[];
+  readonly hasMore: boolean;
+  readonly nextCursor: string | null;
+} {
+  if (!isRecord(payload)) {
+    return { workers: [], hasMore: false, nextCursor: null };
+  }
+  const result = isRecord(payload['result']) ? payload['result'] : payload;
+  const rawWorkers = Array.isArray(result['workers']) ? result['workers'] : [];
+  const workers: OrchestrationWorkerSnapshot[] = [];
+
+  for (const item of rawWorkers) {
+    if (!isRecord(item) || typeof item['dispatchId'] !== 'string') continue;
+    const dispatchId = item['dispatchId'];
+    const projection = isRecord(item['projection']) ? item['projection'] : {};
+    const resource = isRecord(item['resource']) ? item['resource'] : {};
+    const provider = isRecord(projection['provider']) ? projection['provider'] : {};
+    const stage = isRecord(projection['stage']) ? projection['stage'] : {};
+    const liveness = isRecord(projection['liveness']) ? projection['liveness'] : {};
+    const host = isRecord(projection['host']) ? projection['host'] : {};
+    const workspace = isRecord(projection['workspace']) ? projection['workspace'] : {};
+
+    workers.push({
+      dispatchId,
+      runId: asStringOrNull(item['runId']) ?? asStringOrNull(projection['runId']) ?? '',
+      taskId: asStringOrNull(item['taskId']),
+      worktreeId: asStringOrNull(workspace['id']),
+      agent: asStringOrNull(provider['id']),
+      model: asStringOrNull(provider['model']),
+      activity: asStringOrNull(stage['activity']),
+      outcome: asStringOrNull(projection['outcome']),
+      liveness: asStringOrNull(liveness['verdict']),
+      hostKind: asStringOrNull(host['kind']),
+      role: asStringOrNull(projection['role']),
+      owned:
+        resource['ownershipState'] === 'owned' && resource['ownerDispatchId'] === dispatchId,
+    });
+  }
+
+  const page = isRecord(result['page']) ? result['page'] : {};
+  return {
+    workers,
+    hasMore: page['hasMore'] === true,
+    nextCursor: asStringOrNull(page['nextCursor']),
+  };
+}
+
+/**
+ * Live CLI bridge for official `orca orchestration` commands using `execFile` (zero shell).
+ */
+export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
+  private readonly orcaBin: string;
+  private readonly timeoutMs: number;
+
+  constructor(options?: { readonly orcaBin?: string; readonly timeoutMs?: number }) {
+    this.orcaBin = options?.orcaBin ?? DEFAULT_ORCA_BIN;
+    this.timeoutMs = options?.timeoutMs ?? 90_000;
+  }
+
+  private async runJson(args: readonly string[]): Promise<Record<string, unknown>> {
+    try {
+      const { stdout } = await execFileAsync(this.orcaBin, [...args], {
+        timeout: this.timeoutMs,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      const parsed: unknown = JSON.parse(stdout);
+      if (!isRecord(parsed) || parsed['ok'] !== true) {
+        const errObj = isRecord(parsed) && isRecord(parsed['error']) ? parsed['error'] : {};
+        const errData = isRecord(errObj['data']) ? errObj['data'] : {};
+        const reqId = asStringOrNull(errData['orchestrationRequestId']);
+        const msg = asStringOrNull(errObj['message']) ?? 'orca_cli_error';
+        throw new OrchestrationMutationError(msg, reqId, false);
+      }
+      return isRecord(parsed['result']) ? parsed['result'] : {};
+    } catch (err) {
+      if (err instanceof OrchestrationMutationError) throw err;
+      const e = err as NodeJS.ErrnoException & { killed?: boolean; stdout?: string; stderr?: string };
+      if (typeof e.stdout === 'string' && e.stdout.trim()) {
+        try {
+          const parsed: unknown = JSON.parse(e.stdout);
+          if (isRecord(parsed) && isRecord(parsed['error'])) {
+            const errData = isRecord(parsed['error']['data']) ? parsed['error']['data'] : {};
+            throw new OrchestrationMutationError(
+              asStringOrNull(parsed['error']['message']) ?? e.message,
+              asStringOrNull(errData['orchestrationRequestId']),
+              Boolean(e.killed),
+            );
+          }
+        } catch (parseErr) {
+          if (parseErr instanceof OrchestrationMutationError) throw parseErr;
+        }
+      }
+      throw new OrchestrationMutationError(
+        e.message || 'orca_cli_failed',
+        null,
+        Boolean(e.killed) || /timeout/i.test(e.message || ''),
+      );
+    }
+  }
+
+  async listWorkers(): Promise<readonly OrchestrationWorkerSnapshot[]> {
+    const all: OrchestrationWorkerSnapshot[] = [];
+    const seenCursors = new Set<string>();
+    let cursor: string | null = null;
+
+    while (true) {
+      const args = [
+        'orchestration',
+        'worker-list',
+        '--environment',
+        'local',
+        '--json',
+        '--full',
+        '--limit',
+        '100',
+      ];
+      if (cursor) args.push('--cursor', cursor);
+
+      const result = await this.runJson(args);
+      const page = parseOrchestrationWorkerListPage(result);
+      all.push(...page.workers);
+
+      if (!page.hasMore) break;
+      if (!page.nextCursor || seenCursors.has(page.nextCursor)) {
+        throw new OrchestrationMutationError('Worker list pagination cursor cycle detected');
+      }
+      seenCursors.add(page.nextCursor);
+      cursor = page.nextCursor;
+    }
+
+    return all;
+  }
+
+  async getWorkerLaunchEffort(dispatchId: string): Promise<string | null> {
+    const result = await this.runJson([
+      'orchestration',
+      'worker-show',
+      '--environment',
+      'local',
+      '--dispatch',
+      dispatchId,
+      '--full',
+      '--json',
+    ]);
+    const worker = isRecord(result['worker']) ? result['worker'] : {};
+    const startOpts = isRecord(worker['startOptions']) ? worker['startOptions'] : {};
+    const launch = isRecord(startOpts['launch']) ? startOpts['launch'] : {};
+    const effective = isRecord(launch['effective']) ? launch['effective'] : {};
+    return asStringOrNull(effective['effort']);
+  }
+
+  async stopWorker(
+    dispatchId: string,
+    retryRequestId: string | null,
+  ): Promise<OrchestrationStopReceipt> {
+    const args = ['orchestration', 'worker-stop', '--environment', 'local', '--dispatch', dispatchId];
+    if (retryRequestId) args.push('--retry-request', retryRequestId);
+    args.push('--json');
+
+    const result = await this.runJson(args);
+    return {
+      state: asStringOrNull(result['state']) ?? 'unknown',
+      processAction: asStringOrNull(result['processAction']) ?? 'unknown',
+    };
+  }
+
+  async startWorkerRetry(params: {
+    readonly runId: string;
+    readonly taskId: string;
+    readonly retryOfDispatchId: string;
+    readonly worktreeId: string;
+    readonly agent: string;
+    readonly model: string | null;
+    readonly effort: string | null;
+    readonly retryRequestId: string | null;
+  }): Promise<OrchestrationStartReceipt> {
+    const args = [
+      'orchestration',
+      'worker-start',
+      '--environment',
+      'local',
+      '--run',
+      params.runId,
+      '--task',
+      params.taskId,
+      '--retry-of',
+      params.retryOfDispatchId,
+      '--worktree',
+      `id:${params.worktreeId}`,
+      '--agent',
+      params.agent,
+      '--setup',
+      'skip',
+    ];
+    if (params.model) {
+      args.push('--model', params.model);
+      if (params.effort) {
+        args.push('--effort', params.effort);
+      }
+    }
+    if (params.retryRequestId) {
+      args.push('--retry-request', params.retryRequestId);
+    }
+    args.push('--json');
+
+    const result = await this.runJson(args);
+    return {
+      dispatchId: asStringOrNull(result['dispatchId']) ?? '',
+    };
+  }
+}
