@@ -23,7 +23,7 @@ Usage Guard generalizes the direct, deterministic Orca CLI control model into a 
 
 ## 2. Key Features
 
-- **Deterministic Quota Latching:** Latches when usage hits `>= threshold` (e.g., 90% on a 5-hour window) and releases **only** on a verified fresh `0%` reset — never on a dip (`80% -> 79%`), stale cache, error, or estimated token count.
+- **Deterministic Quota Latching:** Latches when usage hits `>= threshold` (e.g., 90% on a 5-hour window) and releases **only** after a **verified quota window rollover** (fresh data newer than latch time, same provider/account/bucket, `resetsAt` strictly advanced into the future, and current usage strictly below your stop threshold — e.g. `1%` or `4%` on a shared plan). Never releases on a same-window `0%`, a dip (`80% -> 79%`), merely passing the old reset clock, stale cache, error, or estimated token count.
 - **Multi-Window Independence:** Evaluates 5-hour, daily, weekly, and monthly windows independently (`OR` to stop, `AND` to release).
 - **Schedule Control (Usage-Independent):** Multi-weekday rules, multiple `[start, end)` half-open intervals, overnight spans anchored to the start weekday, specific dates (`YYYY-MM-DD`), explicit all-day stops, and full IANA timezone support (default `Asia/Tokyo`). Works even for agents without usage tracking.
 - **Usage Cache Freshness & Stale Safety Stop:** Strictly separates CLI read interval (`readAt`) from actual provider data timestamp (`sourceUpdatedAt`). Stale caches never trigger auto-resume, and optional fail-safe stop can halt workers if Orca's background polling pauses while unfocused.
@@ -73,7 +73,7 @@ Review the permissions and fingerprint printed by Orca, then re-run `orca plugin
 | --- | --- | --- |
 | `enabled` | `true` | Master toggle for Usage Guard evaluation. |
 | `dryRun` | `true` | Evaluates rules and records audit logs without stopping or restarting agents. |
-| `autoResume` | `false` | Allows automatic re-execution of workers stopped by Usage Guard once all stop conditions clear and fresh `0%` is confirmed. |
+| `autoResume` | `false` | Automatically resume after a verified quota reset, provided all execution conditions are satisfied. |
 | `allowContinuationPrompt` | `false` | Opt-in fixed continuation prompt for standalone terminal turns (consumes normal LLM inference quota). |
 | `readIntervalSeconds` | `60` | How often Usage Guard reads usage sources (distinct from `sourceUpdatedAt`). |
 | `staleThresholdMinutes` | `15` | Data older than this is marked `stale` and strictly blocked from auto-resume. |
@@ -84,12 +84,12 @@ Review the permissions and fingerprint printed by Orca, then re-run `orca plugin
 
 ## 6. Usage Control Example
 
-- **Goal:** Stop Codex and Z.ai GLM orchestration workers at `90%` of their 5-hour window, and re-run them only after a verified fresh `0%` reset.
+- **Goal:** Stop Codex and Z.ai GLM orchestration workers at `90%` of their 5-hour window, and automatically resume after a verified quota reset, provided all execution conditions are satisfied.
 - **Behavior:**
-  1. Usage reaches `90%` → quota latch activates (`latched: true`).
-  2. Usage dips to `89%` without reset → stays stopped (anti-flapping).
-  3. 5-hour window resets to fresh `0%`, while weekly window is still latched → stays stopped.
-  4. Both 5-hour and weekly latches clear with fresh data → eligible for auto-resume (if `autoResume: true`).
+  1. Usage reaches `90%` → quota latch activates (`latched: true`) and records the current window's `resetsAt`.
+  2. Usage dips to `89%`, observes `0%` in the same window, or the clock passes the old `resetsAt` without a new window → stays stopped.
+  3. A fresh snapshot arrives with a newer future `resetsAt` and usage `1%` or `4%` (strictly `< 90%`), while weekly window is still latched → stays stopped.
+  4. Both 5-hour and weekly latches clear with verified fresh data, Task is still active (not `completed`/`cancelled`), and Run authority is verified → eligible for auto-resume (if `autoResume: true`).
 
 ---
 
@@ -140,7 +140,7 @@ Usage Guard strictly separates five execution targets:
 
 ## 11. How Stop & Resume Work
 
-- **Orchestration Task Re-Execution (`OrchestrationExecutionAdapter`):** `worker-stop` fences the dispatch and terminates the supervised worker while preserving its Git worktree. Once all stop conditions clear and fresh `0%` is confirmed, `worker-start --retry-of` launches a replacement worker on the same Task, worktree, agent, model, and reasoning effort — using `--retry-request` reconciliation and an `uncertain` fence to prevent duplicate launches.
+- **Orchestration Task Re-Execution (`OrchestrationExecutionAdapter`):** `worker-stop` fences the dispatch and terminates the supervised worker while preserving its Git worktree. Before re-executing, Usage Guard verifies the latest Task status (`completed`/`cancelled` tasks are excluded from standby), Run status, and coordinator authority (existing coordinators are never usurped; vacant Runs without an approved caller handle are safely held with an explicit UI/audit reason). Once all conditions are satisfied, `worker-start --retry-of` launches a replacement worker preserving worktree, agent, model, and reasoning effort — using `--retry-request` reconciliation and an `uncertain` fence to prevent duplicate launches.
 - **Standalone Session Control (`TerminalExecutionAdapter`):** Strictly separates **Interrupt** (confirmed only after agent leaves `working`), **Session Restore** (`agent.resume`, zero tokens), and **Opt-In Task Continuation** (fixed prompt, consumes quota, disabled by default). Uses an in-memory `ControlTransactionRegistry` so Usage Guard's own hooks never deny its own interrupt or resume commands.
 - **Manual Precedence:** Sessions or workers stopped manually by the user are never auto-resumed.
 

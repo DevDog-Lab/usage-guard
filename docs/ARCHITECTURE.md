@@ -215,13 +215,15 @@ All policy modules live under `src/core/` with **zero Node I/O, zero Orca runtim
 - Computes both `isBlockedNow` and `nextTransitionAt` (for status bar display and sleep-wake reconciliation).
 
 ### 6.2 Quota Latch Engine (`src/core/quota-latch.ts`)
-- Keyed by shared `quotaKey` (e.g., `codex:<account>:5h`, `codex:<account>:weekly`, `zai-glm:<account>:5h`, `antigravity:gemini:5h`) so multiple sessions sharing one plan quota share a single latch state.
-- **Latching rule:** When `freshness !== 'unknown'` and `usedPercent >= stopThresholdPercent`, latch transitions to `latched = true` with `latchedAt`, `latchedPercent`, and `expectedResetsAt`.
-- **Anti-flapping rule:** A mere drop from `80%` to `79%` without a verified reset **keeps `latched = true`**.
-- **Release rule:** `latched` clears ONLY when `freshness === 'fresh'` AND either:
-  1. `usedPercent === 0` (primary), OR
-  2. `resetsAt` has strictly advanced past `latched.expectedResetsAt` AND `now >= latched.expectedResetsAt` AND `usedPercent < releaseGuardPercent` (configurable fallback for providers where immediate post-reset usage or rounding prevents observing exact `0%`; disabled unless explicitly configured).
-- **Never release on:** `stale`, `unknown`, `error`, `unavailable`, `null`, or estimated-token-only readings (e.g., `muse`).
+- Keyed by shared `quotaKey` (e.g., `codex:<account>:session`, `codex:<account>:weekly`, `zai-glm:<account>:session`, `antigravity:default:gemini-5h`) so multiple sessions sharing one plan quota share a single latch state.
+- **Latching rule:** When `freshness !== 'unknown'` and `usedPercent >= stopThresholdPercent`, latch transitions to `latched = true` recording `provider`, `accountFingerprint`, `latchedAt`, `latchedObservedAt` (`sourceUpdatedAt`), `latchedPercent`, and `expectedResetsAt` (old window reset timestamp).
+- **Anti-flapping rule:** A mere drop (`80%` → `79%`), a same-window `0%` without window rollover, or the wall clock merely passing `expectedResetsAt` **keeps `latched = true`**.
+- **Verified Window Rollover Release Rule (Updated 2026-12-02):** Exact `0%` is NOT required (shared plans often show `1%`–`4%` immediately after reset). `latched` clears ONLY when ALL hold:
+  1. `freshness === 'fresh'` (non-stale, non-error, non-estimated) and `sourceUpdatedAt > latchedObservedAt` (`<= now`).
+  2. Same `provider` & `accountFingerprint`, and adapter declares `resetDetectionCapability === 'reset_timestamp_advance'`.
+  3. `reading.resetsAt > prev.expectedResetsAt && reading.resetsAt > now && sourceUpdatedAt >= prev.expectedResetsAt` (or unused-window `usedPercent === 0 && resetsAt === null && sourceUpdatedAt >= prev.expectedResetsAt`).
+  4. `reading.usedPercent < rule.stopThresholdPercent` (if the new window already hit `>= threshold`, latch rolls forward onto the new window).
+- **Never release on:** `stale`, `unknown`, `error`, `unavailable`, `null`, missing required bucket, or estimated-token-only readings (e.g., `muse`).
 
 ### 6.3 Policy Evaluator (`src/core/policy.ts`)
 - **Stop reasons are OR-combined** into a deterministic `Set<StopReason>`:
@@ -255,7 +257,7 @@ Because the user conducts development primarily in **Orca's Native Chat UI**, ex
 3. **Receipt Confirmation:** Marks `stopConfirmed` ONLY when `worker-stop` returns `state === 'stopped'` AND `processAction === 'closed_agent_terminal'`.
 4. **Idempotent Request Reconciliation (`orchestrationRequestId`):** Persists `stopRequestId` / `resumeRequestId` from `error.data.orchestrationRequestId` and replays with `--retry-request <id>` so ambiguous timeouts never double-stop or double-start.
 5. **Uncertain Resume Fence:** If `worker-start` times out without an `orchestrationRequestId`, sets `resumeUncertain = true` and halts automatic retries until operator inspection.
-6. **Two-Phase Resume Confirmation & Duplicate Task Guard:** Before invoking `worker-start --retry-of`, verifies no other `in_progress` worker exists for the same `taskId`. Separates *resume requested* (`replacementDispatchId` recorded) from *replacement confirmed running* (`activity === 'working' || outcome === 'succeeded'`). If replacement exits with `failed`, updates `retryFrom = replacement` subject to `maxAttempts` and `retryGapMs`; if `stopped`/`cancelled`, drops tracking to respect manual stop.
+6. **Two-Phase Resume Confirmation, Pre-Resume Task/Authority Verification & Duplicate Task Guard:** Before invoking `worker-start --retry-of`, Usage Guard verifies: (a) no other `in_progress` worker runs the same `taskId`, (b) `orca orchestration task-list` confirms the Task is not `completed`/`cancelled` (finished tasks are removed from standby and audited), (c) `orca orchestration run-show` confirms the Run is active and checks `coordinator_handle` — **never usurping an existing coordinator** (`authority_coordinator_present`) and **never creating/binding a monitoring terminal on a vacant Run without explicit user approval** (`authority_missing_vacant_run`), and (d) Orca connectivity failures hold safely (`orca_unreachable`) and reconcile on reconnect. Separates *resume requested* (`replacementDispatchId` recorded) from *replacement confirmed running* (`activity === 'working' || outcome === 'succeeded'`). If replacement exits with `failed`, updates `retryFrom = replacement` subject to `maxAttempts` and `retryGapMs`; if `stopped`/`cancelled`, drops tracking to respect manual stop.
 
 ### 7.3 Legacy Skill Coexistence & Conflict Guard (`com.devdoglab.usage-guard.host`)
 

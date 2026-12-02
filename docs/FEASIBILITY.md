@@ -234,9 +234,10 @@ Because Usage Guard will not bypass Orca boundaries or touch internal databases,
   - Implement Orca `trusted-worker` + `components` TSX panel + `statusBarItems`.
   - Implement preventive hooks (`agent.launch.before`, `agent.prompt.before`, `terminal.send`) with **dry-run enabled by default**.
   - Run isolated terminal tests for `orca terminal send --interrupt` before enabling active terminal interruption behind an explicit opt-in toggle.
-- **Phase 2 (`v0.2.0` — Usage Adapters & Quota Latching):** **GO (with CLI schema guard).**
-  - Implement `OrcaCliUsageAdapter` (`orca account list --json` with strict validation and fail-safe `unknown`/`error` handling) for `codex`, `zcode` (GLM), and `claude`.
-  - Implement quota-key latching (latch at `>= threshold`, release only on verified fresh reset, never on dip or error/stale data).
+- **Phase 2 (`v0.2.0` — Usage Adapters & Verified Window-Rollover Latching):** **GO (with CLI schema guard).**
+  - Implement `OrcaCliUsageAdapter` (`orca account list --json` with strict validation and fail-safe `unknown`/`error` handling) and `AntigravityStandaloneAdapter` (`agy usage --json` primary + Status Line secondary).
+  - Implement quota-key latching releasing only on **verified quota window rollover** (fresh data newer than latch time, same provider/account/bucket, `resetsAt` strictly advanced into the future, and current usage strictly below user stop threshold — never on same-window `0%`, dip, clock-past-reset alone, or stale/error data).
+  - **2026-12-02 Operational Finding (Generalized):** Shared quotas frequently report `1%`–`4%` on the first fresh observation after reset; `worker-start --retry-of` enforces Orca caller & Run coordinator authority checks (`run-show` `coordinator_handle`) and requires pre-resume Task status verification (`task-list` excludes `completed`/`cancelled` tasks). Non-focused macOS background resume succeeded when Orca was running behind another app; recovery after complete Orca process exit remains unverified.
 - **Phase 3 (`v0.3.0` — Multi-Condition Rules, Per-Target Overrides, Opt-In Resume):** **GO (scoped to verified Terminal agents).**
   - Combine OR-stop / AND-release across schedule + multiple quota windows, temporary time-boxed overrides with audit log, and guarded opt-in session restore/resume for verified terminal sessions only.
 - **Native Chat active control & Antigravity Usage:** **DEFERRED (Blocked on Orca Host API / Provider support)** — explicitly marked as unsupported in UI and README until official support exists.

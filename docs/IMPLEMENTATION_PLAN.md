@@ -55,7 +55,14 @@ Each task below is scoped so **Gemini Hydrogen** (or a replacement agent) can ex
 | **T2.3** | Always-On Worker, Live Usage Runners, EN/JA i18n & Redacted Audit Log | Neon / Hydrogen | `src/worker.ts`, `src/i18n/en.ts`, `src/i18n/ja.ts`, `src/core/audit.ts`, `src/ui/status-bar.ts`, `test/worker.test.ts` | `orca plugin validate .` passes; worker runs dry-run tick loop with sleep-wake drift detection, reads `orca account list --json` & `agy usage --json`, enforces `LegacySkillConflictGuard`, renders EN/JA status bar (`<= 250` char tooltip), and logs redacted non-secret audit entries. |
 | **T2.4** | Zero-Quota Live Validation | Neon | `pnpm run typecheck && pnpm run build && pnpm test`, `orca plugin validate .`, read-only `orca account list --json` & `agy usage --json` & legacy heartbeat detection check | All tests green, manifest valid, zero live workers touched, zero tokens consumed. |
 
-> **Deferred to Phase 6 (Post-UI / Separate Approval):** Standalone Terminal CLI live interrupt tests (`V2`, `V4`) and any quota-consuming tests. They require explicit user pre-approval before running.
+> **Deferred to Live Approval Gate (Isolated Native Chat Worker Stop/Resume Plan):**
+> Before enabling live stop/resume in production, run a **short-window schedule control test** (e.g., 2-minute weekday window, zero quota exhaustion needed) on an **isolated, disposable test Native Chat Worker** (never touching active user Runs), verifying:
+> 1. `worker-stop` clean stop + receipt confirmation + durable persistence.
+> 2. Pre-resume Task status verification (`completed` task excluded vs active task retained).
+> 3. Run coordinator authority behavior (existing coordinator preserved without takeover; vacant Run held unless user explicitly approves a dedicated monitoring terminal binding).
+> 4. `worker-start --retry-of` without `--setup`, preserving worktree/model/effort and confirming two-phase replacement.
+> 5. Standalone Terminal CLI live interrupt tests remain deferred to Phase 6.
+> **Requires explicit user approval before execution.**
 
 ---
 
