@@ -1,0 +1,218 @@
+# Usage Guard
+
+> **Control when and how much your AI agents run.**
+
+An independent [Orca](https://github.com/stablyai/orca) plugin for deterministic AI agent usage limits, day-of-week & time-window schedule control, and safe automatic resumption — without relying on AI/LLM self-policing.
+
+[日本語 README はこちら (README.ja.md)](./README.ja.md)
+
+---
+
+## 1. Overview & Background
+
+Usage Guard originated from real-world operational experience running the local `orca-usage-guard` skill on macOS. Sending natural-language "please stop" prompts to AI agents proved unreliable — agents frequently ignored stop instructions and exhausted 100% of their quota.
+
+Usage Guard generalizes the direct, deterministic Orca CLI control model into a standalone Orca plugin:
+
+- **Zero AI decision-making:** All stop, latch, schedule, and resume decisions are computed deterministically by pure TypeScript engines.
+- **Native Chat UI & Orchestration first:** Prioritizes Orca's **Orchestration-managed Native Chat Workers** (and Terminal Workers) via official `orca orchestration worker-stop` and `worker-start --retry-of`.
+- **Completely standalone:** Requires **no dependency** on `orca-usage-guard`, `ANTIGRAVITY_USAGE_PLUGIN`, external servers, or paid APIs.
+- **Safe by default:** Ships with `dryRun: true`, `autoResume: false`, and an automatic read-only conflict guard if the legacy `com.devdoglab.usage-guard.host` LaunchAgent is running.
+
+---
+
+## 2. Key Features
+
+- **Deterministic Quota Latching:** Latches when usage hits `>= threshold` (e.g., 90% on a 5-hour window) and releases **only** on a verified fresh `0%` reset — never on a dip (`80% -> 79%`), stale cache, error, or estimated token count.
+- **Multi-Window Independence:** Evaluates 5-hour, daily, weekly, and monthly windows independently (`OR` to stop, `AND` to release).
+- **Schedule Control (Usage-Independent):** Multi-weekday rules, multiple `[start, end)` half-open intervals, overnight spans anchored to the start weekday, specific dates (`YYYY-MM-DD`), explicit all-day stops, and full IANA timezone support (default `Asia/Tokyo`). Works even for agents without usage tracking.
+- **Usage Cache Freshness & Stale Safety Stop:** Strictly separates CLI read interval (`readAt`) from actual provider data timestamp (`sourceUpdatedAt`). Stale caches never trigger auto-resume, and optional fail-safe stop can halt workers if Orca's background polling pauses while unfocused.
+- **Official Antigravity Support (Standalone):** Uses official `agy usage --json` (live-verified `0` tokens consumed, detects `0%` resets even while paused/idle) plus a standalone Status Line receiver (`bin/antigravity-statusline-receiver.mjs`) that chains existing commands without conflicting with `ANTIGRAVITY_USAGE_PLUGIN`.
+- **11-State Status Bar & 5-Tab Declarative Panel UI:** Full English & Japanese localization matching Orca's UI theme and locale.
+- **Persistent State & Redacted Audit Log:** Survives Orca restarts and OS sleep/wake via `storage:own` with secret/email redaction.
+
+---
+
+## 3. Installation
+
+### Prerequisites
+- **macOS** (initial verified target)
+- **Orca `>= 1.4.260`** (verified on `1.4.286`, Host API `1.10`)
+- **Node.js `>= 24.0.0`** and `pnpm` (for building from source)
+
+### Build & Load in Dry-Run Mode
+Usage Guard builds a clean, symlink-free, `node_modules`-free package at `dist-pkg/`:
+
+```sh
+pnpm install
+pnpm run package
+orca plugin validate dist-pkg
+orca plugin inspect dist-pkg
+orca plugin check dist-pkg
+orca plugin dev load dist-pkg --environment local
+```
+
+Review the permissions and fingerprint printed by Orca, then re-run `orca plugin dev load dist-pkg --environment local --approve <fingerprint>` to enable it.
+
+> **Safety Note:** `dryRun` defaults to `true` and `autoResume` defaults to `false`. Loading the plugin will not interrupt or restart any running agents.
+
+---
+
+## 4. Initial Setup
+
+1. Click the **Usage Guard** status bar item (or open the Usage Guard sidebar panel).
+2. Confirm **Dry-Run Mode** is ON and check the **Legacy Skill Coexistence** banner in the Overview / Support Matrix tabs.
+3. Review your **Usage Rules** (thresholds & stale cache policy) and add any **Schedule Rules**.
+4. Observe dry-run logs in the **Audit Log** tab before ever disabling Dry-Run Mode.
+
+---
+
+## 5. Configuration Reference
+
+| Setting / Section | Default | Description |
+| --- | --- | --- |
+| `enabled` | `true` | Master toggle for Usage Guard evaluation. |
+| `dryRun` | `true` | Evaluates rules and records audit logs without stopping or restarting agents. |
+| `autoResume` | `false` | Allows automatic re-execution of workers stopped by Usage Guard once all stop conditions clear and fresh `0%` is confirmed. |
+| `allowContinuationPrompt` | `false` | Opt-in fixed continuation prompt for standalone terminal turns (consumes normal LLM inference quota). |
+| `readIntervalSeconds` | `60` | How often Usage Guard reads usage sources (distinct from `sourceUpdatedAt`). |
+| `staleThresholdMinutes` | `15` | Data older than this is marked `stale` and strictly blocked from auto-resume. |
+| `staleSafetyAction` | `warn_and_block_resume` | Choose `warn_and_block_resume` or `fail_safe_stop` when usage data goes stale. |
+| `locale` | `auto` | `auto` (matches Orca), `en`, or `ja`. |
+
+---
+
+## 6. Usage Control Example
+
+- **Goal:** Stop Codex and Z.ai GLM orchestration workers at `90%` of their 5-hour window, and re-run them only after a verified fresh `0%` reset.
+- **Behavior:**
+  1. Usage reaches `90%` → quota latch activates (`latched: true`).
+  2. Usage dips to `89%` without reset → stays stopped (anti-flapping).
+  3. 5-hour window resets to fresh `0%`, while weekly window is still latched → stays stopped.
+  4. Both 5-hour and weekly latches clear with fresh data → eligible for auto-resume (if `autoResume: true`).
+
+---
+
+## 7. Schedule Control Example
+
+- **Weekday Time Window:** Mon–Fri `15:00`–`19:00` (`Asia/Tokyo`) for `zai-glm` (user-configured example; Usage Guard does not assume provider peak hours).
+  - Mon `14:59` → allowed; Mon `15:00` → stopped; Mon `18:59` → stopped; Mon `19:00` → cleared.
+- **Overnight Window:** Fri `22:00`–`06:00` (`Asia/Tokyo`) → stops from Friday `22:00` until Saturday `06:00` (anchored to start weekday).
+- **Specific Date / All-Day:** `2026-12-25` with `allDay: true` (`start === end` is rejected as ambiguous).
+
+---
+
+## 8. Combined Multi-Condition Example
+
+- Stop reasons are combined with **OR**; release requires **AND** (every active stop reason cleared).
+- Example: At Mon `17:00`, if the 5-hour quota resets to `0%` while the Mon `15:00`–`19:00` schedule rule is active, workers remain stopped until `19:00`.
+- **Temporary Override:** A time-boxed override (e.g., 30 minutes, target-scoped, logged in Audit Log) can temporarily waive schedule/quota stops; once it expires, all rules re-evaluate immediately.
+
+---
+
+## 9. Supported Providers & Verification Status
+
+| Provider | Usage Source | Verification Status | Notes |
+| --- | --- | --- | --- |
+| **Codex (OpenAI)** | `orca account list --json` (`rateLimits.codex`) | **Live-verified** (usage read) | 5h + weekly windows. Subject to Orca unfocused polling staleness. |
+| **Z.ai GLM / ZCode** | `orca account list --json` (`rateLimits.zcode`) | **Live-verified** (usage read) | 5h + monthly windows. Shared by ZCode and Claude Code + Z.ai GLM. |
+| **Antigravity (`agy`)** | `agy usage --json` (primary) + Status Line receiver (secondary) | **Live-verified** (`agy usage --json`, 0 tokens) | Works while paused/idle; zero dependency on `ANTIGRAVITY_USAGE_PLUGIN`. |
+| **Claude Code (Anthropic)** | `orca account list --json` (`rateLimits.claude`) | **Schema-verified / Unverified live** | No live Anthropic account tested yet. |
+| **OpenCode Go / Kimi / MiniMax / Grok / Cursor** | `orca account list --json` | **Schema-verified / Unverified live** | Parsed & unit-tested with mock payloads. |
+| **Muse Code** | `orca account list --json` (`rateLimits.muse`) | **Schema-verified / Unverified live** | Local token estimate only (`estimatedOnly: true`); never triggers auto-resume. |
+| **Other Orca Agents** (`pi`, `droid`, `devin`, `copilot`, `kiro`, etc.) | Unsupported (pluggable) | **Schedule-only** | Schedule control works independently of usage tracking. |
+
+---
+
+## 10. Supported Agents & Native Chat vs Terminal Scope
+
+Usage Guard strictly separates five execution targets:
+
+| Target Class | Execution Adapter | Stop / Resume Mechanism | Status |
+| --- | --- | --- | --- |
+| **1. Orchestration Native Chat Worker** (`structworker_*`, local owned) | `OrchestrationExecutionAdapter` | `orca orchestration worker-stop` + `worker-start --retry-of` (**Task Re-Execution**, preserves worktree/model/effort) | **Live-verified stop evidence** (TOKUZO `ctx_6122780f1339`); plugin live mutation **Mock-verified / Dry-Run default** |
+| **2. Orchestration Terminal Worker** (local owned) | `OrchestrationExecutionAdapter` | Same official `worker-stop` / `worker-start --retry-of` | **Implemented / Mock-verified** |
+| **3. Coordinator Native Chat** | `NativeChatExecutionAdapter` | Read-only visibility (`agents.list`) | **Unsupported (Orca API Gap)** — no private RPC or GUI click workaround |
+| **4. Standalone Native Chat** | `NativeChatExecutionAdapter` | Read-only visibility (`agents.list`) | **Unsupported (Orca API Gap)** |
+| **5. Standalone Terminal Session** | `TerminalExecutionAdapter` | Preventive hooks + `orca terminal send --interrupt` / `agent.resume` / opt-in continuation | **Implemented / Mock-verified** (live CLI test deferred) |
+
+---
+
+## 11. How Stop & Resume Work
+
+- **Orchestration Task Re-Execution (`OrchestrationExecutionAdapter`):** `worker-stop` fences the dispatch and terminates the supervised worker while preserving its Git worktree. Once all stop conditions clear and fresh `0%` is confirmed, `worker-start --retry-of` launches a replacement worker on the same Task, worktree, agent, model, and reasoning effort — using `--retry-request` reconciliation and an `uncertain` fence to prevent duplicate launches.
+- **Standalone Session Control (`TerminalExecutionAdapter`):** Strictly separates **Interrupt** (confirmed only after agent leaves `working`), **Session Restore** (`agent.resume`, zero tokens), and **Opt-In Task Continuation** (fixed prompt, consumes quota, disabled by default). Uses an in-memory `ControlTransactionRegistry` so Usage Guard's own hooks never deny its own interrupt or resume commands.
+- **Manual Precedence:** Sessions or workers stopped manually by the user are never auto-resumed.
+
+---
+
+## 12. Required Permissions & Rationale
+
+| Capability | Why Usage Guard Needs It |
+| --- | --- |
+| `workspace:read` | Enumerate workspaces to reconcile active sessions and detect deleted worktrees. |
+| `agent:read` | Observe agent states (`working`/`waiting`/`done`) to confirm stop transitions. |
+| `storage:own` | Persist rules, quota latches, tracked workers, overrides, and redacted audit logs. |
+| `settings:own` | Expose global toggles (`dryRun`, `autoResume`, intervals, locale) in Orca Settings. |
+| `notifications:show` | Surface pause, resume, conflict, and error notifications. |
+| `terminal:send` | Guarded preventive/interrupt control for standalone terminal sessions. |
+| `agent:launch` | Opt-in session restoration via `agent.resume`. |
+
+---
+
+## 13. Privacy & Security
+
+- **No secrets persisted:** API keys, OAuth tokens, raw environment variables, prompt bodies, and email addresses are never written to `storage:own` or audit logs.
+- **Redacted Audit Log:** Strips emails, `Bearer` tokens, `sk-*` keys, and `key=value` secret patterns before saving.
+- **Antigravity Receiver:** Strips `email` (retaining only a one-way SHA-256 prefix) and `transcript_path`, writing atomically with `0600` permissions inside a `0700` directory.
+- **Zero telemetry / zero external servers:** All logic runs locally inside Orca's `trusted-worker`.
+
+---
+
+## 14. Known Limitations
+
+1. **Orca Unfocused Usage Polling:** Orca's `RateLimitServicePolling.shouldBackgroundPoll()` pauses background polling when the desktop window is unfocused, minimized, or hidden (`service-polling.ts`). Configure `staleSafetyAction: "fail_safe_stop"` if running unattended.
+2. **Coordinator & Standalone Native Chat:** Orca `1.4.286` (Host API `1.10`) has no official API to interrupt or continue non-orchestration Native Chat sessions.
+3. **Unverified Live Accounts:** Providers not signed in on the development Mac remain `schema-verified` / `mock-verified` only.
+4. **Sleep / App Closed:** No control runs while macOS is asleep or Orca is closed; full reconciliation runs automatically upon wake/restart.
+
+---
+
+## 15. Troubleshooting
+
+- **Status bar shows "Legacy Skill Active":** `com.devdoglab.usage-guard.host` is still active. Usage Guard intentionally disables live orchestration mutations to prevent racing. Follow Section 16 to migrate safely.
+- **Status bar shows "Stale Cache":** Focus Orca briefly or open Orca's usage view so Orca refreshes its cache; auto-resume stays safely blocked until fresh data arrives.
+- **Antigravity shows `unavailable`:** Verify `agy` is installed (`~/.local/bin/agy`) and signed in (`agy usage --json`).
+
+---
+
+## 16. Safe Migration from Legacy `orca-usage-guard` Skill
+
+Usage Guard never modifies, stops, or deletes `~/.agents/skills/orca-usage-guard/` or `com.devdoglab.usage-guard.host`.
+
+1. **Parallel Dry-Run Comparison:** Load Usage Guard with `dryRun: true` while `com.devdoglab.usage-guard.host` continues running. Compare Usage Guard's Audit Log decisions against `~/Library/Logs/usage-guard-host.launchd.log`.
+2. **Wait for Clean State:** Wait until no pending `tracked` dispatches or `account_holds` remain in the legacy skill (`usage_guard.py host-status`).
+3. **Unload Legacy LaunchAgent (User Action):** Run `launchctl bootout gui/$(id -u)/com.devdoglab.usage-guard.host` when ready to cut over.
+4. **Verify Conflict Guard Cleared:** Confirm Usage Guard's Support Matrix tab shows `com.devdoglab.usage-guard.host: Inactive`, then disable `dryRun` in Usage Guard Settings.
+
+---
+
+## 17. Developer Guide
+
+```sh
+pnpm run typecheck   # Strict TypeScript check
+pnpm run build       # Compile worker & core modules to dist/
+pnpm run package     # Build clean, symlink-free dist-pkg/
+pnpm test            # Run Node 24 native test suite
+orca plugin validate dist-pkg
+orca plugin inspect dist-pkg
+orca plugin check dist-pkg
+```
+
+See [docs/ARCHITECTURE.md](./docs/ARCHITECTURE.md), [docs/IMPLEMENTATION_PLAN.md](./docs/IMPLEMENTATION_PLAN.md), and [docs/DEV_STATUS.md](./docs/DEV_STATUS.md) for full architecture and handoff details.
+
+---
+
+## 18. License
+
+MIT License — Copyright (c) 2026 Takaping. See [LICENSE](./LICENSE).
