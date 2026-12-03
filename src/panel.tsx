@@ -702,12 +702,22 @@ export default function UsageGuardPanel() {
                                     labelHidden
                                     value={draftVal}
                                     disabled={busy}
-                                    onChange={(val) =>
+                                    onChange={(val) => {
                                       set(quotaDraftsAtom, {
                                         ...read(quotaDraftsAtom),
                                         [rule.quotaKey]: val,
-                                      })
-                                    }
+                                      });
+                                      const trimmed = val.trim();
+                                      if (/^\d{2,3}$/.test(trimmed)) {
+                                        const n = Number(trimmed);
+                                        if (n >= 10 && n <= 100 && n !== rule.stopThresholdPercent) {
+                                          void callWorker('quota.upsert', {
+                                            ...rule,
+                                            stopThresholdPercent: n,
+                                          });
+                                        }
+                                      }
+                                    }}
                                     onSubmit={(val) => {
                                       const parsed = Math.max(
                                         10,
