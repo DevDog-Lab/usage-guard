@@ -535,8 +535,9 @@ export class OrchestrationExecutionAdapter {
             });
             continue;
           }
-          if (!auth.coordinatorHandle && !callerHandle) {
-            // Vacant Run (`coordinator_handle === null`): auto-provision monitoring terminal if enabled
+          if (!auth.coordinatorHandle) {
+            // Vacant / unbound Run (`coordinator_handle === null`), even if a stale handle
+            // was previously saved in authorizedCallersByRun: re-bind/provision before worker-start.
             if (this.options.provisionVacantRunCaller && record.worktreeId) {
               const provisioned = await this.options.provisionVacantRunCaller(
                 record.runId,
@@ -544,6 +545,8 @@ export class OrchestrationExecutionAdapter {
               );
               if (provisioned) {
                 callerHandle = provisioned;
+              } else {
+                callerHandle = null;
               }
             }
             if (!callerHandle) {
@@ -551,7 +554,7 @@ export class OrchestrationExecutionAdapter {
               events.push({
                 kind: 'resume_held',
                 dispatchId,
-                detail: `Run ${record.runId} has no authorized Usage Guard caller handle; holding resume`,
+                detail: `Run ${record.runId} has no bound Usage Guard caller handle; holding resume`,
               });
               continue;
             }
