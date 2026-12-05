@@ -61,6 +61,8 @@ export interface TrackedOrchestrationWorker {
   readonly resumeFailed: boolean;
   /** Structured reason why auto-resume is currently held (shown in UI & audit log). */
   readonly holdReason?: string | null;
+  /** Epoch ms when Usage Guard sent a wake message to the Run's coordinator (Native Chat preservation). */
+  readonly coordinatorWokenAt?: number | null;
 }
 
 export interface RunAuthorityInfo {
@@ -76,8 +78,13 @@ export interface OrchestrationCliBridge {
   getTaskStatus?(runId: string, taskId: string): Promise<string | null>;
   /** Reads Run status & coordinator_handle before resuming to enforce Orca authority rules. */
   getRunAuthority?(runId: string, worktreeId: string | null): Promise<RunAuthorityInfo>;
-  /** Wakes an active Run coordinator after quota reset via official `orca orchestration send`. */
-  wakeRunCoordinator?(runId: string, subject: string, body: string): Promise<boolean>;
+  /** Wakes a Run coordinator after quota reset via official `orca orchestration send` without calling `run-use`. */
+  wakeRunCoordinator?(
+    runId: string,
+    subject: string,
+    body: string,
+    worktreeId?: string | null,
+  ): Promise<boolean>;
   stopWorker(dispatchId: string, retryRequestId: string | null): Promise<OrchestrationStopReceipt>;
   startWorkerRetry(params: {
     readonly runId: string;
@@ -511,14 +518,19 @@ export class OrchestrationExecutionAdapter {
           if (auth.coordinatorHandle && auth.coordinatorHandle !== callerHandle) {
             // NEVER replace or usurp an existing coordinator!
             // Instead, wake the coordinator ONCE via official `orchestration send` so it can resume the stopped worker.
-            if (this.bridge.wakeRunCoordinator && record.holdReason !== 'coordinator_woken') {
+            if (this.bridge.wakeRunCoordinator && !record.coordinatorWokenAt) {
               const woken = await this.bridge.wakeRunCoordinator(
                 record.runId,
                 'Usage Guard: Quota reset — resume stopped worker',
                 `Quota/schedule stop cleared for dispatch ${record.dispatchId} (task ${record.taskId}). Please resume this task with worker-start --retry-of ${record.dispatchId}.`,
+                record.worktreeId,
               );
               if (woken) {
-                nextTracked.set(dispatchId, { ...record, holdReason: 'coordinator_woken' });
+                nextTracked.set(dispatchId, {
+                  ...record,
+                  holdReason: 'coordinator_woken',
+                  coordinatorWokenAt: now,
+                });
                 events.push({
                   kind: 'resume_held',
                   dispatchId,
@@ -527,7 +539,10 @@ export class OrchestrationExecutionAdapter {
                 continue;
               }
             }
-            nextTracked.set(dispatchId, { ...record, holdReason: 'authority_coordinator_present' });
+            nextTracked.set(dispatchId, {
+              ...record,
+              holdReason: record.coordinatorWokenAt ? 'coordinator_woken' : 'authority_coordinator_present',
+            });
             events.push({
               kind: 'resume_held',
               dispatchId,
@@ -536,8 +551,39 @@ export class OrchestrationExecutionAdapter {
             continue;
           }
           if (!auth.coordinatorHandle) {
-            // Vacant / unbound Run (`coordinator_handle === null`), even if a stale handle
-            // was previously saved in authorizedCallersByRun: re-bind/provision before worker-start.
+            // In Orca, Native Chat coordinators also have `coordinator_handle === null`.
+            // Step 1: Try waking the Native Chat coordinator FIRST without calling `run-use`,
+            // so it keeps its Run binding and continues receiving `worker_done` automatically.
+            const COORDINATOR_WAKE_GRACE_MS = 60_000;
+            if (this.bridge.wakeRunCoordinator && !record.coordinatorWokenAt) {
+              const woken = await this.bridge.wakeRunCoordinator(
+                record.runId,
+                'Usage Guard: Quota reset — please resume stopped worker',
+                `Quota/schedule stop cleared for dispatch ${record.dispatchId} (task ${record.taskId}). Please resume this task with:\norca orchestration worker-start --retry-of ${record.dispatchId} --task ${record.taskId} --run ${record.runId}\n(Usage Guard did NOT take over run-use so worker_done will continue waking you.)`,
+                record.worktreeId,
+              );
+              if (woken) {
+                nextTracked.set(dispatchId, {
+                  ...record,
+                  holdReason: 'coordinator_woken',
+                  coordinatorWokenAt: now,
+                });
+                events.push({
+                  kind: 'resume_held',
+                  dispatchId,
+                  detail: `Woke Native Chat coordinator of Run ${record.runId} to resume ${record.taskId} without taking over run-use`,
+                });
+                continue;
+              }
+            }
+            if (
+              record.coordinatorWokenAt &&
+              now - record.coordinatorWokenAt < COORDINATOR_WAKE_GRACE_MS
+            ) {
+              // Still within 60s grace period for the woken Native Chat coordinator to start the worker
+              continue;
+            }
+            // Step 2 (60s fallback for truly vacant/headless Runs): auto-bind monitoring terminal & resume directly
             if (this.options.provisionVacantRunCaller && record.worktreeId) {
               const provisioned = await this.options.provisionVacantRunCaller(
                 record.runId,

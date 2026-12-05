@@ -641,4 +641,110 @@ describe('Codex Independent Review Regression Tests', () => {
     assert.equal(wakeCalls, 1);
     assert.equal(resCoord.nextTracked.get('ctx_old2')?.holdReason, 'coordinator_woken');
   });
+
+  it('Native Chat coordinator preservation: wakes without run-use first, falls back to auto-bind after 60s grace', async () => {
+    let clock = 1_800_000_000_000;
+    let wakeCalls = 0;
+    let bindCalls = 0;
+    let startCalls = 0;
+    const bridge: OrchestrationCliBridge = {
+      async listWorkers() {
+        return [];
+      },
+      async getWorkerLaunchEffort() {
+        return null;
+      },
+      async getTaskStatus() {
+        return 'dispatched';
+      },
+      async getRunAuthority() {
+        return { status: 'active', coordinatorHandle: null, worktreeExists: true };
+      },
+      async wakeRunCoordinator() {
+        wakeCalls++;
+        return true;
+      },
+      async stopWorker() {
+        return { state: 'stopped', processAction: 'closed_agent_terminal' };
+      },
+      async startWorkerRetry() {
+        startCalls++;
+        return { dispatchId: 'ctx_fallback_resumed' };
+      },
+    };
+    const adapter = new OrchestrationExecutionAdapter(bridge, {
+      dryRun: false,
+      autoResume: true,
+      nowFn: () => clock,
+      provisionVacantRunCaller: async () => {
+        bindCalls++;
+        return 'term_fallback_1';
+      },
+    });
+    const initial = new Map([
+      [
+        'ctx_nc_1',
+        {
+          dispatchId: 'ctx_nc_1',
+          runId: 'run_nc_1',
+          taskId: 'task_nc_1',
+          worktreeId: 'wt_nc_1',
+          agent: 'claude',
+          model: 'glm-5.4[1m]',
+          effort: 'max',
+          stopStartedAt: clock - 60_000,
+          stopConfirmedAt: clock - 50_000,
+          stopRequestId: 'req_nc',
+          stopError: null,
+          attempts: 0,
+          lastAttemptAt: null,
+          retryFromDispatchId: null,
+          replacementDispatchId: null,
+          resumeRequestId: null,
+          resumeError: null,
+          resumeUncertain: false,
+          resumeFailed: false,
+        },
+      ],
+    ]);
+
+    // Tick 1: wakes Native Chat coordinator WITHOUT stealing run-use
+    const r1 = await adapter.reconcileTick({
+      workers: [],
+      tracked: initial,
+      policyForWorker: () => clearPolicy,
+      policyForTracked: () => clearPolicy,
+      legacySkillActive: false,
+    });
+    assert.equal(wakeCalls, 1);
+    assert.equal(bindCalls, 0);
+    assert.equal(startCalls, 0);
+    assert.equal(r1.nextTracked.get('ctx_nc_1')?.holdReason, 'coordinator_woken');
+
+    // Tick 2 (+30s): still inside 60s grace period -> does NOT steal run-use
+    clock += 30_000;
+    const r2 = await adapter.reconcileTick({
+      workers: [],
+      tracked: r1.nextTracked,
+      policyForWorker: () => clearPolicy,
+      policyForTracked: () => clearPolicy,
+      legacySkillActive: false,
+    });
+    assert.equal(wakeCalls, 1);
+    assert.equal(bindCalls, 0);
+    assert.equal(startCalls, 0);
+
+    // Tick 3 (+65s): no coordinator response -> falls back to auto-bind + direct resume
+    clock += 35_000;
+    const r3 = await adapter.reconcileTick({
+      workers: [],
+      tracked: r2.nextTracked,
+      policyForWorker: () => clearPolicy,
+      policyForTracked: () => clearPolicy,
+      legacySkillActive: false,
+    });
+    assert.equal(bindCalls, 1);
+    assert.equal(startCalls, 1);
+    assert.equal(r3.events.some((e) => e.kind === 'resume_requested'), true);
+  });
 });

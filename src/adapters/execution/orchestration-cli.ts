@@ -273,16 +273,39 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
   }
 
   /**
-   * Wakes an active Run coordinator after quota reset via official `orca orchestration send`
-   * without usurping coordinator authority.
+   * Wakes a Run's coordinator (including Native Chat coordinators where `coordinator_handle === null`)
+   * via official `orca orchestration send --from <tempSender> --to run:<runId> --type handoff`
+   * WITHOUT calling `run-use`, so the coordinator keeps its Run binding and continues receiving `worker_done`.
    */
-  async wakeRunCoordinator(runId: string, subject: string, body: string): Promise<boolean> {
+  async wakeRunCoordinator(
+    runId: string,
+    subject: string,
+    body: string,
+    worktreeId?: string | null,
+  ): Promise<boolean> {
+    if (!worktreeId) return false;
+    let senderHandle: string | null = null;
     try {
+      const termRes = await this.runJson([
+        'terminal',
+        'create',
+        '--environment',
+        'local',
+        '--worktree',
+        `id:${worktreeId}`,
+        '--json',
+      ]);
+      const termObj = isRecord(termRes['terminal']) ? termRes['terminal'] : termRes;
+      senderHandle = asStringOrNull(termObj['handle']) ?? asStringOrNull(termObj['terminalId']);
+      if (!senderHandle) return false;
+
       await this.runJson([
         'orchestration',
         'send',
         '--environment',
         'local',
+        '--from',
+        senderHandle,
         '--to',
         `run:${runId}`,
         '--type',
@@ -296,6 +319,17 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
       return true;
     } catch {
       return false;
+    } finally {
+      if (senderHandle) {
+        await this.runJson([
+          'terminal',
+          'close',
+          '--environment',
+          'local',
+          '--terminal',
+          senderHandle,
+        ]).catch(() => {});
+      }
     }
   }
 
