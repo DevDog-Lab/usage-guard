@@ -215,6 +215,27 @@ function isZaiBaseUrl(url: string): boolean {
 }
 
 /**
+ * Checks whether local `~/.claude/settings.json` routes Claude Code aliases (`opus`/`sonnet`/`haiku`)
+ * to Z.ai GLM via `env.ANTHROPIC_BASE_URL`. Never logs or returns secret tokens.
+ */
+export async function isClaudeSettingsRoutedToZai(
+  settingsPath = join(homedir(), '.claude', 'settings.json'),
+): Promise<boolean> {
+  try {
+    const raw = await readFile(settingsPath, 'utf8');
+    const parsed: unknown = JSON.parse(raw);
+    if (!isRecord(parsed) || !isRecord(parsed['env'])) return false;
+    const baseUrl =
+      typeof parsed['env']['ANTHROPIC_BASE_URL'] === 'string'
+        ? parsed['env']['ANTHROPIC_BASE_URL']
+        : '';
+    return isZaiBaseUrl(baseUrl);
+  } catch {
+    return false;
+  }
+}
+
+/**
  * Reads local `~/.claude/settings.json` (when configured for Z.ai GLM) and fetches
  * live Z.ai GLM usage directly. Never logs, returns, or persists tokens.
  */

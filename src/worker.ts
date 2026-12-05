@@ -28,6 +28,7 @@ import {
 import {
   fetchCodexDirectUsage,
   fetchZaiDirectUsage,
+  isClaudeSettingsRoutedToZai,
 } from './adapters/usage/direct-providers.ts';
 import {
   AntigravityStandaloneAdapter,
@@ -139,6 +140,7 @@ async function resolveOwnPluginKey(): Promise<string> {
 function inferOrchestrationWorkerIdentity(
   agent: string | null,
   model: string | null,
+  claudeRoutedToZai = false,
 ): SessionIdentity {
   const harness = (agent ?? '').trim().toLowerCase();
   const normModel = (model ?? '').trim().toLowerCase();
@@ -188,7 +190,7 @@ function inferOrchestrationWorkerIdentity(
       return {
         harness,
         surface: 'chat',
-        provider: 'anthropic',
+        provider: claudeRoutedToZai ? 'zai-glm' : 'anthropic',
         accountFingerprint: 'default',
         model,
         confidence: 'verified',
@@ -277,6 +279,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
 
   let latestSnapshots: readonly UsageSnapshot[] = [];
   let latestWorkers: readonly OrchestrationWorkerSnapshot[] = [];
+  let claudeRoutedToZai = false;
   let latestLegacyConflict: LegacyConflictCheckResult = {
     active: false,
     legacyStopActive: false,
@@ -638,10 +641,12 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         wokeFromSleep ||
         nowWall - lastUsageReadAt >= state.config.readIntervalSeconds * 1000
       ) {
-        const [orcaSnaps, agySnaps] = await Promise.all([
+        const [orcaSnaps, agySnaps, routedZai] = await Promise.all([
           orcaUsage.readSnapshots(nowWall),
           agyUsage.readSnapshots(nowWall),
+          isClaudeSettingsRoutedToZai(),
         ]);
+        claudeRoutedToZai = routedZai;
         const DIRECT_FALLBACK_AGE_MS = 120_000;
         const needsDirectRefresh = (providerId: string): boolean => {
           const s = orcaSnaps.find((x) => x.provider === providerId);
@@ -753,11 +758,11 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
           workers: scopedWorkers,
           tracked: trackedMap,
           policyForWorker: (w) => {
-            const id = inferOrchestrationWorkerIdentity(w.agent, w.model);
+            const id = inferOrchestrationWorkerIdentity(w.agent, w.model, claudeRoutedToZai);
             return evaluateProviderPolicy(id.provider, id.harness, w.dispatchId, id, Date.now());
           },
           policyForTracked: (rec) => {
-            const id = inferOrchestrationWorkerIdentity(rec.agent, rec.model);
+            const id = inferOrchestrationWorkerIdentity(rec.agent, rec.model, claudeRoutedToZai);
             return evaluateProviderPolicy(id.provider, id.harness, rec.dispatchId, id, Date.now());
           },
           legacySkillActive: latestLegacyConflict.active,
