@@ -5,6 +5,7 @@ import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { checkLegacySkillConflict } from '../src/adapters/execution/legacy-conflict.ts';
 import {
+  extractCoordinatorSessionIdsFromInbox,
   parseAgentSessionMetadata,
   parseOrchestrationWorkerListPage,
 } from '../src/adapters/execution/orchestration-cli.ts';
@@ -189,6 +190,18 @@ describe('OrcaOrchestrationCliBridge parser & 11-State Status Bar', () => {
     assert.equal(page.workers[0]?.terminalHandle, 'structworker_abc');
     assert.equal(page.workers[0]?.projectName, 'ai-video-studio');
     assert.equal(page.workers[0]?.workspaceName, 'p2-m07-edit-plan');
+
+    const coordIds = extractCoordinatorSessionIdsFromInbox({
+      result: {
+        messages: [
+          { from: 'structworker_123' },
+          { from: 'orca_session_id:41bc6ecc-e7e3-43ae-a9ca-495300da1952' },
+          { from: 'orca_session_id:41bc6ecc-e7e3-43ae-a9ca-495300da1952' },
+          { from: 'orca_session_id:other-session' },
+        ],
+      },
+    });
+    assert.deepEqual(coordIds, ['41bc6ecc-e7e3-43ae-a9ca-495300da1952', 'other-session']);
   });
 
   it('supports all 11 StatusBarStateKind values and enforces <=64 char text and <=250 char tooltip', () => {

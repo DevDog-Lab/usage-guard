@@ -116,6 +116,8 @@ const UI_TEXT = {
     unavailableProviders: 'Unavailable Providers',
     workersCard: 'Monitored Workers',
     noWorkers: 'No active orchestration workers.',
+    coordinatorsCard: 'Active Coordinators (Read-only)',
+    workerCountLabel: 'workers',
     openWorkspace: 'Open',
     freshnessCard: 'Cache Freshness & Safety',
     staleMinutes: 'Stale After (min)',
@@ -250,6 +252,8 @@ const UI_TEXT = {
     unavailableProviders: '未契約・利用不能',
     workersCard: '監視対象 Worker',
     noWorkers: '稼働中のオーケストレーション Worker はありません。',
+    coordinatorsCard: '稼働中の司令塔（読み取り専用）',
+    workerCountLabel: 'Worker',
     openWorkspace: '開く',
     freshnessCard: 'キャッシュ鮮度と安全停止',
     staleMinutes: '鮮度切れ判定（分）',
@@ -710,6 +714,62 @@ export default function UsageGuardPanel() {
                 ) : null}
               </Stack>
             </Card>
+
+            {(snap.coordinators?.length ?? 0) > 0 ? (
+              <Card title={L.coordinatorsCard}>
+                <Stack gap="xs">
+                  {snap.coordinators.map((c) => {
+                    const projectLabel = c.projectName
+                      ? c.workspaceName && c.workspaceName !== c.projectName
+                        ? `${c.projectName} · ${c.workspaceName}`
+                        : c.projectName
+                      : c.runId;
+                    return (
+                      <Box key={c.runId} border radius="sm" padding="sm">
+                        <Stack gap="xs">
+                          <Row justify="between" align="center" wrap>
+                            <Text weight="semibold" size="sm">
+                              {projectLabel}
+                            </Text>
+                            <Badge tone={c.state === 'working' ? 'accent' : 'neutral'}>
+                              {c.state ?? 'active'}
+                            </Badge>
+                          </Row>
+                          {c.threadTitle ? (
+                            <Text size="xs" weight="medium">
+                              {c.threadTitle}
+                            </Text>
+                          ) : null}
+                          <Row justify="between" align="center" wrap>
+                            <Text size="xs" muted>
+                              {c.agent ? `${formatProviderName(c.agent, lang)} · ` : ''}
+                              {lang === 'ja'
+                                ? `${L.workerCountLabel} ${c.activeWorkerCount}件`
+                                : `${c.activeWorkerCount} ${L.workerCountLabel}`}
+                            </Text>
+                            {c.worktreeId ? (
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                disabled={busy}
+                                onPress={() =>
+                                  void callWorker('worker.open', {
+                                    worktreeId: c.worktreeId,
+                                    terminalHandle: null,
+                                  })
+                                }
+                              >
+                                {L.openWorkspace}
+                              </Button>
+                            ) : null}
+                          </Row>
+                        </Stack>
+                      </Box>
+                    );
+                  })}
+                </Stack>
+              </Card>
+            ) : null}
 
             <Card title={L.workersCard}>
               {snap.workers.length === 0 ? (

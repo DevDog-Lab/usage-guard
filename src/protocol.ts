@@ -77,6 +77,18 @@ export interface GuardHealthSummary {
   readonly scheduledResetChecks: readonly ScheduledResetCheckView[];
 }
 
+export interface PanelCoordinatorView {
+  readonly runId: string;
+  readonly projectName: string | null;
+  readonly workspaceName: string | null;
+  readonly worktreeId: string | null;
+  readonly sessionId: string | null;
+  readonly agent: string | null;
+  readonly state: string | null;
+  readonly threadTitle: string | null;
+  readonly activeWorkerCount: number;
+}
+
 export interface DashboardSnapshot {
   readonly generatedAt: number;
   readonly statusKind: StatusBarStateKind;
@@ -86,6 +98,7 @@ export interface DashboardSnapshot {
   readonly usage: readonly UsageWithFreshness[];
   readonly latches: readonly QuotaLatchState[];
   readonly workers: readonly PanelWorkerView[];
+  readonly coordinators: readonly PanelCoordinatorView[];
   readonly overrides: readonly TemporaryOverride[];
   readonly manualPausedTargets: readonly string[];
   readonly nextTransitionAt: number | null;

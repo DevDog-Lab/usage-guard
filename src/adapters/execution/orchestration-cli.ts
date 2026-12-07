@@ -47,6 +47,36 @@ export interface AgentSessionMetadata {
   readonly workspace: string | null;
   readonly title: string | null;
   readonly worktreeId: string | null;
+  readonly agent: string | null;
+  readonly state: string | null;
+}
+
+/**
+ * Extracts unique Native Chat coordinator `orcaSessionId` candidates from `orca orchestration inbox`
+ * messages addressed to a worker dispatch (`from: "orca_session_id:<uuid>"`), newest first.
+ */
+export function extractCoordinatorSessionIdsFromInbox(payload: unknown): readonly string[] {
+  if (!isRecord(payload)) return [];
+  const result = isRecord(payload['result']) ? payload['result'] : payload;
+  const messages = Array.isArray(result['messages']) ? result['messages'] : [];
+  const ids: string[] = [];
+  const seen = new Set<string>();
+  for (const msg of messages) {
+    if (!isRecord(msg)) continue;
+    const from = asStringOrNull(msg['from']);
+    if (from && from.startsWith('orca_session_id:')) {
+      const id = from.slice('orca_session_id:'.length).trim();
+      if (id && !seen.has(id)) {
+        seen.add(id);
+        ids.push(id);
+      }
+    }
+  }
+  return ids;
+}
+
+export function extractCoordinatorSessionIdFromInbox(payload: unknown): string | null {
+  return extractCoordinatorSessionIdsFromInbox(payload)[0] ?? null;
 }
 
 /**
@@ -71,6 +101,8 @@ export function parseAgentSessionMetadata(payload: unknown): ReadonlyMap<string,
       workspace: asStringOrNull(item['workspace']),
       title: asStringOrNull(item['title']),
       worktreeId: asStringOrNull(item['worktreeId']),
+      agent: asStringOrNull(item['agent']),
+      state: asStringOrNull(item['state']),
     });
   }
   return map;
@@ -205,6 +237,43 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
       return parseAgentSessionMetadata(result);
     } catch {
       return new Map();
+    }
+  }
+
+  async findCoordinatorSessionIdsForDispatch(dispatchId: string): Promise<readonly string[]> {
+    try {
+      const result = await this.runJson([
+        'orchestration',
+        'inbox',
+        '--environment',
+        'local',
+        '--terminal',
+        `dispatch:${dispatchId}`,
+        '--limit',
+        '10',
+        '--json',
+      ]);
+      return extractCoordinatorSessionIdsFromInbox(result);
+    } catch {
+      return [];
+    }
+  }
+
+  async getRunObjective(runId: string): Promise<string | null> {
+    try {
+      const result = await this.runJson([
+        'orchestration',
+        'run-show',
+        '--environment',
+        'local',
+        '--id',
+        runId,
+        '--json',
+      ]);
+      const run = isRecord(result['run']) ? result['run'] : result;
+      return asStringOrNull(run['objective']);
+    } catch {
+      return null;
     }
   }
 

@@ -70,6 +70,7 @@ import { resolveLocale } from './i18n/index.ts';
 import type {
   DashboardSnapshot,
   GuardHealthSummary,
+  PanelCoordinatorView,
   PanelWorkerView,
   UsageWithFreshness,
 } from './protocol.ts';
@@ -323,6 +324,9 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
 
   let latestSnapshots: readonly UsageSnapshot[] = [];
   let latestWorkers: readonly OrchestrationWorkerSnapshot[] = [];
+  let latestCoordinators: readonly PanelCoordinatorView[] = [];
+  const coordinatorSessionByRun = new Map<string, string>();
+  const runObjectiveCache = new Map<string, string>();
   let claudeRoutedToZai = false;
   let latestLegacyConflict: LegacyConflictCheckResult = {
     active: false,
@@ -528,6 +532,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       usage: usageWithFreshness,
       latches: Object.values(state.quotaLatches),
       workers: workerViews,
+      coordinators: latestCoordinators,
       overrides: state.overrides,
       manualPausedTargets: state.manualPausedTargets,
       nextTransitionAt,
@@ -858,6 +863,97 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
             outcome: `Worker list failed: ${lastError}`,
             dryRun: state.config.dryRun,
           });
+        }
+      }
+
+      // 4a. Discover coordinators for active Runs only (Runs that currently have at least one monitored worker)
+      if (lastError === null) {
+        try {
+          const activeByRun = new Map<string, OrchestrationWorkerSnapshot[]>();
+          for (const w of latestWorkers) {
+            if (!w.runId) continue;
+            const isRelevant =
+              w.liveness === 'live' ||
+              w.outcome === 'in_progress' ||
+              state.trackedOrchestration[w.dispatchId] !== undefined;
+            if (!isRelevant) continue;
+            const list = activeByRun.get(w.runId) ?? [];
+            list.push(w);
+            activeByRun.set(w.runId, list);
+          }
+
+          if (activeByRun.size === 0) {
+            latestCoordinators = [];
+          } else {
+            const sessions = await orchBridge.listAgentSessionMetadata();
+            const coords: PanelCoordinatorView[] = [];
+
+            for (const [runId, runWorkers] of activeByRun) {
+              const projectName = runWorkers.find((w) => w.projectName)?.projectName ?? null;
+              let sessionId = coordinatorSessionByRun.get(runId) ?? null;
+              let matched = sessionId ? sessions.get(sessionId) ?? null : null;
+              if (matched && projectName && matched.repo && matched.repo !== projectName) {
+                matched = null;
+                sessionId = null;
+              }
+
+              if (!matched) {
+                for (const w of runWorkers.slice(0, 2)) {
+                  const candidates = await orchBridge.findCoordinatorSessionIdsForDispatch(w.dispatchId);
+                  const sameProject = candidates.find((id) => {
+                    const meta = sessions.get(id);
+                    return meta && (!projectName || !meta.repo || meta.repo === projectName);
+                  });
+                  const picked = sameProject ?? candidates[0] ?? null;
+                  if (picked && sessions.has(picked)) {
+                    sessionId = picked;
+                    matched = sessions.get(picked) ?? null;
+                    coordinatorSessionByRun.set(runId, picked);
+                    break;
+                  }
+                }
+              }
+
+              if (matched) {
+                coords.push({
+                  runId,
+                  projectName: matched.repo ?? projectName,
+                  workspaceName: matched.workspace,
+                  worktreeId: matched.worktreeId,
+                  sessionId: matched.orcaSessionId,
+                  agent: matched.agent,
+                  state: matched.state,
+                  threadTitle: matched.title,
+                  activeWorkerCount: runWorkers.length,
+                });
+              } else {
+                let objective = runObjectiveCache.get(runId) ?? null;
+                if (!objective) {
+                  objective = await orchBridge.getRunObjective(runId);
+                  if (objective) runObjectiveCache.set(runId, objective);
+                }
+                const mainSession = projectName
+                  ? Array.from(sessions.values()).find(
+                      (s) => s.repo === projectName && (s.workspace === 'main' || s.workspace === 'master'),
+                    ) ?? null
+                  : null;
+                coords.push({
+                  runId,
+                  projectName,
+                  workspaceName: mainSession?.workspace ?? null,
+                  worktreeId: mainSession?.worktreeId ?? runWorkers[0]?.worktreeId ?? null,
+                  sessionId: null,
+                  agent: null,
+                  state: null,
+                  threadTitle: objective,
+                  activeWorkerCount: runWorkers.length,
+                });
+              }
+            }
+            latestCoordinators = coords;
+          }
+        } catch {
+          // Keep previous coordinator list on transient lookup failure
         }
       }
 
