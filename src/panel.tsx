@@ -162,8 +162,11 @@ const UI_TEXT = {
     filterErrors: 'Errors',
     lastChecked: 'Last Updated:',
     lastResetCheck: 'Last Reset Check:',
-    nextResetCheck: 'Next Reset Check:',
+    nextResetCheck: 'Next Reset Checks',
     notRunYet: 'Waiting for next reset',
+    unusedReset: 'Unused (reset)',
+    forceRestartBtn: 'Force Restart & Resume Projects',
+    forceRestartHint: 'Reloads Usage Guard and wakes coordinators for stopped projects.',
     healthOk: 'OK',
     healthWarn: 'Warn',
     healthError: 'Error',
@@ -292,8 +295,11 @@ const UI_TEXT = {
     filterErrors: '異常',
     lastChecked: '最終更新日時：',
     lastResetCheck: '最終点検日時：',
-    nextResetCheck: '次回点検予定：',
+    nextResetCheck: '次回点検予定',
     notRunYet: 'リセット待ち',
+    unusedReset: '未使用（リセット済み）',
+    forceRestartBtn: '強制リスタート＆全プロジェクト再開',
+    forceRestartHint: 'プラグインを再起動し、停止中プロジェクトの司令塔を起床させます。',
     healthOk: '正常',
     healthWarn: '注意',
     healthError: '異常',
@@ -626,44 +632,61 @@ export default function UsageGuardPanel() {
                   ))
                 )}
 
-                {snap.health?.lastResetCheckAt || snap.health?.nextResetCheckAt ? (
-                  <Stack gap="xs">
-                    <Row justify="between" align="center" wrap>
-                      <Text size="xs" muted>
-                        {L.lastResetCheck}
-                        {snap.health.lastResetCheckAt
-                          ? formatDateTime(snap.health.lastResetCheckAt)
-                          : L.notRunYet}
-                      </Text>
-                      {snap.health.lastResetCheckAt ? (
-                        <Badge
-                          tone={
-                            snap.health.lastResetCheckStatus === 'ok'
-                              ? 'success'
-                              : snap.health.lastResetCheckStatus === 'warning'
-                                ? 'warning'
-                                : 'danger'
-                          }
-                        >
-                          {snap.health.lastResetCheckStatus === 'ok'
-                            ? L.healthOk
+                <Stack gap="xs">
+                  <Row justify="between" align="center" wrap>
+                    <Text size="xs" muted>
+                      {L.lastResetCheck}
+                      {snap.health?.lastResetCheckAt
+                        ? formatDateTime(snap.health.lastResetCheckAt)
+                        : L.notRunYet}
+                    </Text>
+                    {snap.health?.lastResetCheckAt ? (
+                      <Badge
+                        tone={
+                          snap.health.lastResetCheckStatus === 'ok'
+                            ? 'success'
                             : snap.health.lastResetCheckStatus === 'warning'
-                              ? L.healthWarn
-                              : L.healthError}
-                        </Badge>
-                      ) : null}
-                    </Row>
-                    {snap.health.nextResetCheckAt ? (
-                      <Text size="xs" muted>
-                        {L.nextResetCheck}
-                        {formatDateTime(snap.health.nextResetCheckAt)}
-                        {snap.health.nextResetCheckProvider
-                          ? ` (${formatProviderName(snap.health.nextResetCheckProvider, lang)})`
-                          : ''}
-                      </Text>
+                              ? 'warning'
+                              : 'danger'
+                        }
+                      >
+                        {snap.health.lastResetCheckStatus === 'ok'
+                          ? L.healthOk
+                          : snap.health.lastResetCheckStatus === 'warning'
+                            ? L.healthWarn
+                            : L.healthError}
+                      </Badge>
                     ) : null}
+                  </Row>
+                  {(snap.health?.scheduledResetChecks?.length ?? 0) > 0 ? (
+                    <Stack gap="none">
+                      <Text size="xs" weight="medium" muted>{L.nextResetCheck}</Text>
+                      {snap.health.scheduledResetChecks.map((item) => (
+                        <Row key={item.quotaKey} justify="between" align="center" wrap>
+                          <Text size="xs" muted>
+                            {formatProviderName(item.provider, lang)}
+                          </Text>
+                          <Text size="xs" muted>
+                            {item.nextCheckAt ? formatDateTime(item.nextCheckAt) : L.unusedReset}
+                          </Text>
+                        </Row>
+                      ))}
+                    </Stack>
+                  ) : null}
+                  <Stack gap="none">
+                    <Button
+                      size="xs"
+                      variant="outline"
+                      tone="warning"
+                      icon="refresh"
+                      disabled={busy}
+                      onPress={() => void callWorker('guard.forceRestartAndResume')}
+                    >
+                      {L.forceRestartBtn}
+                    </Button>
+                    <Text size="xs" muted>{L.forceRestartHint}</Text>
                   </Stack>
-                ) : null}
+                </Stack>
 
                 {unavailableUsage.length > 0 ? (
                   <Collapsible title={`${L.unavailableProviders} (${unavailableUsage.length})`}>

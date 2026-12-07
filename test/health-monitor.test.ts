@@ -4,6 +4,7 @@ import {
   createDefaultHealthMonitorState,
   evaluatePostResetHealthChecks,
   getNextResetHealthCheckAt,
+  getScheduledResetChecks,
   hasDueResetHealthCheck,
   RESET_CHECK_DELAY_MS,
 } from '../src/core/health-monitor.ts';
@@ -278,4 +279,46 @@ test('does not wake coordinators after reset when peak stayed below threshold', 
   });
 
   assert.equal(r2.coordinatorWakeRequests.length, 0);
+});
+
+test('getScheduledResetChecks returns all configured providers including unused null resetsAt', () => {
+  const t0 = 1_700_000_000_000;
+  const rows = getScheduledResetChecks({
+    monitorState: {
+      resetTargets: {
+        'zai-glm:default:session': {
+          quotaKey: 'zai-glm:default:session',
+          provider: 'zai-glm',
+          resetsAt: t0 + 7_200_000,
+          peakUsedPercent: 40,
+          checkedAt: null,
+        },
+        'antigravity:default:gemini-5h': {
+          quotaKey: 'antigravity:default:gemini-5h',
+          provider: 'antigravity',
+          resetsAt: t0 + 1_800_000,
+          peakUsedPercent: 10,
+          checkedAt: null,
+        },
+      },
+      lastResetCheckAt: null,
+      lastResetCheckStatus: null,
+      lastResetCheckSummary: null,
+    },
+    snapshots: [makeSnapshot('codex', 'codex:default:session', 0, null, t0)],
+    enabledQuotaKeys: [
+      'codex:default:session',
+      'antigravity:default:gemini-5h',
+      'zai-glm:default:session',
+    ],
+    now: t0,
+  });
+
+  assert.equal(rows.length, 3);
+  assert.equal(rows[0]?.provider, 'antigravity');
+  assert.equal(rows[0]?.nextCheckAt, t0 + 1_800_000 + RESET_CHECK_DELAY_MS);
+  assert.equal(rows[1]?.provider, 'zai-glm');
+  assert.equal(rows[1]?.nextCheckAt, t0 + 7_200_000 + RESET_CHECK_DELAY_MS);
+  assert.equal(rows[2]?.provider, 'codex');
+  assert.equal(rows[2]?.nextCheckAt, null);
 });

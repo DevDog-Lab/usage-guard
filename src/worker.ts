@@ -10,7 +10,7 @@
  * - Panel <-> Worker RPC handlers (`dashboard.get`, `config.patch`, `schedule.*`, `quota.*`, `override.*`, `manual.*`, `audit.clear`, `refresh.now`)
  * - 11-state EN/JA StatusBarPresenter
  */
-import { execFile } from 'node:child_process';
+import { execFile, spawn } from 'node:child_process';
 import { performance } from 'node:perf_hooks';
 import { promisify } from 'node:util';
 import { HookGuard } from './adapters/execution/hook-guard.ts';
@@ -42,6 +42,7 @@ import {
   createDefaultHealthMonitorState,
   evaluatePostResetHealthChecks,
   getNextResetHealthCheckTarget,
+  getScheduledResetChecks,
   hasDueResetHealthCheck,
 } from './core/health-monitor.ts';
 import { createUnknownIdentity, resolveLaunchIdentity } from './core/identity.ts';
@@ -476,6 +477,15 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
 
     const monitor = state.healthMonitor ?? createDefaultHealthMonitorState();
     const nextResetTarget = getNextResetHealthCheckTarget(monitor, now);
+    const enabledQuotaKeys = state.config.quotaRules
+      .filter((r) => r.enabled)
+      .map((r) => r.quotaKey);
+    const scheduledResetChecks = getScheduledResetChecks({
+      monitorState: monitor,
+      snapshots: latestSnapshots,
+      enabledQuotaKeys,
+      now,
+    });
     const health: GuardHealthSummary = {
       healthy:
         storageHealthy &&
@@ -493,6 +503,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       lastResetCheckSummary: monitor.lastResetCheckSummary,
       nextResetCheckAt: nextResetTarget?.at ?? null,
       nextResetCheckProvider: nextResetTarget?.provider ?? null,
+      scheduledResetChecks,
     };
 
     return {
@@ -1089,6 +1100,83 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       orca.panels.handle('refresh.now', async () => {
         await runTick(true);
         return buildDashboard(Date.now());
+      }),
+      orca.panels.handle('guard.forceRestartAndResume', async () => {
+        const now = Date.now();
+        // 1. Re-load persisted state if storage was unhealthy
+        if (!storageHealthy) {
+          const retried = await store.loadWithStatus();
+          if (retried.healthy) {
+            state = retried.state;
+            storageHealthy = true;
+            storageLoadError = null;
+            audit = new AuditLogger({}, state.auditEntries);
+            orchAdapter.updateOptions({
+              dryRun: state.config.dryRun,
+              autoResume: state.config.autoResume,
+            });
+          }
+        }
+
+        // 2. Force-refresh usage & reconcile tracked workers
+        await runTick(true);
+
+        // 3. Wake coordinators for all Runs that still have idle `in_progress (done)` workers
+        const allowlist = state.config.allowedRunIds ?? [];
+        const idleByRun = new Map<string, { worktreeId: string | null; dispatchIds: string[] }>();
+        for (const w of latestWorkers) {
+          if (w.role !== 'worker') continue;
+          if (w.outcome !== 'in_progress' || w.activity !== 'done') continue;
+          if (allowlist.length > 0 && !allowlist.includes(w.runId)) continue;
+          const entry = idleByRun.get(w.runId) ?? { worktreeId: w.worktreeId, dispatchIds: [] };
+          if (!entry.worktreeId && w.worktreeId) entry.worktreeId = w.worktreeId;
+          entry.dispatchIds.push(w.dispatchId);
+          idleByRun.set(w.runId, entry);
+        }
+
+        let wokeRuns = 0;
+        const failedRuns: string[] = [];
+        for (const [runId, info] of idleByRun) {
+          const ok = await orchBridge.wakeRunCoordinator(
+            runId,
+            'Usage Guard: 強制リスタート — 停止中Workerを再開してください',
+            `ユーザー操作により Usage Guard の強制リスタート＆再開が実行されました。in_progress (done) のまま停止している Worker (${info.dispatchIds.join(', ')}) を確認し、再開対象を動かしてください（意図的に待機させているものはそのままにしてください）。`,
+            info.worktreeId,
+          );
+          if (ok) {
+            wokeRuns += 1;
+          } else {
+            failedRuns.push(runId);
+          }
+        }
+
+        audit.record({
+          eventKind: 'system',
+          targetRef: 'worker',
+          reasonCodes: ['manual_force_restart_and_resume'],
+          outcome: `Manual force restart triggered (wokeRuns=${wokeRuns}/${idleByRun.size}${failedRuns.length > 0 ? `, failed=${failedRuns.join(',')}` : ''}); reloading plugin`,
+          dryRun: state.config.dryRun,
+        });
+        await persistState(now);
+        const snap = buildDashboard(Date.now());
+
+        // 4. Reload plugin worker process cleanly after returning the RPC response
+        setTimeout(() => {
+          try {
+            const child = spawn(
+              DEFAULT_ORCA_BIN,
+              ['plugin', 'dev', 'reload', '--environment', 'local'],
+              { detached: true, stdio: 'ignore' },
+            );
+            child.unref();
+          } catch (err) {
+            orca.log(
+              `Manual plugin reload failed: ${redactSensitiveText(err instanceof Error ? err.message : 'reload_failed')}`,
+            );
+          }
+        }, 300);
+
+        return snap;
       }),
       orca.panels.handle('config.patch', async (input) => {
         const patch = (input && typeof input === 'object' ? input : {}) as Partial<PersistedUserConfig>;

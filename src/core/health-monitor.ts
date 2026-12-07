@@ -126,6 +126,59 @@ export function getNextResetHealthCheckAt(
   return getNextResetHealthCheckTarget(monitorState, now)?.at ?? null;
 }
 
+export interface ScheduledResetCheckView {
+  readonly provider: string;
+  readonly quotaKey: string;
+  readonly nextCheckAt: number | null;
+  readonly lastCheckedAt: number | null;
+}
+
+/**
+ * Returns the next scheduled post-reset health check for every enabled quota rule
+ * (e.g. Codex, Antigravity, Z.ai GLM), preserving providers even when their current
+ * window is unused (`resetsAt: null`).
+ */
+export function getScheduledResetChecks(input: {
+  readonly monitorState: PersistedHealthMonitorState;
+  readonly snapshots: readonly UsageSnapshot[];
+  readonly enabledQuotaKeys: readonly string[];
+  readonly now: number;
+}): readonly ScheduledResetCheckView[] {
+  const { monitorState, snapshots, enabledQuotaKeys, now } = input;
+  const seen = new Set<string>();
+  const rows: ScheduledResetCheckView[] = [];
+
+  for (const quotaKey of enabledQuotaKeys) {
+    if (seen.has(quotaKey)) continue;
+    seen.add(quotaKey);
+    const provider = quotaKey.split(':')[0] ?? quotaKey;
+    const target = monitorState.resetTargets[quotaKey];
+    let nextCheckAt: number | null = null;
+    if (target && target.checkedAt === null && target.resetsAt + RESET_CHECK_DELAY_MS >= now) {
+      nextCheckAt = target.resetsAt + RESET_CHECK_DELAY_MS;
+    } else {
+      const snap = snapshots.find((s) => s.provider === provider && s.status === 'ok');
+      const win = snap?.windows.find((w) => w.quotaKey === quotaKey);
+      if (win && win.resetsAt !== null && Number.isFinite(win.resetsAt) && win.resetsAt > now) {
+        nextCheckAt = win.resetsAt + RESET_CHECK_DELAY_MS;
+      }
+    }
+    rows.push({
+      provider,
+      quotaKey,
+      nextCheckAt,
+      lastCheckedAt: target?.checkedAt ?? null,
+    });
+  }
+
+  return rows.sort((a, b) => {
+    if (a.nextCheckAt !== null && b.nextCheckAt !== null) return a.nextCheckAt - b.nextCheckAt;
+    if (a.nextCheckAt !== null) return -1;
+    if (b.nextCheckAt !== null) return 1;
+    return a.provider.localeCompare(b.provider);
+  });
+}
+
 export function evaluatePostResetHealthChecks(
   input: EvaluatePostResetHealthInput,
 ): EvaluatePostResetHealthResult {

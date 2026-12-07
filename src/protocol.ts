@@ -51,6 +51,13 @@ export interface UsageWithFreshness {
   readonly freshness: FreshnessAssessment;
 }
 
+export interface ScheduledResetCheckView {
+  readonly provider: string;
+  readonly quotaKey: string;
+  readonly nextCheckAt: number | null;
+  readonly lastCheckedAt: number | null;
+}
+
 export interface GuardHealthSummary {
   readonly healthy: boolean;
   readonly storageHealthy: boolean;
@@ -62,6 +69,7 @@ export interface GuardHealthSummary {
   readonly lastResetCheckSummary: string | null;
   readonly nextResetCheckAt: number | null;
   readonly nextResetCheckProvider: string | null;
+  readonly scheduledResetChecks: readonly ScheduledResetCheckView[];
 }
 
 export interface DashboardSnapshot {
