@@ -15,8 +15,9 @@ import { resolveLaunchIdentity } from '../src/core/identity.ts';
 import { validateScheduleRule } from '../src/core/schedule.ts';
 import type { PolicyEvaluation } from '../src/core/types.ts';
 import { evaluateFreshness } from '../src/core/freshness.ts';
-import { PersistentGuardStore } from '../src/core/store.ts';
+import { createDefaultPersistedState, PersistentGuardStore } from '../src/core/store.ts';
 import { resolveStatusBarStateKind } from '../src/ui/status-bar.ts';
+import { inferOrchestrationWorkerIdentity } from '../src/worker.ts';
 
 const stopPolicy: PolicyEvaluation = {
   activeStopReasons: [{ kind: 'quota', code: 'quota:codex:default:session', detail: '90%' }],
@@ -746,5 +747,74 @@ describe('Codex Independent Review Regression Tests', () => {
     assert.equal(bindCalls, 1);
     assert.equal(startCalls, 1);
     assert.equal(r3.events.some((e) => e.kind === 'resume_requested'), true);
+  });
+
+  it('2026-12-07 Incident Regression: transient storage failure surfaces error (never silent dry_run), recovers on retry, and attributes claude opus alias to zai-glm', async () => {
+    const base = createDefaultPersistedState();
+    const persisted = {
+      ...base,
+      config: {
+        ...base.config,
+        dryRun: false,
+        autoResume: true,
+        quotaRules: base.config.quotaRules.map((r) =>
+          r.id === 'zai-glm-5h' ? { ...r, stopThresholdPercent: 85 } : r,
+        ),
+      },
+    };
+
+    let failReads = true;
+    const store = new PersistentGuardStore({
+      async get() {
+        if (failReads) {
+          throw new Error('transient_host_reapproval_race');
+        }
+        return persisted;
+      },
+      async set() {},
+    });
+
+    // Attempt 1 (activate): transient host error -> fail-safe dryRun + unhealthy + visible error status
+    const first = await store.loadWithStatus();
+    assert.equal(first.healthy, false);
+    assert.equal(first.state.config.dryRun, true);
+    assert.equal(first.state.config.autoResume, false);
+    assert.ok(first.error && first.error.includes('transient_host_reapproval_race'));
+
+    const statusWhileUnhealthy = resolveStatusBarStateKind({
+      dryRun: first.state.config.dryRun,
+      legacySkillActive: false,
+      hasStaleCache: false,
+      hasError: first.error !== null,
+      activeStopCodes: [],
+    });
+    assert.equal(statusWhileUnhealthy, 'error');
+
+    // Attempt 2 (subsequent tick retry): storage succeeds -> full production state restored
+    failReads = false;
+    const retried = await store.loadWithStatus();
+    assert.equal(retried.healthy, true);
+    assert.equal(retried.error, null);
+    assert.equal(retried.state.config.dryRun, false);
+    assert.equal(retried.state.config.autoResume, true);
+    assert.equal(
+      retried.state.config.quotaRules.find((r) => r.id === 'zai-glm-5h')?.stopThresholdPercent,
+      85,
+    );
+
+    const statusAfterRecovery = resolveStatusBarStateKind({
+      dryRun: retried.state.config.dryRun,
+      legacySkillActive: false,
+      hasStaleCache: false,
+      hasError: false,
+      activeStopCodes: ['quota:zai-glm:default:session'],
+    });
+    assert.equal(statusAfterRecovery, 'stopped_usage');
+
+    // Identity attribution for Claude alias routed to Z.ai vs Anthropic
+    assert.equal(inferOrchestrationWorkerIdentity('claude', 'opus', true).provider, 'zai-glm');
+    assert.equal(inferOrchestrationWorkerIdentity('claude', 'sonnet', true).provider, 'zai-glm');
+    assert.equal(inferOrchestrationWorkerIdentity('claude', 'haiku', true).provider, 'zai-glm');
+    assert.equal(inferOrchestrationWorkerIdentity('claude', 'opus', false).provider, 'anthropic');
   });
 });

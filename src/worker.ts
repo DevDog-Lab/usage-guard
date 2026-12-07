@@ -137,7 +137,7 @@ async function resolveOwnPluginKey(): Promise<string> {
  * If a Claude worker's model does not prove GLM vs Anthropic, returns `confidence: 'unknown'`
  * so provider-specific quota rules never mis-target it.
  */
-function inferOrchestrationWorkerIdentity(
+export function inferOrchestrationWorkerIdentity(
   agent: string | null,
   model: string | null,
   claudeRoutedToZai = false,
@@ -246,6 +246,12 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     orca.log(
       `Storage load failed on activate (${storageLoadError}); holding in fail-safe dry-run and retrying on subsequent ticks.`,
     );
+    void orca.host
+      .call('notifications.show', {
+        title: 'Usage Guard — Storage Error',
+        body: `Failed to load persisted state (${storageLoadError}). Holding in fail-safe mode and retrying automatically.`,
+      })
+      .catch(() => {});
   }
   let audit = new AuditLogger({}, state.auditEntries);
   const orchAdapter = new OrchestrationExecutionAdapter(orchBridge, {
@@ -652,6 +658,12 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
             autoResume: state.config.autoResume,
           });
           orca.log('Storage recovered on retry; restored persisted Usage Guard state.');
+          void orca.host
+            .call('notifications.show', {
+              title: 'Usage Guard — Recovered',
+              body: `Persisted state restored (dryRun=${String(state.config.dryRun)}, autoResume=${String(state.config.autoResume)}).`,
+            })
+            .catch(() => {});
         } else {
           storageLoadError = redactSensitiveText(retried.error ?? 'storage_corrupt_fail_safe');
         }
