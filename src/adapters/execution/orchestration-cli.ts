@@ -19,6 +19,63 @@ function asStringOrNull(value: unknown): string | null {
   return typeof value === 'string' && value.trim() ? value : null;
 }
 
+function extractProjectFallbackFromWorktreeId(worktreeId: string | null): {
+  readonly projectName: string | null;
+  readonly workspaceName: string | null;
+} {
+  if (!worktreeId) return { projectName: null, workspaceName: null };
+  const idx = worktreeId.indexOf('::');
+  const fsPath = idx >= 0 ? worktreeId.slice(idx + 2) : worktreeId;
+  const parts = fsPath.split('/').filter(Boolean);
+  if (parts.length === 0) return { projectName: null, workspaceName: null };
+  const wtIdx = parts.lastIndexOf('worktree');
+  if (wtIdx >= 0 && wtIdx + 2 < parts.length) {
+    return {
+      projectName: parts[wtIdx + 1] ?? null,
+      workspaceName: parts[parts.length - 1] ?? null,
+    };
+  }
+  return {
+    projectName: parts[parts.length - 1] ?? null,
+    workspaceName: null,
+  };
+}
+
+export interface AgentSessionMetadata {
+  readonly orcaSessionId: string;
+  readonly repo: string | null;
+  readonly workspace: string | null;
+  readonly title: string | null;
+  readonly worktreeId: string | null;
+}
+
+/**
+ * Parses `orca agent list --environment local --json` into a map keyed by `orcaSessionId`.
+ */
+export function parseAgentSessionMetadata(payload: unknown): ReadonlyMap<string, AgentSessionMetadata> {
+  const map = new Map<string, AgentSessionMetadata>();
+  if (!isRecord(payload)) return map;
+  const result = isRecord(payload['result']) ? payload['result'] : payload;
+  const rawSessions = Array.isArray(result['sessions'])
+    ? result['sessions']
+    : Array.isArray(result['agents'])
+      ? result['agents']
+      : [];
+  for (const item of rawSessions) {
+    if (!isRecord(item)) continue;
+    const id = asStringOrNull(item['orcaSessionId']);
+    if (!id) continue;
+    map.set(id, {
+      orcaSessionId: id,
+      repo: asStringOrNull(item['repo']),
+      workspace: asStringOrNull(item['workspace']),
+      title: asStringOrNull(item['title']),
+      worktreeId: asStringOrNull(item['worktreeId']),
+    });
+  }
+  return map;
+}
+
 /**
  * Parses one page of `orca orchestration worker-list --environment local --json --full`.
  */
@@ -46,12 +103,27 @@ export function parseOrchestrationWorkerListPage(payload: unknown): {
     const workspace = isRecord(projection['workspace']) ? projection['workspace'] : {};
     const parent = isRecord(projection['parent']) ? projection['parent'] : {};
 
+    const worktreeId = asStringOrNull(workspace['id']) ?? asStringOrNull(resource['worktreeId']);
+    const terminalHandle =
+      asStringOrNull(item['agentTerminalHandle']) ?? asStringOrNull(resource['terminalHandle']);
+    const rawIncarnation = asStringOrNull(resource['endpointIncarnation']);
+    const sessionId =
+      rawIncarnation && rawIncarnation.startsWith('structured:')
+        ? rawIncarnation.slice('structured:'.length)
+        : null;
+    const fallback = extractProjectFallbackFromWorktreeId(worktreeId);
+
     workers.push({
       dispatchId,
       runId: asStringOrNull(item['runId']) ?? asStringOrNull(projection['runId']) ?? '',
       taskId: asStringOrNull(item['taskId']),
       parentDispatchId: asStringOrNull(parent['dispatchId']),
-      worktreeId: asStringOrNull(workspace['id']),
+      worktreeId,
+      terminalHandle,
+      sessionId,
+      projectName: fallback.projectName,
+      workspaceName: fallback.workspaceName,
+      threadTitle: null,
       agent: asStringOrNull(provider['id']),
       model: asStringOrNull(provider['model']),
       activity: asStringOrNull(stage['activity']),
@@ -127,6 +199,64 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
     }
   }
 
+  async listAgentSessionMetadata(): Promise<ReadonlyMap<string, AgentSessionMetadata>> {
+    try {
+      const result = await this.runJson(['agent', 'list', '--environment', 'local', '--json']);
+      return parseAgentSessionMetadata(result);
+    } catch {
+      return new Map();
+    }
+  }
+
+  async openWorkerTarget(input: {
+    readonly terminalHandle?: string | null;
+    readonly worktreeId?: string | null;
+  }): Promise<{ readonly opened: boolean; readonly mode: 'terminal' | 'worktree' | 'unsupported'; readonly error?: string }> {
+    const handle = input.terminalHandle ?? null;
+    if (handle && handle.startsWith('term_')) {
+      try {
+        await this.runJson([
+          'terminal',
+          'switch',
+          '--environment',
+          'local',
+          '--terminal',
+          handle,
+          '--json',
+        ]);
+        return { opened: true, mode: 'terminal' };
+      } catch (err) {
+        return {
+          opened: false,
+          mode: 'terminal',
+          error: err instanceof Error ? err.message : 'terminal_switch_failed',
+        };
+      }
+    }
+    const worktreeId = input.worktreeId ?? null;
+    if (worktreeId) {
+      try {
+        await this.runJson([
+          'worktree',
+          'activate',
+          '--environment',
+          'local',
+          '--worktree',
+          `id:${worktreeId}`,
+          '--json',
+        ]);
+        return { opened: true, mode: 'worktree' };
+      } catch (err) {
+        return {
+          opened: false,
+          mode: 'worktree',
+          error: err instanceof Error ? err.message : 'worktree_activate_failed',
+        };
+      }
+    }
+    return { opened: false, mode: 'unsupported', error: 'No workspace or terminal handle available' };
+  }
+
   async listWorkers(): Promise<readonly OrchestrationWorkerSnapshot[]> {
     const all: OrchestrationWorkerSnapshot[] = [];
     const seenCursors = new Set<string>();
@@ -157,7 +287,19 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
       cursor = page.nextCursor;
     }
 
-    return all;
+    const sessions = await this.listAgentSessionMetadata();
+    if (sessions.size === 0) return all;
+
+    return all.map((w) => {
+      const matched = w.sessionId ? sessions.get(w.sessionId) : undefined;
+      if (!matched) return w;
+      return {
+        ...w,
+        projectName: matched.repo ?? w.projectName ?? null,
+        workspaceName: matched.workspace ?? w.workspaceName ?? null,
+        threadTitle: matched.title ?? w.threadTitle ?? null,
+      };
+    });
   }
 
   async getWorkerLaunchEffort(dispatchId: string): Promise<string | null> {

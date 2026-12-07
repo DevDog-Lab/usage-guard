@@ -17,6 +17,11 @@ export interface PanelWorkerView {
   readonly dispatchId: string;
   readonly runId: string;
   readonly taskId: string | null;
+  readonly worktreeId: string | null;
+  readonly terminalHandle: string | null;
+  readonly projectName: string | null;
+  readonly workspaceName: string | null;
+  readonly threadTitle: string | null;
   readonly agent: string | null;
   readonly model: string | null;
   readonly surfaceClass:

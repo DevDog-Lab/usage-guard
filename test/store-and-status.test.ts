@@ -4,7 +4,10 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { describe, it } from 'node:test';
 import { checkLegacySkillConflict } from '../src/adapters/execution/legacy-conflict.ts';
-import { parseOrchestrationWorkerListPage } from '../src/adapters/execution/orchestration-cli.ts';
+import {
+  parseAgentSessionMetadata,
+  parseOrchestrationWorkerListPage,
+} from '../src/adapters/execution/orchestration-cli.ts';
 import {
   createDefaultPersistedState,
   hydratePersistedState,
@@ -134,6 +137,58 @@ describe('OrcaOrchestrationCliBridge parser & 11-State Status Bar', () => {
     assert.equal(page.workers[0]?.model, 'glm-5.4');
     assert.equal(page.hasMore, true);
     assert.equal(page.nextCursor, 'cur_2');
+  });
+
+  it('parses agent session metadata and extracts sessionId, terminalHandle, and project fallback', () => {
+    const sessions = parseAgentSessionMetadata({
+      result: {
+        sessions: [
+          {
+            orcaSessionId: '33d56464-851f-4f4f-89d8-005d8682fcf6',
+            repo: 'ai-video-studio',
+            workspace: 'p2-m07-edit-plan',
+            title: 'X1-F3 + P2-M07 edit plan',
+            worktreeId: '41fb::/Volumes/Dev/worktree/ai-video-studio/p2-m07-edit-plan',
+          },
+        ],
+      },
+    });
+    const s = sessions.get('33d56464-851f-4f4f-89d8-005d8682fcf6');
+    assert.equal(s?.repo, 'ai-video-studio');
+    assert.equal(s?.workspace, 'p2-m07-edit-plan');
+    assert.equal(s?.title, 'X1-F3 + P2-M07 edit plan');
+
+    const page = parseOrchestrationWorkerListPage({
+      result: {
+        workers: [
+          {
+            dispatchId: 'ctx_2',
+            runId: 'run_2',
+            taskId: 'task_2',
+            agentTerminalHandle: 'structworker_abc',
+            projection: {
+              provider: { id: 'claude', model: 'opus' },
+              stage: { activity: 'working' },
+              outcome: 'in_progress',
+              liveness: { verdict: 'live' },
+              host: { kind: 'local' },
+              role: 'worker',
+              workspace: { id: '41fb::/Volumes/Dev/worktree/ai-video-studio/p2-m07-edit-plan' },
+            },
+            resource: {
+              ownershipState: 'owned',
+              ownerDispatchId: 'ctx_2',
+              endpointIncarnation: 'structured:33d56464-851f-4f4f-89d8-005d8682fcf6',
+            },
+          },
+        ],
+        page: { hasMore: false },
+      },
+    });
+    assert.equal(page.workers[0]?.sessionId, '33d56464-851f-4f4f-89d8-005d8682fcf6');
+    assert.equal(page.workers[0]?.terminalHandle, 'structworker_abc');
+    assert.equal(page.workers[0]?.projectName, 'ai-video-studio');
+    assert.equal(page.workers[0]?.workspaceName, 'p2-m07-edit-plan');
   });
 
   it('supports all 11 StatusBarStateKind values and enforces <=64 char text and <=250 char tooltip', () => {

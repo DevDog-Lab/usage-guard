@@ -421,6 +421,11 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         dispatchId: w.dispatchId,
         runId: w.runId,
         taskId: w.taskId,
+        worktreeId: w.worktreeId,
+        terminalHandle: w.terminalHandle ?? null,
+        projectName: w.projectName ?? null,
+        workspaceName: w.workspaceName ?? null,
+        threadTitle: w.threadTitle ?? null,
         agent: w.agent,
         model: w.model,
         surfaceClass: isWorker ? 'orchestration_chat_worker' : 'coordinator_chat',
@@ -1097,6 +1102,20 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
   if (orca.panels) {
     disposables.push(
       orca.panels.handle('dashboard.get', async () => buildDashboard(Date.now())),
+      orca.panels.handle('worker.open', async (input) => {
+        const req = (input && typeof input === 'object' ? input : {}) as {
+          worktreeId?: string | null;
+          terminalHandle?: string | null;
+        };
+        const res = await orchBridge.openWorkerTarget({
+          terminalHandle: typeof req.terminalHandle === 'string' ? req.terminalHandle : null,
+          worktreeId: typeof req.worktreeId === 'string' ? req.worktreeId : null,
+        });
+        if (!res.opened) {
+          throw new Error(res.error ?? 'Failed to open workspace');
+        }
+        return buildDashboard(Date.now());
+      }),
       orca.panels.handle('refresh.now', async () => {
         await runTick(true);
         return buildDashboard(Date.now());

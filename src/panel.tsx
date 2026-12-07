@@ -116,6 +116,7 @@ const UI_TEXT = {
     unavailableProviders: 'Unavailable Providers',
     workersCard: 'Monitored Workers',
     noWorkers: 'No active orchestration workers.',
+    openWorkspace: 'Open',
     freshnessCard: 'Cache Freshness & Safety',
     staleMinutes: 'Stale After (min)',
     staleAction: 'When Cache Is Stale',
@@ -249,6 +250,7 @@ const UI_TEXT = {
     unavailableProviders: '未契約・利用不能',
     workersCard: '監視対象 Worker',
     noWorkers: '稼働中のオーケストレーション Worker はありません。',
+    openWorkspace: '開く',
     freshnessCard: 'キャッシュ鮮度と安全停止',
     staleMinutes: '鮮度切れ判定（分）',
     staleAction: '鮮度不足時の動作',
@@ -714,29 +716,62 @@ export default function UsageGuardPanel() {
                 <Text muted size="sm">{L.noWorkers}</Text>
               ) : (
                 <Stack gap="xs">
-                  {snap.workers.map((w) => (
-                    <Box key={w.dispatchId} border radius="sm" padding="sm">
-                      <Stack gap="xs">
-                        <Row justify="between" align="center" wrap>
-                          <Text weight="semibold" size="sm">
-                            {formatProviderName(w.agent ?? 'unknown', lang)}
-                            {w.model ? ` · ${w.model}` : ''}
-                          </Text>
-                          <Badge tone={w.resumeUncertain ? 'danger' : w.stopConfirmed ? 'warning' : 'neutral'}>
-                            {w.resumeUncertain ? 'UNCERTAIN' : w.state}
-                          </Badge>
-                        </Row>
-                        <Text size="xs" muted>
-                          {L.surfaceLabels[w.surfaceClass]}
-                        </Text>
-                        {w.stopReasons.length > 0 || w.holdReason ? (
-                          <Text size="xs" tone="warning">
-                            {[...w.stopReasons, ...(w.holdReason ? [`hold:${w.holdReason}`] : [])].join(', ')}
-                          </Text>
-                        ) : null}
-                      </Stack>
-                    </Box>
-                  ))}
+                  {snap.workers.map((w) => {
+                    const projectLabel = w.projectName
+                      ? w.workspaceName && w.workspaceName !== w.projectName
+                        ? `${w.projectName} · ${w.workspaceName}`
+                        : w.projectName
+                      : null;
+                    const canOpen = Boolean(
+                      (w.terminalHandle && w.terminalHandle.startsWith('term_')) || w.worktreeId,
+                    );
+                    return (
+                      <Box key={w.dispatchId} border radius="sm" padding="sm">
+                        <Stack gap="xs">
+                          <Row justify="between" align="center" wrap>
+                            <Text weight="semibold" size="sm">
+                              {projectLabel ??
+                                `${formatProviderName(w.agent ?? 'unknown', lang)}${w.model ? ` · ${w.model}` : ''}`}
+                            </Text>
+                            <Badge tone={w.resumeUncertain ? 'danger' : w.stopConfirmed ? 'warning' : 'neutral'}>
+                              {w.resumeUncertain ? 'UNCERTAIN' : w.state}
+                            </Badge>
+                          </Row>
+                          {w.threadTitle ? (
+                            <Text size="xs" weight="medium">
+                              {w.threadTitle}
+                            </Text>
+                          ) : null}
+                          <Row justify="between" align="center" wrap>
+                            <Text size="xs" muted>
+                              {formatProviderName(w.agent ?? 'unknown', lang)}
+                              {w.model ? ` · ${w.model}` : ''}
+                            </Text>
+                            {canOpen ? (
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                disabled={busy}
+                                onPress={() =>
+                                  void callWorker('worker.open', {
+                                    worktreeId: w.worktreeId,
+                                    terminalHandle: w.terminalHandle,
+                                  })
+                                }
+                              >
+                                {L.openWorkspace}
+                              </Button>
+                            ) : null}
+                          </Row>
+                          {w.stopReasons.length > 0 || w.holdReason ? (
+                            <Text size="xs" tone="warning">
+                              {[...w.stopReasons, ...(w.holdReason ? [`hold:${w.holdReason}`] : [])].join(', ')}
+                            </Text>
+                          ) : null}
+                        </Stack>
+                      </Box>
+                    );
+                  })}
                 </Stack>
               )}
             </Card>
