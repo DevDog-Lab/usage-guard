@@ -1,5 +1,10 @@
 import type { AuditEntry } from './audit.ts';
 import type { TrackedOrchestrationWorker } from '../adapters/execution/orchestration.ts';
+import {
+  createDefaultHealthMonitorState,
+  type PersistedHealthMonitorState,
+  type ResetCheckTarget,
+} from './health-monitor.ts';
 import type {
   FreshnessConfig,
   QuotaLatchState,
@@ -62,6 +67,7 @@ export interface PersistedGuardState {
   readonly overrides: readonly TemporaryOverride[];
   readonly auditEntries: readonly AuditEntry[];
   readonly lastReconciledAt: number | null;
+  readonly healthMonitor?: PersistedHealthMonitorState;
 }
 
 export interface StorageBackend {
@@ -130,6 +136,7 @@ export function createDefaultPersistedState(): PersistedGuardState {
     overrides: [],
     auditEntries: [],
     lastReconciledAt: null,
+    healthMonitor: createDefaultHealthMonitorState(),
   };
 }
 
@@ -239,6 +246,46 @@ export function hydratePersistedState(raw: unknown): PersistedGuardState {
       typeof raw['lastReconciledAt'] === 'number' && Number.isFinite(raw['lastReconciledAt'])
         ? raw['lastReconciledAt']
         : null,
+    healthMonitor: hydrateHealthMonitorState(raw['healthMonitor']),
+  };
+}
+
+function hydrateHealthMonitorState(raw: unknown): PersistedHealthMonitorState {
+  const defaults = createDefaultHealthMonitorState();
+  if (!isRecord(raw)) return defaults;
+  const resetTargets: Record<string, ResetCheckTarget> = {};
+  if (isRecord(raw['resetTargets'])) {
+    for (const [key, value] of Object.entries(raw['resetTargets'])) {
+      if (!isRecord(value)) continue;
+      if (
+        typeof value['quotaKey'] === 'string' &&
+        typeof value['provider'] === 'string' &&
+        typeof value['resetsAt'] === 'number' &&
+        Number.isFinite(value['resetsAt'])
+      ) {
+        resetTargets[key] = {
+          quotaKey: value['quotaKey'],
+          provider: value['provider'],
+          resetsAt: value['resetsAt'],
+          checkedAt:
+            typeof value['checkedAt'] === 'number' && Number.isFinite(value['checkedAt'])
+              ? value['checkedAt']
+              : null,
+        };
+      }
+    }
+  }
+  const status = raw['lastResetCheckStatus'];
+  return {
+    resetTargets,
+    lastResetCheckAt:
+      typeof raw['lastResetCheckAt'] === 'number' && Number.isFinite(raw['lastResetCheckAt'])
+        ? raw['lastResetCheckAt']
+        : null,
+    lastResetCheckStatus:
+      status === 'ok' || status === 'warning' || status === 'error' ? status : null,
+    lastResetCheckSummary:
+      typeof raw['lastResetCheckSummary'] === 'string' ? raw['lastResetCheckSummary'] : null,
   };
 }
 

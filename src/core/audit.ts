@@ -10,7 +10,9 @@ export interface AuditEntry {
     | 'orchestration_resume'
     | 'conflict_guard'
     | 'override'
-    | 'reconcile';
+    | 'reconcile'
+    | 'health_check'
+    | 'system';
   readonly targetRef: string;
   readonly reasonCodes: readonly string[];
   readonly outcome: string;

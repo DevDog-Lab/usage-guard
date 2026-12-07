@@ -48,6 +48,7 @@ import {
 
 const dashboardAtom = atom<DashboardSnapshot | null>(null);
 const activeTabAtom = atom<string>('overview');
+const auditFilterAtom = atom<'all' | 'health' | 'control' | 'errors'>('all');
 const errorBannerAtom = atom<string | null>(null);
 const busyAtom = atom<boolean>(false);
 
@@ -152,9 +153,48 @@ const UI_TEXT = {
       'Usage acquisition and execution control are tracked separately. Standalone & Coordinator Native Chat stop is read-only (Orca API gap).',
     usageLabel: 'Usage',
     controlLabel: 'Control',
-    auditCard: 'Audit Log',
+    auditCard: 'Logs',
     clearAudit: 'Clear',
-    noAudit: 'No audit events recorded.',
+    noAudit: 'No log events recorded.',
+    noFilteredAudit: 'No matching log events.',
+    filterAll: 'All',
+    filterHealth: 'Health',
+    filterControl: 'Control',
+    filterErrors: 'Errors',
+    lastChecked: 'Updated',
+    lastResetCheck: 'Reset Check',
+    nextResetCheck: 'Next Check',
+    healthOk: 'OK',
+    healthWarn: 'Warn',
+    healthError: 'Error',
+    guardStatus: {
+      normal: 'Active',
+      disabled: 'Disabled',
+      stopped_usage: 'Stopped (Usage)',
+      stopped_schedule: 'Stopped (Schedule)',
+      stopped_multiple: 'Stopped',
+      waiting_reset: 'Waiting Reset',
+      resuming: 'Resuming',
+      stale_cache: 'Stale Cache',
+      legacy_conflict: 'Legacy Active',
+      dry_run: 'Dry-Run',
+      unsupported: 'Unsupported',
+      error: 'Error',
+    },
+    logKindLabels: {
+      health_check: 'Health',
+      system: 'System',
+      orchestration_stop: 'Stop',
+      orchestration_resume: 'Resume',
+      hook_deny: 'Blocked',
+      hook_allow: 'Allowed',
+      conflict_guard: 'Conflict',
+      override: 'Override',
+      reconcile: 'Reconcile',
+      interrupt: 'Interrupt',
+      restore: 'Restore',
+      continue: 'Continue',
+    },
     fresh: 'Fresh',
     aging: 'Aging',
     stale: 'Stale',
@@ -242,9 +282,48 @@ const UI_TEXT = {
       'Usage取得と実行制御の対応は別管理です。司令塔・独立 Native Chat の直接停止は Orca 公式 API 未提供のため読み取り専用です。',
     usageLabel: 'Usage取得',
     controlLabel: '実行制御',
-    auditCard: '操作履歴（機密マスク済み）',
+    auditCard: 'ログ履歴（機密マスク済み）',
     clearAudit: '消去',
-    noAudit: '操作履歴はまだありません。',
+    noAudit: 'ログはまだありません。',
+    noFilteredAudit: '該当するログはありません。',
+    filterAll: 'すべて',
+    filterHealth: '点検',
+    filterControl: '制御',
+    filterErrors: '異常',
+    lastChecked: '最終更新',
+    lastResetCheck: 'リセット点検',
+    nextResetCheck: '次回点検',
+    healthOk: '正常',
+    healthWarn: '注意',
+    healthError: '異常',
+    guardStatus: {
+      normal: '正常稼働',
+      disabled: '無効',
+      stopped_usage: '停止中 (Usage)',
+      stopped_schedule: '停止中 (時間帯)',
+      stopped_multiple: '停止中',
+      waiting_reset: 'リセット待機',
+      resuming: '再開中',
+      stale_cache: '鮮度不足',
+      legacy_conflict: '競合待機',
+      dry_run: 'Dry-Run',
+      unsupported: '未対応',
+      error: 'エラー',
+    },
+    logKindLabels: {
+      health_check: '点検',
+      system: 'システム',
+      orchestration_stop: '停止',
+      orchestration_resume: '再開',
+      hook_deny: 'ブロック',
+      hook_allow: '許可',
+      conflict_guard: '競合',
+      override: '一時解除',
+      reconcile: '再調整',
+      interrupt: '中断',
+      restore: '復帰',
+      continue: '継続',
+    },
     fresh: '新鮮',
     aging: 'やや古い',
     stale: '古い',
@@ -271,6 +350,64 @@ function freshnessLabel(state: string, L: (typeof UI_TEXT)['en'] | (typeof UI_TE
   if (state === 'aging') return L.aging;
   if (state === 'stale') return L.stale;
   return L.unknown;
+}
+
+function guardStatusBadgeInfo(
+  snap: DashboardSnapshot,
+  L: (typeof UI_TEXT)['en'] | (typeof UI_TEXT)['ja'],
+): { label: string; tone: 'success' | 'warning' | 'danger' | 'neutral' | 'accent' } {
+  if (!snap.config.enabled) {
+    return { label: L.guardStatus.disabled, tone: 'neutral' };
+  }
+  switch (snap.statusKind) {
+    case 'normal':
+      return { label: L.guardStatus.normal, tone: 'success' };
+    case 'stopped_usage':
+      return { label: L.guardStatus.stopped_usage, tone: 'warning' };
+    case 'stopped_schedule':
+      return { label: L.guardStatus.stopped_schedule, tone: 'warning' };
+    case 'stopped_multiple':
+      return { label: L.guardStatus.stopped_multiple, tone: 'warning' };
+    case 'waiting_reset':
+      return { label: L.guardStatus.waiting_reset, tone: 'warning' };
+    case 'resuming':
+      return { label: L.guardStatus.resuming, tone: 'accent' };
+    case 'stale_cache':
+      return { label: L.guardStatus.stale_cache, tone: 'warning' };
+    case 'legacy_conflict':
+      return { label: L.guardStatus.legacy_conflict, tone: 'warning' };
+    case 'dry_run':
+      return { label: L.guardStatus.dry_run, tone: 'neutral' };
+    case 'unsupported':
+      return { label: L.guardStatus.unsupported, tone: 'neutral' };
+    case 'error':
+      return { label: L.guardStatus.error, tone: 'danger' };
+  }
+}
+
+function isErrorAuditEntry(e: DashboardSnapshot['auditEntries'][number]): boolean {
+  const joined = `${e.reasonCodes.join(' ')} ${e.outcome}`.toLowerCase();
+  return (
+    joined.includes('error') ||
+    joined.includes('fail') ||
+    joined.includes('unhealthy') ||
+    joined.includes('unavailable') ||
+    joined.includes('uncertain') ||
+    joined.includes('anomaly') ||
+    joined.includes('stale')
+  );
+}
+
+function auditBadgeTone(
+  e: DashboardSnapshot['auditEntries'][number],
+): 'success' | 'warning' | 'danger' | 'neutral' | 'accent' {
+  if (isErrorAuditEntry(e)) return 'danger';
+  if (e.eventKind === 'health_check') return 'success';
+  if (e.eventKind === 'orchestration_stop' || e.eventKind === 'hook_deny' || e.eventKind === 'conflict_guard') {
+    return 'warning';
+  }
+  if (e.eventKind === 'orchestration_resume') return 'accent';
+  return 'neutral';
 }
 
 async function callWorker(name: string, input?: unknown): Promise<void> {
@@ -302,6 +439,7 @@ export function setup(ctx: PanelContext): void {
 export default function UsageGuardPanel() {
   const snap = read(dashboardAtom);
   const tab = read(activeTabAtom);
+  const auditFilter = read(auditFilterAtom);
   const errBanner = read(errorBannerAtom);
   const busy = read(busyAtom);
   const lang = pickLang(snap);
@@ -360,22 +498,52 @@ export default function UsageGuardPanel() {
     });
   };
 
+  const statusBadge = guardStatusBadgeInfo(snap, L);
+  const lastUpdatedAt = snap.health?.lastTickAt ?? snap.generatedAt;
+  const filteredAuditEntries = [...snap.auditEntries]
+    .reverse()
+    .filter((e) => {
+      if (auditFilter === 'all') return true;
+      if (auditFilter === 'errors') return isErrorAuditEntry(e);
+      if (auditFilter === 'health') {
+        return e.eventKind === 'health_check' || e.eventKind === 'system' || e.eventKind === 'reconcile';
+      }
+      return (
+        e.eventKind === 'orchestration_stop' ||
+        e.eventKind === 'orchestration_resume' ||
+        e.eventKind === 'hook_deny' ||
+        e.eventKind === 'conflict_guard' ||
+        e.eventKind === 'override'
+      );
+    })
+    .slice(0, 100);
+
   return (
     <Stack gap="sm">
-      <Row justify="between" align="center" wrap>
-        <Heading level={3}>{L.title}</Heading>
-        <Button
-          size="xs"
-          variant="outline"
-          icon="refresh"
-          disabled={busy}
-          onPress={() => void callWorker('refresh.now')}
-        >
-          {L.refresh}
-        </Button>
-      </Row>
+      <Stack gap="xs">
+        <Row justify="between" align="center" wrap>
+          <Heading level={3}>{L.title}</Heading>
+          <Button
+            size="xs"
+            variant="outline"
+            icon="refresh"
+            disabled={busy}
+            onPress={() => void callWorker('refresh.now')}
+          >
+            {L.refresh}
+          </Button>
+        </Row>
+        <Row justify="between" align="center" wrap>
+          <Badge tone={statusBadge.tone}>{statusBadge.label}</Badge>
+          <Row gap="xs" align="center">
+            <Text size="xs" muted>{L.lastChecked}</Text>
+            <RelativeTime at={lastUpdatedAt} format="short" muted />
+          </Row>
+        </Row>
+      </Stack>
 
       {errBanner ? <Callout tone="danger">{errBanner}</Callout> : null}
+      {snap.lastError ? <Callout tone="danger">{snap.lastError}</Callout> : null}
 
       <Tabs
         label={L.title}
@@ -408,17 +576,24 @@ export default function UsageGuardPanel() {
                         <Text weight="semibold" size="sm">
                           {formatProviderName(u.snapshot.provider, lang)}
                         </Text>
-                        <Badge
-                          tone={
-                            u.freshness.state === 'fresh'
-                              ? 'success'
-                              : u.freshness.state === 'stale'
-                                ? 'warning'
-                                : 'neutral'
-                          }
-                        >
-                          {freshnessLabel(u.freshness.state, L)}
-                        </Badge>
+                        <Row gap="xs" align="center">
+                          <RelativeTime
+                            at={u.snapshot.sourceUpdatedAt ?? u.snapshot.readAt}
+                            format="short"
+                            muted
+                          />
+                          <Badge
+                            tone={
+                              u.freshness.state === 'fresh'
+                                ? 'success'
+                                : u.freshness.state === 'stale'
+                                  ? 'warning'
+                                  : 'neutral'
+                            }
+                          >
+                            {freshnessLabel(u.freshness.state, L)}
+                          </Badge>
+                        </Row>
                       </Row>
                       {u.snapshot.windows.map((w) => {
                         const winLabel = formatWindowName(
@@ -442,6 +617,40 @@ export default function UsageGuardPanel() {
                     </Stack>
                   ))
                 )}
+
+                {snap.health?.lastResetCheckAt || snap.health?.nextResetCheckAt ? (
+                  <Stack gap="xs">
+                    {snap.health.lastResetCheckAt ? (
+                      <Row justify="between" align="center" wrap>
+                        <Text size="xs" muted>{L.lastResetCheck}</Text>
+                        <Row gap="xs" align="center">
+                          <RelativeTime at={snap.health.lastResetCheckAt} format="short" muted />
+                          <Badge
+                            tone={
+                              snap.health.lastResetCheckStatus === 'ok'
+                                ? 'success'
+                                : snap.health.lastResetCheckStatus === 'warning'
+                                  ? 'warning'
+                                  : 'danger'
+                            }
+                          >
+                            {snap.health.lastResetCheckStatus === 'ok'
+                              ? L.healthOk
+                              : snap.health.lastResetCheckStatus === 'warning'
+                                ? L.healthWarn
+                                : L.healthError}
+                          </Badge>
+                        </Row>
+                      </Row>
+                    ) : null}
+                    {snap.health.nextResetCheckAt ? (
+                      <Row justify="between" align="center" wrap>
+                        <Text size="xs" muted>{L.nextResetCheck}</Text>
+                        <RelativeTime at={snap.health.nextResetCheckAt} format="short" muted />
+                      </Row>
+                    ) : null}
+                  </Stack>
+                ) : null}
 
                 {unavailableUsage.length > 0 ? (
                   <Collapsible title={`${L.unavailableProviders} (${unavailableUsage.length})`}>
@@ -1047,17 +1256,44 @@ export default function UsageGuardPanel() {
                 {L.clearAudit}
               </Button>
             </Row>
+            <Row gap="xs" wrap>
+              {(
+                [
+                  ['all', L.filterAll],
+                  ['health', L.filterHealth],
+                  ['control', L.filterControl],
+                  ['errors', L.filterErrors],
+                ] as const
+              ).map(([key, label]) => (
+                <Button
+                  key={key}
+                  size="xs"
+                  variant={auditFilter === key ? 'solid' : 'outline'}
+                  tone={auditFilter === key ? 'accent' : 'neutral'}
+                  onPress={() => set(auditFilterAtom, key)}
+                >
+                  {label}
+                </Button>
+              ))}
+            </Row>
             {snap.auditEntries.length === 0 ? (
               <EmptyState title={L.noAudit} icon="file-text" />
+            ) : filteredAuditEntries.length === 0 ? (
+              <EmptyState title={L.noFilteredAudit} icon="file-text" />
             ) : (
               <Stack gap="xs">
-                {[...snap.auditEntries].reverse().slice(0, 50).map((e, idx) => (
+                {filteredAuditEntries.map((e, idx) => (
                   <Box key={`${e.timestamp}_${idx}`} border radius="sm" padding="sm">
-                    <Stack gap="none">
+                    <Stack gap="xs">
                       <Row justify="between" align="center" wrap>
-                        <Text weight="medium" size="xs">
-                          {e.eventKind}{e.dryRun ? ' [dry]' : ''} · {e.targetRef}
-                        </Text>
+                        <Row gap="xs" align="center" wrap>
+                          <Badge tone={auditBadgeTone(e)}>
+                            {L.logKindLabels[e.eventKind] ?? e.eventKind}
+                          </Badge>
+                          <Text weight="medium" size="xs">
+                            {e.targetRef}{e.dryRun ? ' [dry]' : ''}
+                          </Text>
+                        </Row>
                         <RelativeTime at={e.timestamp} format="short" muted />
                       </Row>
                       <Text size="xs" muted>{e.outcome}</Text>

@@ -38,6 +38,12 @@ import {
 import { AGENT_CAPABILITY_MATRIX } from './adapters/usage/types.ts';
 import { AuditLogger, redactSensitiveText } from './core/audit.ts';
 import { evaluateFreshness } from './core/freshness.ts';
+import {
+  createDefaultHealthMonitorState,
+  evaluatePostResetHealthChecks,
+  getNextResetHealthCheckAt,
+  hasDueResetHealthCheck,
+} from './core/health-monitor.ts';
 import { createUnknownIdentity, resolveLaunchIdentity } from './core/identity.ts';
 import { pruneExpiredOverrides } from './core/overrides.ts';
 import { evaluateTargetPolicy } from './core/policy.ts';
@@ -60,7 +66,12 @@ import type {
   UsageSnapshot,
 } from './core/types.ts';
 import { resolveLocale } from './i18n/index.ts';
-import type { DashboardSnapshot, PanelWorkerView, UsageWithFreshness } from './protocol.ts';
+import type {
+  DashboardSnapshot,
+  GuardHealthSummary,
+  PanelWorkerView,
+  UsageWithFreshness,
+} from './protocol.ts';
 import {
   buildStatusBarPayload,
   resolveStatusBarStateKind,
@@ -254,6 +265,24 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       .catch(() => {});
   }
   let audit = new AuditLogger({}, state.auditEntries);
+  const workerStartedAt = Date.now();
+  if (storageHealthy) {
+    audit.record({
+      eventKind: 'system',
+      targetRef: 'worker',
+      reasonCodes: ['worker_activated'],
+      outcome: `Usage Guard started (dryRun=${String(state.config.dryRun)}, autoResume=${String(state.config.autoResume)})`,
+      dryRun: state.config.dryRun,
+    });
+  } else {
+    audit.record({
+      eventKind: 'system',
+      targetRef: 'storage',
+      reasonCodes: ['storage_load_failed'],
+      outcome: `Storage load failed on startup (${storageLoadError ?? 'unknown'}); retrying automatically`,
+      dryRun: true,
+    });
+  }
   const orchAdapter = new OrchestrationExecutionAdapter(orchBridge, {
     dryRun: storageHealthy ? state.config.dryRun : true,
     autoResume: storageHealthy ? state.config.autoResume : false,
@@ -305,7 +334,9 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     reason: 'not_checked',
   };
   let lastUsageReadAt = 0;
+  let lastTickCompletedAt: number | null = null;
   let lastError: string | null = null;
+  let lastLoggedWorkerError: string | null = null;
   const getEffectiveError = (): string | null => storageLoadError ?? lastError;
   let lastWallClock = Date.now();
   let lastMonotonic = performance.now();
@@ -443,9 +474,29 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       .filter((ts): ts is number => ts !== null);
     const nextTransitionAt = transitions.length > 0 ? Math.min(...transitions) : null;
 
+    const monitor = state.healthMonitor ?? createDefaultHealthMonitorState();
+    const health: GuardHealthSummary = {
+      healthy:
+        storageHealthy &&
+        effectiveError === null &&
+        state.config.enabled &&
+        !state.config.dryRun &&
+        !latestLegacyConflict.active &&
+        !hasStaleCache,
+      storageHealthy,
+      startedAt: workerStartedAt,
+      lastTickAt: lastTickCompletedAt ?? state.lastReconciledAt,
+      lastUsageReadAt: lastUsageReadAt > 0 ? lastUsageReadAt : null,
+      lastResetCheckAt: monitor.lastResetCheckAt,
+      lastResetCheckStatus: monitor.lastResetCheckStatus,
+      lastResetCheckSummary: monitor.lastResetCheckSummary,
+      nextResetCheckAt: getNextResetHealthCheckAt(monitor, now),
+    };
+
     return {
       generatedAt: now,
       statusKind,
+      health,
       config: state.config,
       legacyConflict: {
         active: latestLegacyConflict.active,
@@ -653,6 +704,13 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
           storageHealthy = true;
           storageLoadError = null;
           audit = new AuditLogger({}, state.auditEntries);
+          audit.record({
+            eventKind: 'system',
+            targetRef: 'storage',
+            reasonCodes: ['storage_recovered'],
+            outcome: `Storage recovered on retry (dryRun=${String(state.config.dryRun)}, autoResume=${String(state.config.autoResume)})`,
+            dryRun: state.config.dryRun,
+          });
           orchAdapter.updateOptions({
             dryRun: state.config.dryRun,
             autoResume: state.config.autoResume,
@@ -672,10 +730,15 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       await syncSettingsFromOrca();
       latestLegacyConflict = await checkLegacySkillConflict({ now: nowWall });
 
-      // 1. Refresh usage snapshots on interval or wake
+      // 1. Refresh usage snapshots on interval, wake, or due post-reset health check
+      const dueResetCheck = hasDueResetHealthCheck(
+        state.healthMonitor ?? createDefaultHealthMonitorState(),
+        nowWall,
+      );
       if (
         forceUsageRefresh ||
         wokeFromSleep ||
+        dueResetCheck ||
         nowWall - lastUsageReadAt >= state.config.readIntervalSeconds * 1000
       ) {
         const [orcaSnaps, agySnaps, routedZai] = await Promise.all([
@@ -765,8 +828,19 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       try {
         latestWorkers = await orchBridge.listWorkers();
         lastError = null;
+        lastLoggedWorkerError = null;
       } catch (err) {
         lastError = redactSensitiveText(err instanceof Error ? err.message : 'worker_list_failed');
+        if (lastError !== lastLoggedWorkerError) {
+          lastLoggedWorkerError = lastError;
+          audit.record({
+            eventKind: 'system',
+            targetRef: 'orchestration',
+            reasonCodes: ['worker_list_failed'],
+            outcome: `Worker list failed: ${lastError}`,
+            dryRun: state.config.dryRun,
+          });
+        }
       }
 
       if (state.config.enabled && storageHealthy && lastError === null) {
@@ -841,6 +915,52 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         }
       }
 
+      // 4b. Post-reset automatic health checks (zero-token, anomaly-only notifications)
+      const freshnessByProvider = new Map(
+        latestSnapshots.map((s) => [s.provider, evaluateFreshness(s, nowWall, state.config.freshness)]),
+      );
+      const trackedHealthViews = Object.values(state.trackedOrchestration).map((rec) => {
+        const id = inferOrchestrationWorkerIdentity(rec.agent, rec.model, claudeRoutedToZai);
+        return {
+          dispatchId: rec.dispatchId,
+          provider: id.provider,
+          stopConfirmedAt: rec.stopConfirmedAt,
+          replacementDispatchId: rec.replacementDispatchId,
+          resumeUncertain: rec.resumeUncertain,
+          resumeError: rec.resumeError,
+        };
+      });
+      const healthEval = evaluatePostResetHealthChecks({
+        prevState: state.healthMonitor ?? createDefaultHealthMonitorState(),
+        snapshots: latestSnapshots,
+        freshnessByProvider,
+        trackedWorkers: trackedHealthViews,
+        storageHealthy,
+        effectiveError: getEffectiveError(),
+        configEnabled: state.config.enabled,
+        dryRun: state.config.dryRun,
+        now: nowWall,
+      });
+      state = { ...state, healthMonitor: healthEval.nextState };
+      for (const ev of healthEval.events) {
+        audit.record({
+          eventKind: 'health_check',
+          targetRef: ev.quotaKey,
+          reasonCodes: ev.reasonCodes,
+          outcome: ev.outcome,
+          dryRun: state.config.dryRun,
+        });
+        if (ev.shouldNotify) {
+          void orca.host
+            .call('notifications.show', {
+              title: 'Usage Guard — Health Alert',
+              body: ev.outcome,
+            })
+            .catch(() => {});
+        }
+      }
+
+      lastTickCompletedAt = nowWall;
       await persistState(nowWall);
 
       // 5. Update Status Bar & push live dashboard snapshot to open panels

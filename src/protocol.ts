@@ -51,9 +51,22 @@ export interface UsageWithFreshness {
   readonly freshness: FreshnessAssessment;
 }
 
+export interface GuardHealthSummary {
+  readonly healthy: boolean;
+  readonly storageHealthy: boolean;
+  readonly startedAt: number;
+  readonly lastTickAt: number | null;
+  readonly lastUsageReadAt: number | null;
+  readonly lastResetCheckAt: number | null;
+  readonly lastResetCheckStatus: 'ok' | 'warning' | 'error' | null;
+  readonly lastResetCheckSummary: string | null;
+  readonly nextResetCheckAt: number | null;
+}
+
 export interface DashboardSnapshot {
   readonly generatedAt: number;
   readonly statusKind: StatusBarStateKind;
+  readonly health: GuardHealthSummary;
   readonly config: PersistedUserConfig;
   readonly legacyConflict: LegacyComparisonSummary;
   readonly usage: readonly UsageWithFreshness[];
