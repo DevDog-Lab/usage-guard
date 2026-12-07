@@ -238,8 +238,16 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
 
   const loadedStore = await store.loadWithStatus();
   let state: PersistedGuardState = loadedStore.state;
-  const storageHealthy = loadedStore.healthy;
-  const audit = new AuditLogger({}, state.auditEntries);
+  let storageHealthy = loadedStore.healthy;
+  let storageLoadError: string | null = storageHealthy
+    ? null
+    : redactSensitiveText(loadedStore.error ?? 'storage_corrupt_fail_safe');
+  if (!storageHealthy) {
+    orca.log(
+      `Storage load failed on activate (${storageLoadError}); holding in fail-safe dry-run and retrying on subsequent ticks.`,
+    );
+  }
+  let audit = new AuditLogger({}, state.auditEntries);
   const orchAdapter = new OrchestrationExecutionAdapter(orchBridge, {
     dryRun: storageHealthy ? state.config.dryRun : true,
     autoResume: storageHealthy ? state.config.autoResume : false,
@@ -291,9 +299,8 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     reason: 'not_checked',
   };
   let lastUsageReadAt = 0;
-  let lastError: string | null = storageHealthy
-    ? null
-    : redactSensitiveText(loadedStore.error ?? 'storage_corrupt_fail_safe');
+  let lastError: string | null = null;
+  const getEffectiveError = (): string | null => storageLoadError ?? lastError;
   let lastWallClock = Date.now();
   let lastMonotonic = performance.now();
   let tickInFlight = false;
@@ -369,7 +376,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
 
     const workerViews: PanelWorkerView[] = relevantWorkers.map((w) => {
       const tracked = state.trackedOrchestration[w.dispatchId];
-      const identity = inferOrchestrationWorkerIdentity(w.agent, w.model);
+      const identity = inferOrchestrationWorkerIdentity(w.agent, w.model, claudeRoutedToZai);
       const policy = evaluateProviderPolicy(identity.provider, identity.harness, w.dispatchId, identity, now);
       const isWorker = w.role === 'worker';
       return {
@@ -409,11 +416,12 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       (t) => t.replacementDispatchId !== null,
     );
 
+    const effectiveError = getEffectiveError();
     const statusKind: StatusBarStateKind = resolveStatusBarStateKind({
       dryRun: state.config.dryRun,
       legacySkillActive: latestLegacyConflict.active,
       hasStaleCache,
-      hasError: lastError !== null,
+      hasError: effectiveError !== null,
       isResuming,
       waitingReset: hasTrackedPending,
       activeStopCodes: allActiveStopCodes,
@@ -450,7 +458,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       nextTransitionAt,
       supportMatrix: AGENT_CAPABILITY_MATRIX,
       auditEntries: audit.list(),
-      lastError,
+      lastError: effectiveError,
     };
   }
 
@@ -630,6 +638,23 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
           outcome: 'reconciling_after_wake',
           dryRun: state.config.dryRun,
         });
+      }
+
+      if (!storageHealthy) {
+        const retried = await store.loadWithStatus();
+        if (retried.healthy) {
+          state = retried.state;
+          storageHealthy = true;
+          storageLoadError = null;
+          audit = new AuditLogger({}, state.auditEntries);
+          orchAdapter.updateOptions({
+            dryRun: state.config.dryRun,
+            autoResume: state.config.autoResume,
+          });
+          orca.log('Storage recovered on retry; restored persisted Usage Guard state.');
+        } else {
+          storageLoadError = redactSensitiveText(retried.error ?? 'storage_corrupt_fail_safe');
+        }
       }
 
       await syncSettingsFromOrca();
@@ -835,7 +860,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         usageSummary: summarizeSnapshots(latestSnapshots),
         nextResetLabel: formatShortTime(earliestReset, 'Asia/Tokyo'),
         nextTransitionLabel: formatShortTime(dashboard.nextTransitionAt, 'Asia/Tokyo'),
-        errorDetail: lastError,
+        errorDetail: getEffectiveError(),
       });
 
       await orca.host.call('statusBar.update', statusPayload).catch(() => {});
