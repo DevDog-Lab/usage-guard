@@ -83,19 +83,26 @@ export function hasDueResetHealthCheck(
   return false;
 }
 
+export function getNextResetHealthCheckTarget(
+  monitorState: PersistedHealthMonitorState,
+  now: number,
+): { readonly at: number; readonly provider: string; readonly quotaKey: string } | null {
+  let earliest: { readonly at: number; readonly provider: string; readonly quotaKey: string } | null = null;
+  for (const target of Object.values(monitorState.resetTargets)) {
+    if (target.checkedAt !== null) continue;
+    const dueAt = target.resetsAt + RESET_CHECK_DELAY_MS;
+    if (dueAt >= now && (earliest === null || dueAt < earliest.at)) {
+      earliest = { at: dueAt, provider: target.provider, quotaKey: target.quotaKey };
+    }
+  }
+  return earliest;
+}
+
 export function getNextResetHealthCheckAt(
   monitorState: PersistedHealthMonitorState,
   now: number,
 ): number | null {
-  let earliest: number | null = null;
-  for (const target of Object.values(monitorState.resetTargets)) {
-    if (target.checkedAt !== null) continue;
-    const dueAt = target.resetsAt + RESET_CHECK_DELAY_MS;
-    if (dueAt >= now && (earliest === null || dueAt < earliest)) {
-      earliest = dueAt;
-    }
-  }
-  return earliest;
+  return getNextResetHealthCheckTarget(monitorState, now)?.at ?? null;
 }
 
 export function evaluatePostResetHealthChecks(

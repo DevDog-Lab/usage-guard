@@ -24,7 +24,6 @@ import {
   plugin,
   Progress,
   read,
-  RelativeTime,
   Row,
   Select,
   Separator,
@@ -161,9 +160,10 @@ const UI_TEXT = {
     filterHealth: 'Health',
     filterControl: 'Control',
     filterErrors: 'Errors',
-    lastChecked: 'Updated',
-    lastResetCheck: 'Reset Check',
-    nextResetCheck: 'Next Check',
+    lastChecked: 'Last Updated:',
+    lastResetCheck: 'Last Reset Check:',
+    nextResetCheck: 'Next Reset Check:',
+    notRunYet: 'Waiting for next reset',
     healthOk: 'OK',
     healthWarn: 'Warn',
     healthError: 'Error',
@@ -290,9 +290,10 @@ const UI_TEXT = {
     filterHealth: '点検',
     filterControl: '制御',
     filterErrors: '異常',
-    lastChecked: '最終更新',
-    lastResetCheck: 'リセット点検',
-    nextResetCheck: '次回点検',
+    lastChecked: '最終更新日時：',
+    lastResetCheck: '最終点検日時：',
+    nextResetCheck: '次回点検予定：',
+    notRunYet: 'リセット待ち',
     healthOk: '正常',
     healthWarn: '注意',
     healthError: '異常',
@@ -343,6 +344,21 @@ function pickLang(snap: DashboardSnapshot | null): 'en' | 'ja' {
   const override = snap?.config.locale;
   if (override === 'en' || override === 'ja') return override;
   return env.locale.toLowerCase().startsWith('ja') ? 'ja' : 'en';
+}
+
+function formatDateTime(epochMs: number | null): string {
+  if (epochMs === null || !Number.isFinite(epochMs)) return '—';
+  try {
+    return new Intl.DateTimeFormat('ja-JP', {
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hourCycle: 'h23',
+    }).format(new Date(epochMs));
+  } catch {
+    return '—';
+  }
 }
 
 function freshnessLabel(state: string, L: (typeof UI_TEXT)['en'] | (typeof UI_TEXT)['ja']): string {
@@ -535,10 +551,9 @@ export default function UsageGuardPanel() {
         </Row>
         <Row justify="between" align="center" wrap>
           <Badge tone={statusBadge.tone}>{statusBadge.label}</Badge>
-          <Row gap="xs" align="center">
-            <Text size="xs" muted>{L.lastChecked}</Text>
-            <RelativeTime at={lastUpdatedAt} format="short" muted />
-          </Row>
+          <Text size="xs" muted>
+            {L.lastChecked}{formatDateTime(lastUpdatedAt)}
+          </Text>
         </Row>
       </Stack>
 
@@ -576,24 +591,17 @@ export default function UsageGuardPanel() {
                         <Text weight="semibold" size="sm">
                           {formatProviderName(u.snapshot.provider, lang)}
                         </Text>
-                        <Row gap="xs" align="center">
-                          <RelativeTime
-                            at={u.snapshot.sourceUpdatedAt ?? u.snapshot.readAt}
-                            format="short"
-                            muted
-                          />
-                          <Badge
-                            tone={
-                              u.freshness.state === 'fresh'
-                                ? 'success'
-                                : u.freshness.state === 'stale'
-                                  ? 'warning'
-                                  : 'neutral'
-                            }
-                          >
-                            {freshnessLabel(u.freshness.state, L)}
-                          </Badge>
-                        </Row>
+                        <Badge
+                          tone={
+                            u.freshness.state === 'fresh'
+                              ? 'success'
+                              : u.freshness.state === 'stale'
+                                ? 'warning'
+                                : 'neutral'
+                          }
+                        >
+                          {freshnessLabel(u.freshness.state, L)}
+                        </Badge>
                       </Row>
                       {u.snapshot.windows.map((w) => {
                         const winLabel = formatWindowName(
@@ -620,34 +628,39 @@ export default function UsageGuardPanel() {
 
                 {snap.health?.lastResetCheckAt || snap.health?.nextResetCheckAt ? (
                   <Stack gap="xs">
-                    {snap.health.lastResetCheckAt ? (
-                      <Row justify="between" align="center" wrap>
-                        <Text size="xs" muted>{L.lastResetCheck}</Text>
-                        <Row gap="xs" align="center">
-                          <RelativeTime at={snap.health.lastResetCheckAt} format="short" muted />
-                          <Badge
-                            tone={
-                              snap.health.lastResetCheckStatus === 'ok'
-                                ? 'success'
-                                : snap.health.lastResetCheckStatus === 'warning'
-                                  ? 'warning'
-                                  : 'danger'
-                            }
-                          >
-                            {snap.health.lastResetCheckStatus === 'ok'
-                              ? L.healthOk
+                    <Row justify="between" align="center" wrap>
+                      <Text size="xs" muted>
+                        {L.lastResetCheck}
+                        {snap.health.lastResetCheckAt
+                          ? formatDateTime(snap.health.lastResetCheckAt)
+                          : L.notRunYet}
+                      </Text>
+                      {snap.health.lastResetCheckAt ? (
+                        <Badge
+                          tone={
+                            snap.health.lastResetCheckStatus === 'ok'
+                              ? 'success'
                               : snap.health.lastResetCheckStatus === 'warning'
-                                ? L.healthWarn
-                                : L.healthError}
-                          </Badge>
-                        </Row>
-                      </Row>
-                    ) : null}
+                                ? 'warning'
+                                : 'danger'
+                          }
+                        >
+                          {snap.health.lastResetCheckStatus === 'ok'
+                            ? L.healthOk
+                            : snap.health.lastResetCheckStatus === 'warning'
+                              ? L.healthWarn
+                              : L.healthError}
+                        </Badge>
+                      ) : null}
+                    </Row>
                     {snap.health.nextResetCheckAt ? (
-                      <Row justify="between" align="center" wrap>
-                        <Text size="xs" muted>{L.nextResetCheck}</Text>
-                        <RelativeTime at={snap.health.nextResetCheckAt} format="short" muted />
-                      </Row>
+                      <Text size="xs" muted>
+                        {L.nextResetCheck}
+                        {formatDateTime(snap.health.nextResetCheckAt)}
+                        {snap.health.nextResetCheckProvider
+                          ? ` (${formatProviderName(snap.health.nextResetCheckProvider, lang)})`
+                          : ''}
+                      </Text>
                     ) : null}
                   </Stack>
                 ) : null}
@@ -1294,7 +1307,7 @@ export default function UsageGuardPanel() {
                             {e.targetRef}{e.dryRun ? ' [dry]' : ''}
                           </Text>
                         </Row>
-                        <RelativeTime at={e.timestamp} format="short" muted />
+                        <Text size="xs" muted>{formatDateTime(e.timestamp)}</Text>
                       </Row>
                       <Text size="xs" muted>{e.outcome}</Text>
                     </Stack>

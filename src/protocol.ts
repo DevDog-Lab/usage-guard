@@ -61,6 +61,7 @@ export interface GuardHealthSummary {
   readonly lastResetCheckStatus: 'ok' | 'warning' | 'error' | null;
   readonly lastResetCheckSummary: string | null;
   readonly nextResetCheckAt: number | null;
+  readonly nextResetCheckProvider: string | null;
 }
 
 export interface DashboardSnapshot {

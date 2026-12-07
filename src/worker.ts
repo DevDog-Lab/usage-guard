@@ -41,7 +41,7 @@ import { evaluateFreshness } from './core/freshness.ts';
 import {
   createDefaultHealthMonitorState,
   evaluatePostResetHealthChecks,
-  getNextResetHealthCheckAt,
+  getNextResetHealthCheckTarget,
   hasDueResetHealthCheck,
 } from './core/health-monitor.ts';
 import { createUnknownIdentity, resolveLaunchIdentity } from './core/identity.ts';
@@ -475,6 +475,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     const nextTransitionAt = transitions.length > 0 ? Math.min(...transitions) : null;
 
     const monitor = state.healthMonitor ?? createDefaultHealthMonitorState();
+    const nextResetTarget = getNextResetHealthCheckTarget(monitor, now);
     const health: GuardHealthSummary = {
       healthy:
         storageHealthy &&
@@ -490,7 +491,8 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       lastResetCheckAt: monitor.lastResetCheckAt,
       lastResetCheckStatus: monitor.lastResetCheckStatus,
       lastResetCheckSummary: monitor.lastResetCheckSummary,
-      nextResetCheckAt: getNextResetHealthCheckAt(monitor, now),
+      nextResetCheckAt: nextResetTarget?.at ?? null,
+      nextResetCheckProvider: nextResetTarget?.provider ?? null,
     };
 
     return {
