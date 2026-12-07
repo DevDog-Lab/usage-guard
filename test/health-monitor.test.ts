@@ -176,6 +176,7 @@ test('hydratePersistedState safely restores healthMonitor and defaults when abse
           quotaKey: 'zai-glm:default:session',
           provider: 'zai-glm',
           resetsAt: 1_700_005_000_000,
+          peakUsedPercent: 100,
           checkedAt: null,
         },
       },
@@ -190,4 +191,91 @@ test('hydratePersistedState safely restores healthMonitor and defaults when abse
     hydrated.healthMonitor?.resetTargets['zai-glm:default:session']?.resetsAt,
     1_700_005_000_000,
   );
+  assert.equal(
+    hydrated.healthMonitor?.resetTargets['zai-glm:default:session']?.peakUsedPercent,
+    100,
+  );
+});
+
+test('emits coordinator wake requests after reset when peak hit >= threshold and untracked idle workers exist', () => {
+  const t0 = 1_700_000_000_000;
+  const resetAt = t0 + 300_000;
+  const thresholds = new Map([['zai-glm:default:session', 85]]);
+
+  // Window reaches 100%
+  const r1 = evaluatePostResetHealthChecks({
+    prevState: createDefaultHealthMonitorState(),
+    snapshots: [makeSnapshot('zai-glm', 'zai-glm:default:session', 100, resetAt, t0)],
+    freshnessByProvider: new Map([['zai-glm', FRESH]]),
+    trackedWorkers: [],
+    thresholdByQuotaKey: thresholds,
+    storageHealthy: true,
+    effectiveError: null,
+    configEnabled: true,
+    dryRun: false,
+    now: t0,
+  });
+
+  // Reset + 1m: 2 untracked idle zai-glm workers in run_A, 1 codex worker in run_B
+  const tAfter = resetAt + RESET_CHECK_DELAY_MS;
+  const r2 = evaluatePostResetHealthChecks({
+    prevState: r1.nextState,
+    snapshots: [makeSnapshot('zai-glm', 'zai-glm:default:session', 1, tAfter + 18_000_000, tAfter)],
+    freshnessByProvider: new Map([['zai-glm', FRESH]]),
+    trackedWorkers: [],
+    untrackedIdleWorkers: [
+      { dispatchId: 'ctx_1', runId: 'run_A', worktreeId: 'wt_1', taskId: 't1', provider: 'zai-glm' },
+      { dispatchId: 'ctx_2', runId: 'run_A', worktreeId: 'wt_1', taskId: 't2', provider: 'zai-glm' },
+      { dispatchId: 'ctx_3', runId: 'run_B', worktreeId: 'wt_2', taskId: 't3', provider: 'codex' },
+    ],
+    thresholdByQuotaKey: thresholds,
+    storageHealthy: true,
+    effectiveError: null,
+    configEnabled: true,
+    dryRun: false,
+    now: tAfter,
+  });
+
+  assert.equal(r2.coordinatorWakeRequests.length, 1);
+  assert.equal(r2.coordinatorWakeRequests[0]?.runId, 'run_A');
+  assert.deepEqual(r2.coordinatorWakeRequests[0]?.dispatchIds, ['ctx_1', 'ctx_2']);
+  assert.equal(r2.coordinatorWakeRequests[0]?.peakUsedPercent, 100);
+});
+
+test('does not wake coordinators after reset when peak stayed below threshold', () => {
+  const t0 = 1_700_000_000_000;
+  const resetAt = t0 + 300_000;
+  const thresholds = new Map([['zai-glm:default:session', 85]]);
+
+  const r1 = evaluatePostResetHealthChecks({
+    prevState: createDefaultHealthMonitorState(),
+    snapshots: [makeSnapshot('zai-glm', 'zai-glm:default:session', 30, resetAt, t0)],
+    freshnessByProvider: new Map([['zai-glm', FRESH]]),
+    trackedWorkers: [],
+    thresholdByQuotaKey: thresholds,
+    storageHealthy: true,
+    effectiveError: null,
+    configEnabled: true,
+    dryRun: false,
+    now: t0,
+  });
+
+  const tAfter = resetAt + RESET_CHECK_DELAY_MS;
+  const r2 = evaluatePostResetHealthChecks({
+    prevState: r1.nextState,
+    snapshots: [makeSnapshot('zai-glm', 'zai-glm:default:session', 0, tAfter + 18_000_000, tAfter)],
+    freshnessByProvider: new Map([['zai-glm', FRESH]]),
+    trackedWorkers: [],
+    untrackedIdleWorkers: [
+      { dispatchId: 'ctx_1', runId: 'run_A', worktreeId: 'wt_1', taskId: 't1', provider: 'zai-glm' },
+    ],
+    thresholdByQuotaKey: thresholds,
+    storageHealthy: true,
+    effectiveError: null,
+    configEnabled: true,
+    dryRun: false,
+    now: tAfter,
+  });
+
+  assert.equal(r2.coordinatorWakeRequests.length, 0);
 });

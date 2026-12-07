@@ -932,11 +932,36 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
           resumeError: rec.resumeError,
         };
       });
+      const allowlistForWake = state.config.allowedRunIds ?? [];
+      const untrackedIdleWorkers = latestWorkers
+        .filter(
+          (w) =>
+            w.role === 'worker' &&
+            w.outcome === 'in_progress' &&
+            w.activity === 'done' &&
+            state.trackedOrchestration[w.dispatchId] === undefined &&
+            (allowlistForWake.length === 0 || allowlistForWake.includes(w.runId)),
+        )
+        .map((w) => {
+          const id = inferOrchestrationWorkerIdentity(w.agent, w.model, claudeRoutedToZai);
+          return {
+            dispatchId: w.dispatchId,
+            runId: w.runId,
+            worktreeId: w.worktreeId,
+            taskId: w.taskId,
+            provider: id.provider,
+          };
+        });
+      const thresholdByQuotaKey = new Map(
+        state.config.quotaRules.map((r) => [r.quotaKey, r.stopThresholdPercent]),
+      );
       const healthEval = evaluatePostResetHealthChecks({
         prevState: state.healthMonitor ?? createDefaultHealthMonitorState(),
         snapshots: latestSnapshots,
         freshnessByProvider,
         trackedWorkers: trackedHealthViews,
+        untrackedIdleWorkers,
+        thresholdByQuotaKey,
         storageHealthy,
         effectiveError: getEffectiveError(),
         configEnabled: state.config.enabled,
@@ -959,6 +984,33 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
               body: ev.outcome,
             })
             .catch(() => {});
+        }
+      }
+      if (!latestLegacyConflict.active && state.config.autoResume) {
+        for (const req of healthEval.coordinatorWakeRequests) {
+          const woke = await orchBridge.wakeRunCoordinator(
+            req.runId,
+            `Usage Guard: ${req.provider} 5h枠リセット完了 — 停止中Worker確認`,
+            `${req.provider} の5時間枠（前回ピーク ${Math.round(req.peakUsedPercent)}%）がリセットされました。未追跡のまま in_progress (done) になっている Worker (${req.dispatchIds.join(', ')}) を確認し、429等で中断していたものがあれば再開してください（意図的に待機させているものはそのままにしてください）。`,
+            req.worktreeId,
+          );
+          audit.record({
+            eventKind: 'orchestration_resume',
+            targetRef: req.runId,
+            reasonCodes: [woke ? 'post_reset_untracked_wake' : 'post_reset_untracked_wake_failed'],
+            outcome: woke
+              ? `Woke coordinator for ${req.runId} to inspect untracked idle workers: ${req.dispatchIds.join(', ')}`
+              : `Failed to wake coordinator for ${req.runId} (untracked idle workers: ${req.dispatchIds.join(', ')})`,
+            dryRun: state.config.dryRun,
+          });
+          if (!woke) {
+            void orca.host
+              .call('notifications.show', {
+                title: 'Usage Guard — Coordinator Wake Failed',
+                body: `Could not wake ${req.runId} after ${req.provider} reset for idle workers: ${req.dispatchIds.join(', ')}`,
+              })
+              .catch(() => {});
+          }
         }
       }
 

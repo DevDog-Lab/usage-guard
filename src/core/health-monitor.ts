@@ -16,7 +16,25 @@ export interface ResetCheckTarget {
   readonly quotaKey: string;
   readonly provider: string;
   readonly resetsAt: number;
+  readonly peakUsedPercent: number;
   readonly checkedAt: number | null;
+}
+
+export interface UntrackedIdleWorkerView {
+  readonly dispatchId: string;
+  readonly runId: string;
+  readonly worktreeId: string | null;
+  readonly taskId: string | null;
+  readonly provider: string;
+}
+
+export interface CoordinatorWakeRequest {
+  readonly runId: string;
+  readonly worktreeId: string | null;
+  readonly provider: string;
+  readonly quotaKey: string;
+  readonly peakUsedPercent: number;
+  readonly dispatchIds: readonly string[];
 }
 
 export interface PersistedHealthMonitorState {
@@ -50,6 +68,8 @@ export interface EvaluatePostResetHealthInput {
   readonly snapshots: readonly UsageSnapshot[];
   readonly freshnessByProvider: ReadonlyMap<string, FreshnessAssessment>;
   readonly trackedWorkers: readonly TrackedWorkerHealthView[];
+  readonly untrackedIdleWorkers?: readonly UntrackedIdleWorkerView[];
+  readonly thresholdByQuotaKey?: ReadonlyMap<string, number>;
   readonly storageHealthy: boolean;
   readonly effectiveError: string | null;
   readonly configEnabled: boolean;
@@ -60,6 +80,7 @@ export interface EvaluatePostResetHealthInput {
 export interface EvaluatePostResetHealthResult {
   readonly nextState: PersistedHealthMonitorState;
   readonly events: readonly PostResetHealthCheckEvent[];
+  readonly coordinatorWakeRequests: readonly CoordinatorWakeRequest[];
 }
 
 export function createDefaultHealthMonitorState(): PersistedHealthMonitorState {
@@ -113,6 +134,8 @@ export function evaluatePostResetHealthChecks(
     snapshots,
     freshnessByProvider,
     trackedWorkers,
+    untrackedIdleWorkers = [],
+    thresholdByQuotaKey,
     storageHealthy,
     effectiveError,
     configEnabled,
@@ -122,6 +145,7 @@ export function evaluatePostResetHealthChecks(
 
   const nextTargets: Record<string, ResetCheckTarget> = { ...prevState.resetTargets };
   const events: PostResetHealthCheckEvent[] = [];
+  const coordinatorWakeRequests: CoordinatorWakeRequest[] = [];
 
   let lastResetCheckAt = prevState.lastResetCheckAt;
   let lastResetCheckStatus = prevState.lastResetCheckStatus;
@@ -199,6 +223,36 @@ export function evaluatePostResetHealthChecks(
     lastResetCheckAt = now;
     lastResetCheckStatus = severity;
     lastResetCheckSummary = outcome;
+
+    // If this window reached its threshold (or 100%) and there are untracked idle workers
+    // (e.g. stopped by 429 before Usage Guard tracked them), request a coordinator wake per Run
+    // so the coordinator can safely resume 429-interrupted workers without overriding intentional pauses.
+    const threshold = thresholdByQuotaKey?.get(quotaKey) ?? 85;
+    if (
+      severity === 'ok' &&
+      configEnabled &&
+      !dryRun &&
+      target.peakUsedPercent >= threshold
+    ) {
+      const byRun = new Map<string, { worktreeId: string | null; dispatchIds: string[] }>();
+      for (const w of untrackedIdleWorkers) {
+        if (w.provider !== target.provider) continue;
+        const entry = byRun.get(w.runId) ?? { worktreeId: w.worktreeId, dispatchIds: [] };
+        if (!entry.worktreeId && w.worktreeId) entry.worktreeId = w.worktreeId;
+        entry.dispatchIds.push(w.dispatchId);
+        byRun.set(w.runId, entry);
+      }
+      for (const [runId, info] of byRun) {
+        coordinatorWakeRequests.push({
+          runId,
+          worktreeId: info.worktreeId,
+          provider: target.provider,
+          quotaKey,
+          peakUsedPercent: target.peakUsedPercent,
+          dispatchIds: info.dispatchIds,
+        });
+      }
+    }
   }
 
   // 2. Register or refresh upcoming 5-hour / session reset targets from current snapshots
@@ -210,13 +264,21 @@ export function evaluatePostResetHealthChecks(
       if (win.resetsAt === null || !Number.isFinite(win.resetsAt)) continue;
       if (win.resetsAt <= now) continue;
 
+      const observedPct =
+        win.usedPercent !== null && Number.isFinite(win.usedPercent) ? win.usedPercent : 0;
       const existing = nextTargets[win.quotaKey];
       if (!existing || existing.resetsAt !== win.resetsAt) {
         nextTargets[win.quotaKey] = {
           quotaKey: win.quotaKey,
           provider: snap.provider,
           resetsAt: win.resetsAt,
+          peakUsedPercent: observedPct,
           checkedAt: null,
+        };
+      } else if (observedPct > existing.peakUsedPercent) {
+        nextTargets[win.quotaKey] = {
+          ...existing,
+          peakUsedPercent: observedPct,
         };
       }
     }
@@ -230,5 +292,6 @@ export function evaluatePostResetHealthChecks(
       lastResetCheckSummary,
     },
     events,
+    coordinatorWakeRequests,
   };
 }

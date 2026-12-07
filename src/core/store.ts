@@ -267,6 +267,10 @@ function hydrateHealthMonitorState(raw: unknown): PersistedHealthMonitorState {
           quotaKey: value['quotaKey'],
           provider: value['provider'],
           resetsAt: value['resetsAt'],
+          peakUsedPercent:
+            typeof value['peakUsedPercent'] === 'number' && Number.isFinite(value['peakUsedPercent'])
+              ? value['peakUsedPercent']
+              : 0,
           checkedAt:
             typeof value['checkedAt'] === 'number' && Number.isFinite(value['checkedAt'])
               ? value['checkedAt']
