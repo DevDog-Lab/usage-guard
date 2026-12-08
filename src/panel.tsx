@@ -419,26 +419,80 @@ function sortUsageWindows<T extends { readonly windowKind: string; readonly quot
   });
 }
 
-function windowPeriodBadge(
-  quotaKey: string,
+function windowPeriodLabel(
   windowKind: string,
   lang: 'en' | 'ja',
 ): { label: string; tone: 'accent' | 'warning' | 'neutral' } {
-  const k = quotaKey.toLowerCase();
-  const agPrefix = k.includes(':gemini-') ? 'G ' : k.includes(':3p-') ? '3P ' : '';
   if (windowKind === 'session') {
-    return { label: `${agPrefix}5h`, tone: 'accent' };
+    return { label: '5h', tone: 'accent' };
   }
   if (windowKind === 'weekly') {
-    return { label: `${agPrefix}${lang === 'ja' ? '週' : 'Wk'}`, tone: 'warning' };
+    return { label: lang === 'ja' ? '週' : 'Wk', tone: 'warning' };
   }
   if (windowKind === 'monthly') {
-    return { label: `${agPrefix}${lang === 'ja' ? '月' : 'Mo'}`, tone: 'neutral' };
+    return { label: lang === 'ja' ? '月' : 'Mo', tone: 'neutral' };
   }
   if (windowKind === 'daily') {
-    return { label: `${agPrefix}${lang === 'ja' ? '日' : 'Day'}`, tone: 'neutral' };
+    return { label: lang === 'ja' ? '日' : 'Day', tone: 'neutral' };
   }
-  return { label: `${agPrefix}${lang === 'ja' ? '他' : 'Other'}`, tone: 'neutral' };
+  return { label: lang === 'ja' ? '他' : 'Other', tone: 'neutral' };
+}
+
+interface UsageDisplayGroup {
+  readonly key: string;
+  readonly label: string;
+  readonly freshnessState: string;
+  readonly windows: DashboardSnapshot['usage'][number]['snapshot']['windows'];
+}
+
+function buildUsageDisplayGroups(
+  activeUsage: readonly DashboardSnapshot['usage'][number][],
+  lang: 'en' | 'ja',
+): readonly UsageDisplayGroup[] {
+  const groups: UsageDisplayGroup[] = [];
+  for (const u of activeUsage) {
+    if (u.snapshot.provider === 'antigravity') {
+      const geminiWins = u.snapshot.windows.filter((w) => w.quotaKey.toLowerCase().includes(':gemini-'));
+      const thirdPartyWins = u.snapshot.windows.filter((w) => w.quotaKey.toLowerCase().includes(':3p-'));
+      const otherWins = u.snapshot.windows.filter(
+        (w) =>
+          !w.quotaKey.toLowerCase().includes(':gemini-') &&
+          !w.quotaKey.toLowerCase().includes(':3p-'),
+      );
+      if (geminiWins.length > 0) {
+        groups.push({
+          key: `${u.snapshot.source}:antigravity:gemini`,
+          label: lang === 'ja' ? 'Antigravity（Gemini）' : 'Antigravity (Gemini)',
+          freshnessState: u.freshness.state,
+          windows: geminiWins,
+        });
+      }
+      if (thirdPartyWins.length > 0) {
+        groups.push({
+          key: `${u.snapshot.source}:antigravity:3p`,
+          label: lang === 'ja' ? 'Antigravity（3P）' : 'Antigravity (3P)',
+          freshnessState: u.freshness.state,
+          windows: thirdPartyWins,
+        });
+      }
+      if (otherWins.length > 0) {
+        groups.push({
+          key: `${u.snapshot.source}:antigravity:other`,
+          label: formatProviderName('antigravity', lang),
+          freshnessState: u.freshness.state,
+          windows: otherWins,
+        });
+      }
+      continue;
+    }
+    groups.push({
+      key: `${u.snapshot.source}:${u.snapshot.provider}`,
+      label: formatProviderName(u.snapshot.provider, lang),
+      freshnessState: u.freshness.state,
+      windows: u.snapshot.windows,
+    });
+  }
+  return groups;
 }
 
 function freshnessLabel(state: string, L: (typeof UI_TEXT)['en'] | (typeof UI_TEXT)['ja']): string {
@@ -665,25 +719,25 @@ export default function UsageGuardPanel() {
                 {activeUsage.length === 0 ? (
                   <Text muted size="sm">{L.noActiveUsage}</Text>
                 ) : (
-                  activeUsage.map((u) => (
-                    <Stack key={`${u.snapshot.source}:${u.snapshot.provider}`} gap="xs">
+                  buildUsageDisplayGroups(activeUsage, lang).map((group) => (
+                    <Stack key={group.key} gap="xs">
                       <Row justify="between" align="center" wrap>
                         <Text weight="semibold" size="sm">
-                          {formatProviderName(u.snapshot.provider, lang)}
+                          {group.label}
                         </Text>
                         <Badge
                           tone={
-                            u.freshness.state === 'fresh'
+                            group.freshnessState === 'fresh'
                               ? 'success'
-                              : u.freshness.state === 'stale'
+                              : group.freshnessState === 'stale'
                                 ? 'warning'
                                 : 'neutral'
                           }
                         >
-                          {freshnessLabel(u.freshness.state, L)}
+                          {freshnessLabel(group.freshnessState, L)}
                         </Badge>
                       </Row>
-                      {sortUsageWindows(u.snapshot.windows).map((w) => {
+                      {sortUsageWindows(group.windows).map((w) => {
                         const winLabel = formatWindowName(
                           w.quotaKey,
                           w.windowKind,
@@ -691,15 +745,18 @@ export default function UsageGuardPanel() {
                           lang,
                         );
                         const pctText = w.usedPercent !== null ? `${Math.round(w.usedPercent)}%` : '—';
-                        const period = windowPeriodBadge(w.quotaKey, w.windowKind, lang);
-                        const pctTone = w.windowKind === 'session' ? 'accent' : w.windowKind === 'weekly' ? 'warning' : 'neutral';
+                        const period = windowPeriodLabel(w.windowKind, lang);
                         return (
                           <Row key={w.quotaKey} gap="xs" align="center" wrap={false}>
-                            <Badge tone={period.tone}>{period.label}</Badge>
+                            <Box width={24}>
+                              <Text size="xs" weight="medium" tone={period.tone}>{period.label}</Text>
+                            </Box>
                             <Box grow>
                               <Progress label={winLabel} labelHidden value={w.usedPercent ?? 0} />
                             </Box>
-                            <Text size="xs" weight="medium" tone={pctTone}>{pctText}</Text>
+                            <Box width={34}>
+                              <Text size="xs" weight="medium" tone={period.tone}>{pctText}</Text>
+                            </Box>
                           </Row>
                         );
                       })}
