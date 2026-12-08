@@ -118,6 +118,9 @@ const UI_TEXT = {
     noWorkers: 'No active orchestration workers.',
     coordinatorsCard: 'Active Coordinators (Read-only)',
     workerCountLabel: 'workers',
+    coordStateWorking: 'Working',
+    coordStateIdle: 'Idle',
+    coordStateUnknown: 'Unknown',
     openWorkspace: 'Open',
     freshnessCard: 'Cache Freshness & Safety',
     staleMinutes: 'Stale After (min)',
@@ -254,6 +257,9 @@ const UI_TEXT = {
     noWorkers: '稼働中のオーケストレーション Worker はありません。',
     coordinatorsCard: '稼働中の司令塔（読み取り専用）',
     workerCountLabel: 'Worker',
+    coordStateWorking: '処理中',
+    coordStateIdle: '待機中',
+    coordStateUnknown: '未取得',
     openWorkspace: '開く',
     freshnessCard: 'キャッシュ鮮度と安全停止',
     staleMinutes: '鮮度切れ判定（分）',
@@ -732,7 +738,11 @@ export default function UsageGuardPanel() {
                               {projectLabel}
                             </Text>
                             <Badge tone={c.state === 'working' ? 'accent' : 'neutral'}>
-                              {c.state ?? 'active'}
+                              {c.state === 'working'
+                                ? L.coordStateWorking
+                                : c.state === 'done'
+                                  ? L.coordStateIdle
+                                  : L.coordStateUnknown}
                             </Badge>
                           </Row>
                           {c.threadTitle ? (
