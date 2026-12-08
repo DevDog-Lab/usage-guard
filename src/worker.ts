@@ -63,6 +63,7 @@ import {
   buildStopCoordinatorHandoff,
   classifyAntigravityModelPool,
   selectQuotaRulesForIdentity,
+  shouldNotifyCoordinatorOnStop,
   type StoppedWorkerNoticeItem,
 } from './core/stop-handoff.ts';
 import { TransientRateLimitRecoveryTracker } from './core/rate-limit-recovery.ts';
@@ -1105,6 +1106,11 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
               byRun.set(runId, entry);
             }
             for (const [runId, group] of byRun) {
+              // Only wake coordinators on quota stops (for model switching); never wake on schedule-only stops
+              // so we do not wake the coordinator during a user-configured quiet/peak stop window.
+              if (!shouldNotifyCoordinatorOnStop(group.items)) {
+                continue;
+              }
               const handoff = buildStopCoordinatorHandoff({
                 runId,
                 stoppedWorkers: group.items,

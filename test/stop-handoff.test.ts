@@ -4,6 +4,7 @@ import {
   buildStopCoordinatorHandoff,
   classifyAntigravityModelPool,
   selectQuotaRulesForIdentity,
+  shouldNotifyCoordinatorOnStop,
 } from '../src/core/stop-handoff.ts';
 import type { QuotaRule, UsageSnapshot } from '../src/core/types.ts';
 
@@ -123,4 +124,34 @@ test('buildStopCoordinatorHandoff includes quotaKey, pinpointed worker, and othe
   assert.match(handoff.body, /ctx_neon_1 \(task=task_verify_1, worktree=the-last-calc, agent=antigravity, model=gemini-4-neon\)/);
   assert.match(handoff.body, /otherWindows: .*antigravity:default:3p-5h=0%/);
   assert.match(handoff.body, /zai-glm:default:session=40%/);
+  assert.match(handoff.body, /独自の時間帯制限/);
+});
+
+test('shouldNotifyCoordinatorOnStop notifies only on quota stops and skips schedule-only stops', () => {
+  assert.equal(
+    shouldNotifyCoordinatorOnStop([
+      {
+        dispatchId: 'ctx_1',
+        taskId: 't1',
+        workspaceName: 'main',
+        agent: 'claude',
+        model: 'opus',
+        stopReasons: ['schedule:sched_weekday_peak'],
+      },
+    ]),
+    false,
+  );
+  assert.equal(
+    shouldNotifyCoordinatorOnStop([
+      {
+        dispatchId: 'ctx_2',
+        taskId: 't2',
+        workspaceName: 'main',
+        agent: 'antigravity',
+        model: 'gemini-4-neon',
+        stopReasons: ['quota:antigravity:default:gemini-5h'],
+      },
+    ]),
+    true,
+  );
 });

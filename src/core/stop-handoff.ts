@@ -92,6 +92,12 @@ function formatJstTimestamp(epochMs: number | null): string {
   }
 }
 
+export function shouldNotifyCoordinatorOnStop(
+  items: readonly StoppedWorkerNoticeItem[],
+): boolean {
+  return items.some((w) => w.stopReasons.some((r) => r.startsWith('quota:')));
+}
+
 /**
  * Builds the structured `handoff` subject & body sent to a Run's coordinator immediately
  * after Usage Guard stops one or more workers for that Run.
@@ -175,6 +181,9 @@ export function buildStopCoordinatorHandoff(input: {
   lines.push('');
   lines.push(
     '別モデル（例: Antigravity 3P / Sonnet 等）で継続する場合は、上記の停止 Worker / task を代替モデルで引き継ぎ起動してください（同タスクが稼働・完了すれば、リセット後の自動再開による重複起動は自動で抑止されます）。リセット待ちでよい場合はこのまま待機してください。',
+  );
+  lines.push(
+    '注意: 利用枠・稼働時間帯の停止/再開は Usage Guard が一元管理します。司令塔側で独自の時間帯制限や事前起動抑制ルールを勝手に作ったり記録したりしないでください。',
   );
 
   return {
