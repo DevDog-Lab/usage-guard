@@ -398,6 +398,46 @@ function formatScheduledResetLabel(
   return formatProviderName(provider, lang);
 }
 
+function sortUsageWindows<T extends { readonly windowKind: string; readonly quotaKey: string }>(
+  windows: readonly T[],
+): readonly T[] {
+  const rank = (kind: string): number => {
+    if (kind === 'session') return 0;
+    if (kind === 'daily') return 1;
+    if (kind === 'weekly') return 2;
+    if (kind === 'monthly') return 3;
+    return 4;
+  };
+  return [...windows].sort((a, b) => {
+    const diff = rank(a.windowKind) - rank(b.windowKind);
+    if (diff !== 0) return diff;
+    // Within Antigravity, put Gemini before 3P consistently
+    const aIsGemini = a.quotaKey.includes(':gemini-') ? 0 : 1;
+    const bIsGemini = b.quotaKey.includes(':gemini-') ? 0 : 1;
+    if (aIsGemini !== bIsGemini) return aIsGemini - bIsGemini;
+    return a.quotaKey.localeCompare(b.quotaKey);
+  });
+}
+
+function windowPeriodBadge(
+  windowKind: string,
+  lang: 'en' | 'ja',
+): { label: string; tone: 'accent' | 'warning' | 'neutral' } {
+  if (windowKind === 'session') {
+    return { label: '5h', tone: 'accent' };
+  }
+  if (windowKind === 'weekly') {
+    return { label: lang === 'ja' ? '週' : 'Wk', tone: 'warning' };
+  }
+  if (windowKind === 'monthly') {
+    return { label: lang === 'ja' ? '月' : 'Mo', tone: 'neutral' };
+  }
+  if (windowKind === 'daily') {
+    return { label: lang === 'ja' ? '日' : 'Day', tone: 'neutral' };
+  }
+  return { label: lang === 'ja' ? '他' : 'Other', tone: 'neutral' };
+}
+
 function freshnessLabel(state: string, L: (typeof UI_TEXT)['en'] | (typeof UI_TEXT)['ja']): string {
   if (state === 'fresh') return L.fresh;
   if (state === 'aging') return L.aging;
@@ -640,7 +680,7 @@ export default function UsageGuardPanel() {
                           {freshnessLabel(u.freshness.state, L)}
                         </Badge>
                       </Row>
-                      {u.snapshot.windows.map((w) => {
+                      {sortUsageWindows(u.snapshot.windows).map((w) => {
                         const winLabel = formatWindowName(
                           w.quotaKey,
                           w.windowKind,
@@ -648,11 +688,16 @@ export default function UsageGuardPanel() {
                           lang,
                         );
                         const pctText = w.usedPercent !== null ? `${Math.round(w.usedPercent)}%` : '—';
+                        const period = windowPeriodBadge(w.windowKind, lang);
+                        const pctTone = w.windowKind === 'session' ? 'accent' : w.windowKind === 'weekly' ? 'warning' : 'neutral';
                         return (
                           <Stack key={w.quotaKey} gap="none">
                             <Row justify="between" align="center">
-                              <Text size="xs" muted>{winLabel}</Text>
-                              <Text size="xs" weight="medium">{pctText}</Text>
+                              <Row gap="xs" align="center">
+                                <Badge tone={period.tone}>{period.label}</Badge>
+                                <Text size="xs" muted>{winLabel}</Text>
+                              </Row>
+                              <Text size="xs" weight="medium" tone={pctTone}>{pctText}</Text>
                             </Row>
                             <Progress label={winLabel} labelHidden value={w.usedPercent ?? 0} />
                           </Stack>
