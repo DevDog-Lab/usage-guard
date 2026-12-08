@@ -385,6 +385,43 @@ function formatDateTime(epochMs: number | null): string {
   }
 }
 
+function formatCountdown(
+  targetAt: number | null,
+  now: number,
+  lang: 'en' | 'ja',
+): { readonly text: string; readonly overdue: boolean } {
+  if (targetAt === null || !Number.isFinite(targetAt)) {
+    return { text: '—', overdue: false };
+  }
+  const diffMs = targetAt - now;
+  if (diffMs <= 0) {
+    const overdueMins = Math.floor(Math.abs(diffMs) / 60_000);
+    if (overdueMins < 1) {
+      return { text: lang === 'ja' ? '点検中' : 'Due', overdue: false };
+    }
+    const overText =
+      overdueMins >= 60
+        ? `${Math.floor(overdueMins / 60)}h${overdueMins % 60}m`
+        : `${overdueMins}m`;
+    return {
+      text: lang === 'ja' ? `遅延 +${overText}` : `Late +${overText}`,
+      overdue: true,
+    };
+  }
+  const totalMins = Math.ceil(diffMs / 60_000);
+  if (totalMins >= 24 * 60) {
+    const days = Math.floor(totalMins / (24 * 60));
+    const hours = Math.floor((totalMins % (24 * 60)) / 60);
+    return { text: hours > 0 ? `${days}d${hours}h` : `${days}d`, overdue: false };
+  }
+  if (totalMins >= 60) {
+    const hours = Math.floor(totalMins / 60);
+    const mins = totalMins % 60;
+    return { text: mins > 0 ? `${hours}h${mins}m` : `${hours}h`, overdue: false };
+  }
+  return { text: `${totalMins}m`, overdue: false };
+}
+
 function formatScheduledResetLabel(
   provider: string,
   quotaKey: string,
@@ -751,9 +788,10 @@ export default function UsageGuardPanel() {
                         const period = windowPeriodLabel(w.windowKind, lang);
                         const scheduledAt =
                           nextCheckByQuotaKey.get(w.quotaKey) ??
-                          (w.resetsAt !== null && w.resetsAt > snap.generatedAt
+                          (w.resetsAt !== null && w.resetsAt > 0
                             ? w.resetsAt + 60_000
                             : null);
+                        const countdown = formatCountdown(scheduledAt, snap.generatedAt, lang);
                         return (
                           <Row key={w.quotaKey} gap="xs" align="center" wrap={false}>
                             <Box width={22}>
@@ -765,8 +803,15 @@ export default function UsageGuardPanel() {
                             <Box width={32}>
                               <Text size="xs" weight="medium" tone={period.tone}>{pctText}</Text>
                             </Box>
-                            <Box width={74}>
-                              <Text size="xs" muted>{formatDateTime(scheduledAt)}</Text>
+                            <Box width={58}>
+                              <Text
+                                size="xs"
+                                tone={countdown.overdue ? 'danger' : undefined}
+                                muted={!countdown.overdue}
+                                weight={countdown.overdue ? 'semibold' : 'regular'}
+                              >
+                                {countdown.text}
+                              </Text>
                             </Box>
                           </Row>
                         );
