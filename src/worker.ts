@@ -56,6 +56,12 @@ import {
   type PersistedGuardState,
   type PersistedUserConfig,
 } from './core/store.ts';
+import {
+  buildStopCoordinatorHandoff,
+  classifyAntigravityModelPool,
+  selectQuotaRulesForIdentity,
+  type StoppedWorkerNoticeItem,
+} from './core/stop-handoff.ts';
 import { ControlTransactionRegistry } from './core/transactions.ts';
 import type {
   PolicyEvaluation,
@@ -377,9 +383,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     }
 
     const snap = latestSnapshots.find((s) => s.provider === providerId) ?? null;
-    const providerRules = state.config.quotaRules.filter(
-      (r) => r.enabled && r.quotaKey.startsWith(`${providerId}:`),
-    );
+    const providerRules = selectQuotaRulesForIdentity(state.config.quotaRules, identity);
     const latches = providerRules
       .map((r) => state.quotaLatches[r.quotaKey])
       .filter((l): l is QuotaLatchState => l !== undefined);
@@ -646,10 +650,18 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         };
       }
 
-      // Use resolved.provider (never raw harness) so Claude+Anthropic is never blocked by Z.ai quota
+      // Use resolved.provider (and pool-specific key for Antigravity Gemini vs 3P)
+      // so Claude+Anthropic is never blocked by Z.ai quota and Antigravity 3P (Sonnet) is never blocked by Gemini quota
+      const launchPolicyKey =
+        resolved.provider === 'antigravity'
+          ? (() => {
+              const pool = classifyAntigravityModelPool(resolved.model);
+              return pool === 'gemini' || pool === '3p' ? `antigravity:${pool}` : 'antigravity';
+            })()
+          : resolved.provider;
       const decision = hookGuard.onAgentLaunchBefore({
         workspaceId: typeof event['workspaceId'] === 'string' ? event['workspaceId'] : null,
-        agent: resolved.provider,
+        agent: launchPolicyKey,
       });
       if (decision.action === 'deny') {
         audit.record({
@@ -837,6 +849,28 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
           providerCfg.providerId,
           evaluateProviderPolicy(providerCfg.providerId, id.harness, providerCfg.providerId, id, nowWall),
         );
+        if (providerCfg.providerId === 'antigravity') {
+          providerPolicyCache.set(
+            'antigravity:gemini',
+            evaluateProviderPolicy(
+              'antigravity',
+              'antigravity',
+              'antigravity:gemini',
+              { ...id, model: 'gemini' },
+              nowWall,
+            ),
+          );
+          providerPolicyCache.set(
+            'antigravity:3p',
+            evaluateProviderPolicy(
+              'antigravity',
+              'antigravity',
+              'antigravity:3p',
+              { ...id, model: 'claude-sonnet' },
+              nowWall,
+            ),
+          );
+        }
       }
 
       terminalPolicyCache.clear();
@@ -1026,6 +1060,67 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
             outcome: ev.detail,
             dryRun: state.config.dryRun,
           });
+        }
+
+        // Notify each Run's coordinator via structured handoff immediately after stop_confirmed
+        // so coordinators can switch models (e.g. Antigravity Neon -> Antigravity Sonnet) if desired.
+        if (!state.config.dryRun && !latestLegacyConflict.active) {
+          const stoppedIds = orchResult.events
+            .filter((ev) => ev.kind === 'stop_confirmed')
+            .map((ev) => ev.dispatchId);
+          if (stoppedIds.length > 0) {
+            const byRun = new Map<
+              string,
+              { worktreeId: string | null; items: StoppedWorkerNoticeItem[] }
+            >();
+            for (const dispatchId of stoppedIds) {
+              const live = latestWorkers.find((w) => w.dispatchId === dispatchId);
+              const tracked = state.trackedOrchestration[dispatchId];
+              const runId = live?.runId ?? tracked?.runId ?? '';
+              if (!runId) continue;
+              const worktreeId = live?.worktreeId ?? tracked?.worktreeId ?? null;
+              const id = inferOrchestrationWorkerIdentity(
+                live?.agent ?? tracked?.agent ?? null,
+                live?.model ?? tracked?.model ?? null,
+                claudeRoutedToZai,
+              );
+              const pol = evaluateProviderPolicy(id.provider, id.harness, dispatchId, id, nowWall);
+              const entry = byRun.get(runId) ?? { worktreeId, items: [] };
+              if (!entry.worktreeId && worktreeId) entry.worktreeId = worktreeId;
+              entry.items.push({
+                dispatchId,
+                taskId: live?.taskId ?? tracked?.taskId ?? null,
+                workspaceName: live?.workspaceName ?? null,
+                agent: live?.agent ?? tracked?.agent ?? null,
+                model: live?.model ?? tracked?.model ?? null,
+                stopReasons: pol.activeStopReasons.map((r) => r.code),
+              });
+              byRun.set(runId, entry);
+            }
+            for (const [runId, group] of byRun) {
+              const handoff = buildStopCoordinatorHandoff({
+                runId,
+                stoppedWorkers: group.items,
+                snapshots: latestSnapshots,
+                quotaRules: state.config.quotaRules,
+              });
+              const notified = await orchBridge.wakeRunCoordinator(
+                runId,
+                handoff.subject,
+                handoff.body,
+                group.worktreeId,
+              );
+              audit.record({
+                eventKind: 'orchestration_stop',
+                targetRef: runId,
+                reasonCodes: [notified ? 'stop_coordinator_notified' : 'stop_coordinator_notify_failed'],
+                outcome: notified
+                  ? `Sent stop handoff to ${runId} for ${group.items.map((i) => i.dispatchId).join(', ')}`
+                  : `Failed to send stop handoff to ${runId} for ${group.items.map((i) => i.dispatchId).join(', ')}`,
+                dryRun: state.config.dryRun,
+              });
+            }
+          }
         }
       }
 
