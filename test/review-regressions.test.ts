@@ -643,11 +643,12 @@ describe('Codex Independent Review Regression Tests', () => {
     assert.equal(resCoord.nextTracked.get('ctx_old2')?.holdReason, 'coordinator_woken');
   });
 
-  it('Native Chat coordinator preservation: wakes without run-use first, falls back to auto-bind after 60s grace', async () => {
+  it('Native Chat coordinator preservation: wakes without run-use, waits 180s + working check before fallback', async () => {
     let clock = 1_800_000_000_000;
     let wakeCalls = 0;
     let bindCalls = 0;
     let startCalls = 0;
+    let coordinatorWorking = true;
     const bridge: OrchestrationCliBridge = {
       async listWorkers() {
         return [];
@@ -677,6 +678,7 @@ describe('Codex Independent Review Regression Tests', () => {
       dryRun: false,
       autoResume: true,
       nowFn: () => clock,
+      isRunCoordinatorWorking: () => coordinatorWorking,
       provisionVacantRunCaller: async () => {
         bindCalls++;
         return 'term_fallback_1';
@@ -722,8 +724,8 @@ describe('Codex Independent Review Regression Tests', () => {
     assert.equal(startCalls, 0);
     assert.equal(r1.nextTracked.get('ctx_nc_1')?.holdReason, 'coordinator_woken');
 
-    // Tick 2 (+30s): still inside 60s grace period -> does NOT steal run-use
-    clock += 30_000;
+    // Tick 2 (+90s): still inside 180s grace period -> does NOT steal run-use
+    clock += 90_000;
     const r2 = await adapter.reconcileTick({
       workers: [],
       tracked: r1.nextTracked,
@@ -735,8 +737,8 @@ describe('Codex Independent Review Regression Tests', () => {
     assert.equal(bindCalls, 0);
     assert.equal(startCalls, 0);
 
-    // Tick 3 (+65s): no coordinator response -> falls back to auto-bind + direct resume
-    clock += 35_000;
+    // Tick 3 (+190s, past 180s) BUT coordinator is still working -> STILL does NOT steal run-use!
+    clock += 100_000;
     const r3 = await adapter.reconcileTick({
       workers: [],
       tracked: r2.nextTracked,
@@ -744,9 +746,22 @@ describe('Codex Independent Review Regression Tests', () => {
       policyForTracked: () => clearPolicy,
       legacySkillActive: false,
     });
+    assert.equal(bindCalls, 0);
+    assert.equal(startCalls, 0);
+
+    // Tick 4 (+205s, coordinator idle/absent) -> falls back to auto-bind + direct resume
+    coordinatorWorking = false;
+    clock += 15_000;
+    const r4 = await adapter.reconcileTick({
+      workers: [],
+      tracked: r3.nextTracked,
+      policyForWorker: () => clearPolicy,
+      policyForTracked: () => clearPolicy,
+      legacySkillActive: false,
+    });
     assert.equal(bindCalls, 1);
     assert.equal(startCalls, 1);
-    assert.equal(r3.events.some((e) => e.kind === 'resume_requested'), true);
+    assert.equal(r4.events.some((e) => e.kind === 'resume_requested'), true);
   });
 
   it('2026-12-07 Incident Regression: transient storage failure surfaces error (never silent dry_run), recovers on retry, and attributes claude opus alias to zai-glm', async () => {

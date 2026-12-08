@@ -104,6 +104,8 @@ export interface OrchestrationCliBridge {
   }): Promise<OrchestrationStartReceipt>;
 }
 
+export const COORDINATOR_WAKE_GRACE_MS = 180_000;
+
 export interface OrchestrationAdapterOptions {
   readonly dryRun: boolean;
   readonly autoResume: boolean;
@@ -121,6 +123,11 @@ export interface OrchestrationAdapterOptions {
     runId: string,
     worktreeId: string,
   ) => Promise<string | null>;
+  /**
+   * Optional predicate returning true while the Run's Native Chat coordinator is actively
+   * working (`state === 'working'`), preventing fallback `run-use` takeover mid-turn.
+   */
+  readonly isRunCoordinatorWorking?: (runId: string) => boolean;
   /**
    * Optional self-origin transaction registry so Usage Guard's own `worker-start --retry-of`
    * is distinguished from an unauthorized Coordinator AI relaunch in `agent.launch.before`.
@@ -559,7 +566,6 @@ export class OrchestrationExecutionAdapter {
             // In Orca, Native Chat coordinators also have `coordinator_handle === null`.
             // Step 1: Try waking the Native Chat coordinator FIRST without calling `run-use`,
             // so it keeps its Run binding and continues receiving `worker_done` automatically.
-            const COORDINATOR_WAKE_GRACE_MS = 60_000;
             if (this.bridge.wakeRunCoordinator && !record.coordinatorWokenAt) {
               const woken = await this.bridge.wakeRunCoordinator(
                 record.runId,
@@ -585,10 +591,14 @@ export class OrchestrationExecutionAdapter {
               record.coordinatorWokenAt &&
               now - record.coordinatorWokenAt < COORDINATOR_WAKE_GRACE_MS
             ) {
-              // Still within 60s grace period for the woken Native Chat coordinator to start the worker
+              // Still within 180s grace period for the woken Native Chat coordinator to start the worker
               continue;
             }
-            // Step 2 (60s fallback for truly vacant/headless Runs): auto-bind monitoring terminal & resume directly
+            if (record.coordinatorWokenAt && this.options.isRunCoordinatorWorking?.(record.runId)) {
+              // Coordinator chat is actively working (processing the wake handoff); never steal run-use mid-turn
+              continue;
+            }
+            // Step 2 (180s fallback for truly vacant/headless Runs): auto-bind monitoring terminal & resume directly
             if (this.options.provisionVacantRunCaller && record.worktreeId) {
               const provisioned = await this.options.provisionVacantRunCaller(
                 record.runId,
