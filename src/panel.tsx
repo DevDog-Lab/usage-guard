@@ -169,6 +169,9 @@ const UI_TEXT = {
     lastChecked: 'Last Updated:',
     lastResetCheck: 'Last Reset Check:',
     nextResetCheck: 'Next Reset Checks',
+    resetGroup5h: '5-Hour Windows',
+    resetGroupWeekly: 'Weekly Windows',
+    resetGroupOther: 'Other Windows',
     notRunYet: 'Waiting for next reset',
     unusedReset: 'Unused (reset)',
     forceRestartBtn: 'Force Restart & Resume Projects',
@@ -308,6 +311,9 @@ const UI_TEXT = {
     lastChecked: '最終更新日時：',
     lastResetCheck: '最終点検日時：',
     nextResetCheck: '次回点検予定',
+    resetGroup5h: '5時間枠',
+    resetGroupWeekly: '1週間枠',
+    resetGroupOther: 'その他の枠',
     notRunYet: 'リセット待ち',
     unusedReset: '未使用（リセット済み）',
     forceRestartBtn: '強制リスタート＆全プロジェクト再開',
@@ -377,6 +383,19 @@ function formatDateTime(epochMs: number | null): string {
   } catch {
     return '—';
   }
+}
+
+function formatScheduledResetLabel(
+  provider: string,
+  quotaKey: string,
+  lang: 'en' | 'ja',
+): string {
+  if (provider === 'antigravity') {
+    const k = quotaKey.toLowerCase();
+    if (k.includes(':gemini-')) return 'Antigravity (Gemini)';
+    if (k.includes(':3p-')) return 'Antigravity (3P)';
+  }
+  return formatProviderName(provider, lang);
 }
 
 function freshnessLabel(state: string, L: (typeof UI_TEXT)['en'] | (typeof UI_TEXT)['ja']): string {
@@ -670,21 +689,39 @@ export default function UsageGuardPanel() {
                       </Badge>
                     ) : null}
                   </Row>
-                  {(snap.health?.scheduledResetChecks?.length ?? 0) > 0 ? (
-                    <Stack gap="none">
-                      <Text size="xs" weight="medium" muted>{L.nextResetCheck}</Text>
-                      {snap.health.scheduledResetChecks.map((item) => (
-                        <Row key={item.quotaKey} justify="between" align="center" wrap>
-                          <Text size="xs" muted>
-                            {formatProviderName(item.provider, lang)}
-                          </Text>
-                          <Text size="xs" muted>
-                            {item.nextCheckAt ? formatDateTime(item.nextCheckAt) : L.unusedReset}
-                          </Text>
-                        </Row>
-                      ))}
-                    </Stack>
-                  ) : null}
+                  {(snap.health?.scheduledResetChecks?.length ?? 0) > 0 ? (() => {
+                    const allChecks = snap.health.scheduledResetChecks;
+                    const sessionChecks = allChecks.filter((i) => i.windowKind === 'session');
+                    const weeklyChecks = allChecks.filter((i) => i.windowKind === 'weekly');
+                    const otherChecks = allChecks.filter(
+                      (i) => i.windowKind !== 'session' && i.windowKind !== 'weekly',
+                    );
+                    const groups = [
+                      { key: '5h', title: L.resetGroup5h, items: sessionChecks },
+                      { key: 'weekly', title: L.resetGroupWeekly, items: weeklyChecks },
+                      { key: 'other', title: L.resetGroupOther, items: otherChecks },
+                    ].filter((g) => g.items.length > 0);
+                    return (
+                      <Stack gap="xs">
+                        <Text size="xs" weight="medium" muted>{L.nextResetCheck}</Text>
+                        {groups.map((g) => (
+                          <Stack key={g.key} gap="none">
+                            <Text size="xs" weight="semibold" muted>{g.title}</Text>
+                            {g.items.map((item) => (
+                              <Row key={item.quotaKey} justify="between" align="center" wrap>
+                                <Text size="xs" muted>
+                                  {formatScheduledResetLabel(item.provider, item.quotaKey, lang)}
+                                </Text>
+                                <Text size="xs" muted>
+                                  {item.nextCheckAt ? formatDateTime(item.nextCheckAt) : L.unusedReset}
+                                </Text>
+                              </Row>
+                            ))}
+                          </Stack>
+                        ))}
+                      </Stack>
+                    );
+                  })() : null}
                   <Stack gap="none">
                     <Button
                       size="xs"

@@ -129,13 +129,25 @@ export function getNextResetHealthCheckAt(
 export interface ScheduledResetCheckView {
   readonly provider: string;
   readonly quotaKey: string;
+  readonly windowKind: 'session' | 'daily' | 'weekly' | 'monthly' | 'other';
   readonly nextCheckAt: number | null;
   readonly lastCheckedAt: number | null;
 }
 
+function inferWindowKindFromKey(
+  quotaKey: string,
+): 'session' | 'daily' | 'weekly' | 'monthly' | 'other' {
+  const k = quotaKey.toLowerCase();
+  if (k.includes('weekly') || k.endsWith(':week')) return 'weekly';
+  if (k.includes('monthly') || k.endsWith(':month')) return 'monthly';
+  if (k.includes('daily') || k.endsWith(':day')) return 'daily';
+  if (k.includes('session') || k.includes('5h')) return 'session';
+  return 'other';
+}
+
 /**
  * Returns the next scheduled post-reset health check for every enabled quota rule
- * (e.g. Codex, Antigravity, Z.ai GLM), preserving providers even when their current
+ * (e.g. Codex, Antigravity Gemini/3P, Z.ai GLM), preserving providers even when their current
  * window is unused (`resetsAt: null`).
  */
 export function getScheduledResetChecks(input: {
@@ -153,19 +165,19 @@ export function getScheduledResetChecks(input: {
     seen.add(quotaKey);
     const provider = quotaKey.split(':')[0] ?? quotaKey;
     const target = monitorState.resetTargets[quotaKey];
+    const snap = snapshots.find((s) => s.provider === provider && s.status === 'ok');
+    const win = snap?.windows.find((w) => w.quotaKey === quotaKey);
+    const windowKind = win?.windowKind ?? inferWindowKindFromKey(quotaKey);
     let nextCheckAt: number | null = null;
     if (target && target.checkedAt === null && target.resetsAt + RESET_CHECK_DELAY_MS >= now) {
       nextCheckAt = target.resetsAt + RESET_CHECK_DELAY_MS;
-    } else {
-      const snap = snapshots.find((s) => s.provider === provider && s.status === 'ok');
-      const win = snap?.windows.find((w) => w.quotaKey === quotaKey);
-      if (win && win.resetsAt !== null && Number.isFinite(win.resetsAt) && win.resetsAt > now) {
-        nextCheckAt = win.resetsAt + RESET_CHECK_DELAY_MS;
-      }
+    } else if (win && win.resetsAt !== null && Number.isFinite(win.resetsAt) && win.resetsAt > now) {
+      nextCheckAt = win.resetsAt + RESET_CHECK_DELAY_MS;
     }
     rows.push({
       provider,
       quotaKey,
+      windowKind,
       nextCheckAt,
       lastCheckedAt: target?.checkedAt ?? null,
     });
@@ -175,7 +187,7 @@ export function getScheduledResetChecks(input: {
     if (a.nextCheckAt !== null && b.nextCheckAt !== null) return a.nextCheckAt - b.nextCheckAt;
     if (a.nextCheckAt !== null) return -1;
     if (b.nextCheckAt !== null) return 1;
-    return a.provider.localeCompare(b.provider);
+    return a.quotaKey.localeCompare(b.quotaKey);
   });
 }
 

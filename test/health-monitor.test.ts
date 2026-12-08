@@ -309,16 +309,22 @@ test('getScheduledResetChecks returns all configured providers including unused 
     enabledQuotaKeys: [
       'codex:default:session',
       'antigravity:default:gemini-5h',
+      'antigravity:default:3p-weekly',
       'zai-glm:default:session',
     ],
     now: t0,
   });
 
-  assert.equal(rows.length, 3);
+  assert.equal(rows.length, 4);
   assert.equal(rows[0]?.provider, 'antigravity');
+  assert.equal(rows[0]?.windowKind, 'session');
   assert.equal(rows[0]?.nextCheckAt, t0 + 1_800_000 + RESET_CHECK_DELAY_MS);
   assert.equal(rows[1]?.provider, 'zai-glm');
+  assert.equal(rows[1]?.windowKind, 'session');
   assert.equal(rows[1]?.nextCheckAt, t0 + 7_200_000 + RESET_CHECK_DELAY_MS);
-  assert.equal(rows[2]?.provider, 'codex');
-  assert.equal(rows[2]?.nextCheckAt, null);
+  const weekly = rows.find((r) => r.quotaKey === 'antigravity:default:3p-weekly');
+  assert.equal(weekly?.windowKind, 'weekly');
+  const codex = rows.find((r) => r.quotaKey === 'codex:default:session');
+  assert.equal(codex?.windowKind, 'session');
+  assert.equal(codex?.nextCheckAt, null);
 });

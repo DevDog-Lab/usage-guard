@@ -59,6 +59,7 @@ export interface UsageWithFreshness {
 export interface ScheduledResetCheckView {
   readonly provider: string;
   readonly quotaKey: string;
+  readonly windowKind: 'session' | 'daily' | 'weekly' | 'monthly' | 'other';
   readonly nextCheckAt: number | null;
   readonly lastCheckedAt: number | null;
 }
