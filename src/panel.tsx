@@ -420,22 +420,25 @@ function sortUsageWindows<T extends { readonly windowKind: string; readonly quot
 }
 
 function windowPeriodBadge(
+  quotaKey: string,
   windowKind: string,
   lang: 'en' | 'ja',
 ): { label: string; tone: 'accent' | 'warning' | 'neutral' } {
+  const k = quotaKey.toLowerCase();
+  const agPrefix = k.includes(':gemini-') ? 'G ' : k.includes(':3p-') ? '3P ' : '';
   if (windowKind === 'session') {
-    return { label: '5h', tone: 'accent' };
+    return { label: `${agPrefix}5h`, tone: 'accent' };
   }
   if (windowKind === 'weekly') {
-    return { label: lang === 'ja' ? '週' : 'Wk', tone: 'warning' };
+    return { label: `${agPrefix}${lang === 'ja' ? '週' : 'Wk'}`, tone: 'warning' };
   }
   if (windowKind === 'monthly') {
-    return { label: lang === 'ja' ? '月' : 'Mo', tone: 'neutral' };
+    return { label: `${agPrefix}${lang === 'ja' ? '月' : 'Mo'}`, tone: 'neutral' };
   }
   if (windowKind === 'daily') {
-    return { label: lang === 'ja' ? '日' : 'Day', tone: 'neutral' };
+    return { label: `${agPrefix}${lang === 'ja' ? '日' : 'Day'}`, tone: 'neutral' };
   }
-  return { label: lang === 'ja' ? '他' : 'Other', tone: 'neutral' };
+  return { label: `${agPrefix}${lang === 'ja' ? '他' : 'Other'}`, tone: 'neutral' };
 }
 
 function freshnessLabel(state: string, L: (typeof UI_TEXT)['en'] | (typeof UI_TEXT)['ja']): string {
@@ -688,19 +691,16 @@ export default function UsageGuardPanel() {
                           lang,
                         );
                         const pctText = w.usedPercent !== null ? `${Math.round(w.usedPercent)}%` : '—';
-                        const period = windowPeriodBadge(w.windowKind, lang);
+                        const period = windowPeriodBadge(w.quotaKey, w.windowKind, lang);
                         const pctTone = w.windowKind === 'session' ? 'accent' : w.windowKind === 'weekly' ? 'warning' : 'neutral';
                         return (
-                          <Stack key={w.quotaKey} gap="none">
-                            <Row justify="between" align="center">
-                              <Row gap="xs" align="center">
-                                <Badge tone={period.tone}>{period.label}</Badge>
-                                <Text size="xs" muted>{winLabel}</Text>
-                              </Row>
-                              <Text size="xs" weight="medium" tone={pctTone}>{pctText}</Text>
-                            </Row>
-                            <Progress label={winLabel} labelHidden value={w.usedPercent ?? 0} />
-                          </Stack>
+                          <Row key={w.quotaKey} gap="xs" align="center" wrap={false}>
+                            <Badge tone={period.tone}>{period.label}</Badge>
+                            <Box grow>
+                              <Progress label={winLabel} labelHidden value={w.usedPercent ?? 0} />
+                            </Box>
+                            <Text size="xs" weight="medium" tone={pctTone}>{pctText}</Text>
+                          </Row>
                         );
                       })}
                       <Separator />
