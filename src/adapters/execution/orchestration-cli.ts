@@ -49,6 +49,8 @@ export interface AgentSessionMetadata {
   readonly worktreeId: string | null;
   readonly agent: string | null;
   readonly state: string | null;
+  readonly lastAssistantMessage: string | null;
+  readonly updatedAt: number | null;
 }
 
 /**
@@ -103,6 +105,11 @@ export function parseAgentSessionMetadata(payload: unknown): ReadonlyMap<string,
       worktreeId: asStringOrNull(item['worktreeId']),
       agent: asStringOrNull(item['agent']),
       state: asStringOrNull(item['state']),
+      lastAssistantMessage: asStringOrNull(item['lastAssistantMessage']),
+      updatedAt:
+        typeof item['updatedAt'] === 'number' && Number.isFinite(item['updatedAt'])
+          ? item['updatedAt']
+          : null,
     });
   }
   return map;
@@ -237,6 +244,34 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
       return parseAgentSessionMetadata(result);
     } catch {
       return new Map();
+    }
+  }
+
+  async sendAgentMessage(
+    orcaSessionId: string,
+    text: string,
+  ): Promise<{ readonly ok: boolean; readonly error?: string }> {
+    const idArg = orcaSessionId.startsWith('orca_session_id:')
+      ? orcaSessionId
+      : `orca_session_id:${orcaSessionId}`;
+    try {
+      await this.runJson([
+        'agent',
+        'send',
+        '--environment',
+        'local',
+        '--id',
+        idArg,
+        '--text',
+        text,
+        '--json',
+      ]);
+      return { ok: true };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'agent_send_failed',
+      };
     }
   }
 

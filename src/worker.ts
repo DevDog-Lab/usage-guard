@@ -18,7 +18,10 @@ import {
   checkLegacySkillConflict,
   type LegacyConflictCheckResult,
 } from './adapters/execution/legacy-conflict.ts';
-import { OrcaOrchestrationCliBridge } from './adapters/execution/orchestration-cli.ts';
+import {
+  OrcaOrchestrationCliBridge,
+  type AgentSessionMetadata,
+} from './adapters/execution/orchestration-cli.ts';
 import {
   canStopOrchestrationWorker,
   OrchestrationExecutionAdapter,
@@ -62,6 +65,7 @@ import {
   selectQuotaRulesForIdentity,
   type StoppedWorkerNoticeItem,
 } from './core/stop-handoff.ts';
+import { TransientRateLimitRecoveryTracker } from './core/rate-limit-recovery.ts';
 import { ControlTransactionRegistry } from './core/transactions.ts';
 import type {
   PolicyEvaluation,
@@ -254,6 +258,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
   const orcaUsage = new OrcaCliUsageAdapter();
   const agyUsage = new AntigravityStandaloneAdapter();
   const orchBridge = new OrcaOrchestrationCliBridge();
+  const rateLimitRecovery = new TransientRateLimitRecoveryTracker();
 
   const loadedStore = await store.loadWithStatus();
   let state: PersistedGuardState = loadedStore.state;
@@ -901,8 +906,10 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       }
 
       // 4a. Discover coordinators for active Runs only (Runs that currently have at least one monitored worker)
+      let latestAgentSessions: ReadonlyMap<string, AgentSessionMetadata> = new Map();
       if (lastError === null) {
         try {
+          latestAgentSessions = await orchBridge.listAgentSessionMetadata();
           const activeByRun = new Map<string, OrchestrationWorkerSnapshot[]>();
           for (const w of latestWorkers) {
             if (!w.runId) continue;
@@ -919,7 +926,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
           if (activeByRun.size === 0) {
             latestCoordinators = [];
           } else {
-            const sessions = await orchBridge.listAgentSessionMetadata();
+            const sessions = latestAgentSessions;
             const coords: PanelCoordinatorView[] = [];
 
             for (const [runId, runWorkers] of activeByRun) {
@@ -1218,6 +1225,85 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
               })
               .catch(() => {});
           }
+        }
+      }
+
+      // 4c. Auto-recover Native Chat sessions (coordinators & workers) stuck on transient 429 / [1302]
+      // Staggered (at most 1 per tick) with 90s->180s->360s backoff and max 3 retries/hour.
+      if (
+        state.config.enabled &&
+        storageHealthy &&
+        !state.config.dryRun &&
+        state.config.autoResume &&
+        !latestLegacyConflict.active &&
+        lastError === null &&
+        latestAgentSessions.size > 0
+      ) {
+        const candidates = Array.from(latestAgentSessions.values()).map((s) => {
+          const agent = (s.agent ?? '').trim().toLowerCase();
+          const provider =
+            agent === 'claude'
+              ? claudeRoutedToZai
+                ? 'zai-glm'
+                : 'anthropic'
+              : agent === 'zcode'
+                ? 'zai-glm'
+                : agent || 'unknown';
+          return {
+            orcaSessionId: s.orcaSessionId,
+            repo: s.repo,
+            workspace: s.workspace,
+            title: s.title,
+            agent: s.agent,
+            provider,
+            state: s.state,
+            lastAssistantMessage: s.lastAssistantMessage,
+            updatedAt: s.updatedAt,
+          };
+        });
+        const recovery = rateLimitRecovery.evaluate({
+          sessions: candidates,
+          isProviderStopped: (provider) => providerPolicyCache.get(provider)?.shouldStop === true,
+          now: nowWall,
+        });
+        if (recovery.retryTarget && recovery.retryTarget.session.updatedAt !== null) {
+          const { session, attemptNumber } = recovery.retryTarget;
+          const errorUpdatedAt = recovery.retryTarget.session.updatedAt;
+          const label = session.repo
+            ? `${session.repo}${session.workspace ? `/${session.workspace}` : ''}`
+            : session.orcaSessionId;
+          rateLimitRecovery.markRetrySent(session.orcaSessionId, errorUpdatedAt, nowWall);
+          const sent = await orchBridge.sendAgentMessage(
+            session.orcaSessionId,
+            'Usage Guard: 一時的なレート制限 (429/1302) からの自動復帰です。中断した直前の処理の続きを再開してください。',
+          );
+          audit.record({
+            eventKind: 'orchestration_resume',
+            targetRef: label,
+            reasonCodes: [sent.ok ? 'rate_limit_1302_auto_retry' : 'rate_limit_1302_retry_failed'],
+            outcome: sent.ok
+              ? `Auto-retried 429/1302 stopped session (${label}, attempt ${attemptNumber}/3)`
+              : `Failed to auto-retry 429/1302 session (${label}): ${sent.error ?? 'unknown'}`,
+            dryRun: state.config.dryRun,
+          });
+        }
+        for (const exhausted of recovery.exhaustedAlerts) {
+          const label = exhausted.repo
+            ? `${exhausted.repo}${exhausted.workspace ? `/${exhausted.workspace}` : ''}`
+            : exhausted.orcaSessionId;
+          audit.record({
+            eventKind: 'system',
+            targetRef: label,
+            reasonCodes: ['rate_limit_1302_retry_exhausted'],
+            outcome: `Reached 429/1302 auto-retry limit (3/hour) for ${label}; manual check needed`,
+            dryRun: state.config.dryRun,
+          });
+          void orca.host
+            .call('notifications.show', {
+              title: 'Usage Guard — 429/1302 Auto-Retry Limit',
+              body: `${label} hit 429/1302 repeatedly (3 retries/hour). Please check concurrency or resume manually.`,
+            })
+            .catch(() => {});
         }
       }
 
