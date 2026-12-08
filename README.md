@@ -137,6 +137,21 @@ Usage Guard strictly separates five execution targets:
 | **4. Standalone Native Chat** | `NativeChatExecutionAdapter` | Read-only visibility (`agents.list`) | **Unsupported (Orca API Gap)** |
 | **5. Standalone Terminal Session** | `TerminalExecutionAdapter` | Preventive hooks + `orca terminal send --interrupt` / `agent.resume` / opt-in continuation | **Implemented / Mock-verified** (live CLI test deferred) |
 
+### Recommended Coordinator Operating Model: Do's and Don'ts
+
+Because **Coordinator Native Chats are read-only under the current Orca API and cannot be directly interrupted by Usage Guard**, clearly separating Coordinator responsibilities from Worker responsibilities is essential so quota limits and schedule windows work reliably.
+
+#### What to Assign to a Coordinator (Do)
+- **Planning & delegation:** Requirements analysis, architecture decisions, task decomposition, and dispatching implementation work to supervised Workers (`worker-start`).
+- **Review & orchestration:** Answering Worker `ask` questions, reviewing `worker_done` deliverables, and deciding the next task.
+- **Event-driven idle waiting:** End the turn cleanly after dispatching Workers and let Orca wake the Coordinator on `worker_done`, `ask`, or Usage Guard `handoff` notifications.
+- **Model switching on quota handoff:** When receiving `Usage Guard: quota_stopped (<quotaKey>)`, optionally relaunch the named task on an alternate model pool (e.g., Antigravity Gemini → Antigravity 3P / Sonnet) if headroom is available.
+
+#### What NOT to Assign to a Coordinator (Don't)
+- **Do not have the Coordinator perform direct implementation work:** Heavy coding, refactors, long test runs, or deep investigations executed directly inside the Coordinator chat cannot be stopped by Usage Guard during schedule windows or quota thresholds, causing continued quota burn. Always delegate execution to supervised Workers.
+- **Do not run polling or background wait loops in the Coordinator:** Using `sleep` or periodic polling to wait for Workers or quota resets wastes quota during idle periods and triggers 429 errors.
+- **Do not let the Coordinator invent its own schedule or pre-stop rules:** Avoid letting Coordinators create or document local rules such as "do not launch workers after 16:45 because peak stop starts at 17:00." Keep all schedule and quota control centralized in Usage Guard so changing Usage Guard settings always takes effect cleanly.
+
 ---
 
 ## 11. How Stop & Resume Work
