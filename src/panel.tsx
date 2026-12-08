@@ -650,6 +650,9 @@ export default function UsageGuardPanel() {
 
   const statusBadge = guardStatusBadgeInfo(snap, L);
   const lastUpdatedAt = snap.health?.lastTickAt ?? snap.generatedAt;
+  const nextCheckByQuotaKey = new Map(
+    (snap.health?.scheduledResetChecks ?? []).map((item) => [item.quotaKey, item.nextCheckAt]),
+  );
   const filteredAuditEntries = [...snap.auditEntries]
     .reverse()
     .filter((e) => {
@@ -746,16 +749,24 @@ export default function UsageGuardPanel() {
                         );
                         const pctText = w.usedPercent !== null ? `${Math.round(w.usedPercent)}%` : '—';
                         const period = windowPeriodLabel(w.windowKind, lang);
+                        const scheduledAt =
+                          nextCheckByQuotaKey.get(w.quotaKey) ??
+                          (w.resetsAt !== null && w.resetsAt > snap.generatedAt
+                            ? w.resetsAt + 60_000
+                            : null);
                         return (
                           <Row key={w.quotaKey} gap="xs" align="center" wrap={false}>
-                            <Box width={24}>
+                            <Box width={22}>
                               <Text size="xs" weight="medium" tone={period.tone}>{period.label}</Text>
                             </Box>
                             <Box grow>
                               <Progress label={winLabel} labelHidden value={w.usedPercent ?? 0} />
                             </Box>
-                            <Box width={34}>
+                            <Box width={32}>
                               <Text size="xs" weight="medium" tone={period.tone}>{pctText}</Text>
+                            </Box>
+                            <Box width={74}>
+                              <Text size="xs" muted>{formatDateTime(scheduledAt)}</Text>
                             </Box>
                           </Row>
                         );
@@ -791,39 +802,6 @@ export default function UsageGuardPanel() {
                       </Badge>
                     ) : null}
                   </Row>
-                  {(snap.health?.scheduledResetChecks?.length ?? 0) > 0 ? (() => {
-                    const allChecks = snap.health.scheduledResetChecks;
-                    const sessionChecks = allChecks.filter((i) => i.windowKind === 'session');
-                    const weeklyChecks = allChecks.filter((i) => i.windowKind === 'weekly');
-                    const otherChecks = allChecks.filter(
-                      (i) => i.windowKind !== 'session' && i.windowKind !== 'weekly',
-                    );
-                    const groups = [
-                      { key: '5h', title: L.resetGroup5h, items: sessionChecks },
-                      { key: 'weekly', title: L.resetGroupWeekly, items: weeklyChecks },
-                      { key: 'other', title: L.resetGroupOther, items: otherChecks },
-                    ].filter((g) => g.items.length > 0);
-                    return (
-                      <Stack gap="xs">
-                        <Text size="xs" weight="medium" muted>{L.nextResetCheck}</Text>
-                        {groups.map((g) => (
-                          <Stack key={g.key} gap="none">
-                            <Text size="xs" weight="semibold" muted>{g.title}</Text>
-                            {g.items.map((item) => (
-                              <Row key={item.quotaKey} justify="between" align="center" wrap>
-                                <Text size="xs" muted>
-                                  {formatScheduledResetLabel(item.provider, item.quotaKey, lang)}
-                                </Text>
-                                <Text size="xs" muted>
-                                  {item.nextCheckAt ? formatDateTime(item.nextCheckAt) : L.unusedReset}
-                                </Text>
-                              </Row>
-                            ))}
-                          </Stack>
-                        ))}
-                      </Stack>
-                    );
-                  })() : null}
                   <Stack gap="none">
                     <Button
                       size="xs"
