@@ -129,6 +129,12 @@ export interface OrchestrationAdapterOptions {
    */
   readonly isRunCoordinatorWorking?: (runId: string) => boolean;
   /**
+   * Optional predicate returning true when the Run has an existing Native Chat coordinator
+   * session (`sessionId !== null`). When true, the Run is NOT vacant and Usage Guard must
+   * never steal `run-use` via `provisionVacantRunCaller`.
+   */
+  readonly hasLiveCoordinatorSession?: (runId: string) => boolean;
+  /**
    * Optional self-origin transaction registry so Usage Guard's own `worker-start --retry-of`
    * is distinguished from an unauthorized Coordinator AI relaunch in `agent.launch.before`.
    */
@@ -596,6 +602,28 @@ export class OrchestrationExecutionAdapter {
             }
             if (record.coordinatorWokenAt && this.options.isRunCoordinatorWorking?.(record.runId)) {
               // Coordinator chat is actively working (processing the wake handoff); never steal run-use mid-turn
+              continue;
+            }
+            // If the coordinator already started another active worker in this Run (e.g. concurrency limit = 1),
+            // NEVER steal run-use to force-start a second deferred worker.
+            const runHasAnotherActiveWorker = params.workers.some(
+              (w) =>
+                w.runId === record.runId &&
+                w.dispatchId !== record.dispatchId &&
+                (w.outcome === 'in_progress' || w.liveness === 'live'),
+            );
+            if (record.coordinatorWokenAt && runHasAnotherActiveWorker) {
+              nextTracked.delete(dispatchId);
+              events.push({
+                kind: 'superseded',
+                dispatchId,
+                detail: `Run ${record.runId} already has an active worker; deferring ${record.taskId} to coordinator without taking run-use`,
+              });
+              continue;
+            }
+            // If a Native Chat coordinator session exists for this Run, it is NOT vacant:
+            // never steal run-use (which would divert future `worker_done` notifications away from the coordinator).
+            if (record.coordinatorWokenAt && this.options.hasLiveCoordinatorSession?.(record.runId)) {
               continue;
             }
             // Step 2 (180s fallback for truly vacant/headless Runs): auto-bind monitoring terminal & resume directly

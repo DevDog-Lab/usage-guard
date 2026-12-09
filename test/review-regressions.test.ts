@@ -764,6 +764,126 @@ describe('Codex Independent Review Regression Tests', () => {
     assert.equal(r4.events.some((e) => e.kind === 'resume_requested'), true);
   });
 
+  it('2026-12-09 Incident Regression: never steals run-use when coordinator started another worker or Native Chat coordinator exists', async () => {
+    let clock = 1_800_000_000_000;
+    let bindCalls = 0;
+    let startCalls = 0;
+    let hasCoordinator = true;
+    const bridge: OrchestrationCliBridge = {
+      async listWorkers() {
+        return [];
+      },
+      async getWorkerLaunchEffort() {
+        return null;
+      },
+      async getTaskStatus() {
+        return 'dispatched';
+      },
+      async getRunAuthority() {
+        return { status: 'active', coordinatorHandle: null, worktreeExists: true };
+      },
+      async wakeRunCoordinator() {
+        return true;
+      },
+      async stopWorker() {
+        return { state: 'stopped', processAction: 'closed_agent_terminal' };
+      },
+      async startWorkerRetry() {
+        startCalls++;
+        return { dispatchId: 'ctx_should_not_start' };
+      },
+    };
+    const adapter = new OrchestrationExecutionAdapter(bridge, {
+      dryRun: false,
+      autoResume: true,
+      nowFn: () => clock,
+      isRunCoordinatorWorking: () => false,
+      hasLiveCoordinatorSession: () => hasCoordinator,
+      provisionVacantRunCaller: async () => {
+        bindCalls++;
+        return 'term_stolen';
+      },
+    });
+    const initial = new Map([
+      [
+        'ctx_deferred_2',
+        {
+          dispatchId: 'ctx_deferred_2',
+          runId: 'run_calc',
+          taskId: 'task_t008',
+          worktreeId: 'wt_calc',
+          agent: 'claude',
+          model: 'opus',
+          effort: 'max',
+          stopStartedAt: clock - 60_000,
+          stopConfirmedAt: clock - 50_000,
+          stopRequestId: 'req_1',
+          stopError: null,
+          attempts: 0,
+          lastAttemptAt: null,
+          retryFromDispatchId: null,
+          replacementDispatchId: null,
+          resumeRequestId: null,
+          resumeError: null,
+          resumeUncertain: false,
+          resumeFailed: false,
+        },
+      ],
+    ]);
+
+    // Tick 1: wakes coordinator
+    const r1 = await adapter.reconcileTick({
+      workers: [],
+      tracked: initial,
+      policyForWorker: () => clearPolicy,
+      policyForTracked: () => clearPolicy,
+      legacySkillActive: false,
+    });
+    assert.equal(bindCalls, 0);
+
+    // Tick 2 (+200s): coordinator exists (holding intentionally) -> NEVER steals run-use
+    clock += 200_000;
+    const r2 = await adapter.reconcileTick({
+      workers: [],
+      tracked: r1.nextTracked,
+      policyForWorker: () => clearPolicy,
+      policyForTracked: () => clearPolicy,
+      legacySkillActive: false,
+    });
+    assert.equal(bindCalls, 0);
+    assert.equal(startCalls, 0);
+
+    // Tick 3 (+220s): even if hasCoordinator were false, another active worker in same Run -> defers without stealing run-use
+    hasCoordinator = false;
+    clock += 20_000;
+    const r3 = await adapter.reconcileTick({
+      workers: [
+        {
+          dispatchId: 'ctx_doc_active',
+          runId: 'run_calc',
+          taskId: 'task_doc',
+          worktreeId: 'wt_doc',
+          agent: 'claude',
+          model: 'opus',
+          activity: 'working',
+          outcome: 'in_progress',
+          liveness: 'live',
+          hostKind: 'local',
+          role: 'worker',
+          owned: true,
+        },
+      ],
+      tracked: r2.nextTracked,
+      policyForWorker: () => clearPolicy,
+      policyForTracked: () => clearPolicy,
+      legacySkillActive: false,
+    });
+    assert.equal(bindCalls, 0);
+    assert.equal(startCalls, 0);
+    assert.equal(r3.nextTracked.has('ctx_deferred_2'), false);
+    assert.equal(r3.events.some((e) => e.kind === 'superseded'), true);
+  });
+
   it('2026-12-07 Incident Regression: transient storage failure surfaces error (never silent dry_run), recovers on retry, and attributes claude opus alias to zai-glm', async () => {
     const base = createDefaultPersistedState();
     const persisted = {

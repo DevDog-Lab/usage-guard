@@ -303,6 +303,8 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     authorizedCallerForRun: (runId) => state.config.authorizedCallersByRun?.[runId] ?? null,
     isRunCoordinatorWorking: (runId) =>
       latestCoordinators.some((c) => c.runId === runId && c.state === 'working'),
+    hasLiveCoordinatorSession: (runId) =>
+      latestCoordinators.some((c) => c.runId === runId && c.sessionId !== null),
     provisionVacantRunCaller: async (runId, worktreeId) => {
       if (state.config.autoBindVacantRuns === false) return null;
       try {
