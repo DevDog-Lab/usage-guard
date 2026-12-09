@@ -70,6 +70,11 @@ export type ResetDetectionCapability =
   | 'reset_timestamp_unreliable'
   | 'none';
 
+export interface ResetCreditsInfo {
+  readonly availableCount: number;
+  readonly nextExpiresAt: number | null;
+}
+
 export interface UsageSnapshot {
   /** Provider ID matching SessionIdentity.provider or Orca rate-limit provider ID. */
   readonly provider: string;
@@ -89,6 +94,8 @@ export interface UsageSnapshot {
   readonly accountFingerprint: string | null;
   /** Quota windows reported in this snapshot. */
   readonly windows: readonly QuotaWindowReading[];
+  /** Optional provider-supplied rate-limit reset credits/tickets (e.g. Codex Plus reset credits). */
+  readonly resetCredits?: ResetCreditsInfo;
   /** Optional non-secret diagnostic code on error/unavailable. */
   readonly errorCode?: string;
 }

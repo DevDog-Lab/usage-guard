@@ -172,6 +172,7 @@ const UI_TEXT = {
     resetGroup5h: '5-Hour Windows',
     resetGroupWeekly: 'Weekly Windows',
     resetGroupOther: 'Other Windows',
+    resetTicketsLabel: 'Reset Tickets',
     notRunYet: 'Waiting for next reset',
     unusedReset: 'Unused (reset)',
     forceRestartBtn: 'Force Restart & Resume Projects',
@@ -314,6 +315,7 @@ const UI_TEXT = {
     resetGroup5h: '5時間枠',
     resetGroupWeekly: '1週間枠',
     resetGroupOther: 'その他の枠',
+    resetTicketsLabel: 'リセットチケット',
     notRunYet: 'リセット待ち',
     unusedReset: '未使用（リセット済み）',
     forceRestartBtn: '強制リスタート＆全プロジェクト再開',
@@ -480,6 +482,7 @@ interface UsageDisplayGroup {
   readonly label: string;
   readonly freshnessState: string;
   readonly windows: DashboardSnapshot['usage'][number]['snapshot']['windows'];
+  readonly resetCredits?: DashboardSnapshot['usage'][number]['snapshot']['resetCredits'];
 }
 
 function buildUsageDisplayGroups(
@@ -527,6 +530,7 @@ function buildUsageDisplayGroups(
       label: formatProviderName(u.snapshot.provider, lang),
       freshnessState: u.freshness.state,
       windows: u.snapshot.windows,
+      ...(u.snapshot.resetCredits ? { resetCredits: u.snapshot.resetCredits } : {}),
     });
   }
   return groups;
@@ -816,6 +820,16 @@ export default function UsageGuardPanel() {
                           </Row>
                         );
                       })}
+                      {group.resetCredits ? (
+                        <Row justify="between" align="center" wrap>
+                          <Text size="xs" muted>{L.resetTicketsLabel}</Text>
+                          <Text size="xs" weight="medium">
+                            {lang === 'ja'
+                              ? `${group.resetCredits.availableCount}枚${group.resetCredits.nextExpiresAt ? ` (期限 ${formatDateTime(group.resetCredits.nextExpiresAt)})` : ''}`
+                              : `${group.resetCredits.availableCount}${group.resetCredits.nextExpiresAt ? ` (exp ${formatDateTime(group.resetCredits.nextExpiresAt)})` : ''}`}
+                          </Text>
+                        </Row>
+                      ) : null}
                       <Separator />
                     </Stack>
                   ))

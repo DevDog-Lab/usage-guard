@@ -801,7 +801,11 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
           needsDirectRefresh('zai-glm') ? fetchZaiDirectUsage({ now: nowWall }) : Promise.resolve(null),
         ]);
         const mergedOrca = orcaSnaps.map((s) => {
-          if (s.provider === 'codex' && directCodex) return directCodex;
+          if (s.provider === 'codex' && directCodex) {
+            return s.resetCredits && !directCodex.resetCredits
+              ? { ...directCodex, resetCredits: s.resetCredits }
+              : directCodex;
+          }
           if (s.provider === 'zai-glm' && directZai) return directZai;
           return s;
         });

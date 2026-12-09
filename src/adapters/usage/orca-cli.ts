@@ -1,5 +1,6 @@
 import type {
   QuotaWindowReading,
+  ResetCreditsInfo,
   UsageReadingStatus,
   UsageSnapshot,
 } from '../../core/types.ts';
@@ -125,6 +126,19 @@ export function parseOrcaAccountListPayload(
           ? 'provider_error'
           : undefined;
 
+    const rawCredits = isRecord(entry['rateLimitResetCredits'])
+      ? entry['rateLimitResetCredits']
+      : null;
+    const availCredits = rawCredits ? asFiniteNumber(rawCredits['availableCount']) : null;
+    const nextCreditExp = rawCredits ? asFiniteNumber(rawCredits['nextExpiresAt']) : null;
+    const resetCredits: ResetCreditsInfo | undefined =
+      availCredits !== null && availCredits >= 0
+        ? {
+            availableCount: Math.floor(availCredits),
+            nextExpiresAt: nextCreditExp !== null && nextCreditExp > 0 ? nextCreditExp : null,
+          }
+        : undefined;
+
     snapshots.push({
       provider: spec.providerId,
       source: 'orca-cli',
@@ -135,6 +149,7 @@ export function parseOrcaAccountListPayload(
       resetDetectionCapability: spec.estimatedOnly ? 'none' : 'reset_timestamp_advance',
       accountFingerprint: accountFp,
       windows,
+      ...(resetCredits ? { resetCredits } : {}),
       ...(errorKind ? { errorCode: errorKind } : {}),
     });
   }
