@@ -12,8 +12,9 @@ import {
   parseZaiDirectUsage,
 } from '../src/adapters/usage/direct-providers.ts';
 import { resolveLaunchIdentity } from '../src/core/identity.ts';
+import { evaluateQuotaLatch } from '../src/core/quota-latch.ts';
 import { validateScheduleRule } from '../src/core/schedule.ts';
-import type { PolicyEvaluation } from '../src/core/types.ts';
+import type { FreshnessAssessment, PolicyEvaluation, QuotaRule } from '../src/core/types.ts';
 import { evaluateFreshness } from '../src/core/freshness.ts';
 import { createDefaultPersistedState, PersistentGuardStore } from '../src/core/store.ts';
 import { resolveStatusBarStateKind } from '../src/ui/status-bar.ts';
@@ -882,6 +883,63 @@ describe('Codex Independent Review Regression Tests', () => {
     assert.equal(startCalls, 0);
     assert.equal(r3.nextTracked.has('ctx_deferred_2'), false);
     assert.equal(r3.events.some((e) => e.kind === 'superseded'), true);
+  });
+
+  it('2026-12-10 Incident Regression: Codex early reset ticket (resetsAt jumps forward + 0% before old expectedResetsAt) releases weekly latch', () => {
+    const tLatch = Date.parse('2026-12-09T13:57:00Z');
+    const oldExpectedReset = Date.parse('2026-12-12T03:19:16Z');
+    const tAfterTicket = Date.parse('2026-12-09T22:35:00Z'); // 2+ days BEFORE oldExpectedReset
+    const newReset = Date.parse('2026-12-16T16:19:38Z'); // jumped 4.5 days forward
+
+    const rule: QuotaRule = {
+      id: 'codex-weekly',
+      enabled: true,
+      quotaKey: 'codex:default:weekly',
+      stopThresholdPercent: 90,
+    };
+    const fresh: FreshnessAssessment = {
+      state: 'fresh',
+      dataAgeMs: 5_000,
+      allowAutoResume: true,
+      triggerStaleSafetyStop: false,
+      reason: 'within_fresh_threshold',
+    };
+
+    const latched = evaluateQuotaLatch(
+      undefined,
+      rule,
+      {
+        quotaKey: rule.quotaKey,
+        windowKind: 'weekly',
+        windowMinutes: 10080,
+        usedPercent: 95,
+        resetsAt: oldExpectedReset,
+        estimatedOnly: false,
+      },
+      fresh,
+      tLatch,
+      { provider: 'codex', accountFingerprint: 'default', sourceUpdatedAt: tLatch - 2_000 },
+    );
+    assert.equal(latched.latched, true);
+
+    // Early reset ticket consumed -> 0% and resetsAt jumped to 12/17 while clock is still 12/10
+    const released = evaluateQuotaLatch(
+      latched,
+      rule,
+      {
+        quotaKey: rule.quotaKey,
+        windowKind: 'weekly',
+        windowMinutes: 10080,
+        usedPercent: 0,
+        resetsAt: newReset,
+        estimatedOnly: false,
+      },
+      fresh,
+      tAfterTicket,
+      { provider: 'codex', accountFingerprint: 'default', sourceUpdatedAt: tAfterTicket - 2_000 },
+    );
+    assert.equal(released.latched, false);
+    assert.equal(released.lastReleaseReason, 'verified_early_quota_reset');
   });
 
   it('2026-12-07 Incident Regression: transient storage failure surfaces error (never silent dry_run), recovers on retry, and attributes claude opus alias to zai-glm', async () => {

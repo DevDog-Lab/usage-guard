@@ -191,7 +191,18 @@ export function evaluateQuotaLatch(
     reading.resetsAt > now &&
     observedAt >= prev.expectedResetsAt;
 
-  // Condition B: Strictly scoped to adapters declaring `reset_timestamp_or_unused_null`
+  // Condition B: Early verified reset (e.g. Codex Reset Ticket / credit consumed before original resetsAt).
+  // Requires strict forward jump of resetsAt (> 60s past old expectedResetsAt) AND clearly reset low usage (<= 20%),
+  // while preserving all same-provider, same-account, freshness, and observation-monotonicity checks above.
+  const EARLY_RESET_MIN_ADVANCE_MS = 60_000;
+  const EARLY_RESET_MAX_USED_PERCENT = 20;
+  const earlyResetTicketRollover =
+    reading.resetsAt !== null &&
+    reading.resetsAt > prev.expectedResetsAt + EARLY_RESET_MIN_ADVANCE_MS &&
+    reading.resetsAt > now &&
+    reading.usedPercent <= EARLY_RESET_MAX_USED_PERCENT;
+
+  // Condition C: Strictly scoped to adapters declaring `reset_timestamp_or_unused_null`
   // AND ONLY when the provider emitted an explicit unused-window sentinel (e.g. `1970-01-01T00:00:00Z`),
   // NEVER when reset_time is merely missing/unparseable/uninitialized!
   const unusedNewWindowZero =
@@ -201,7 +212,7 @@ export function evaluateQuotaLatch(
     reading.unusedWindowSentinel === true &&
     observedAt >= prev.expectedResetsAt;
 
-  if (resetTimestampAdvanced || unusedNewWindowZero) {
+  if (resetTimestampAdvanced || earlyResetTicketRollover || unusedNewWindowZero) {
     return {
       quotaKey: rule.quotaKey,
       ...(prev.provider !== undefined ? { provider: prev.provider } : {}),
@@ -214,7 +225,9 @@ export function evaluateQuotaLatch(
       lastEvaluatedAt: now,
       lastReleaseReason: resetTimestampAdvanced
         ? 'verified_new_quota_window'
-        : 'verified_unused_new_window_zero',
+        : earlyResetTicketRollover
+          ? 'verified_early_quota_reset'
+          : 'verified_unused_new_window_zero',
     };
   }
 
