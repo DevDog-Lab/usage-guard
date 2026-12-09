@@ -1405,6 +1405,40 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         }
         return buildDashboard(Date.now());
       }),
+      orca.panels.handle('coordinator.stopNow', async (input) => {
+        const req = (input && typeof input === 'object' ? input : {}) as {
+          sessionId?: string | null;
+          projectName?: string | null;
+          runId?: string | null;
+        };
+        const sessionId = typeof req.sessionId === 'string' && req.sessionId.trim() ? req.sessionId.trim() : null;
+        if (!sessionId) {
+          throw new Error('Coordinator session ID is not available');
+        }
+        const res = await orchBridge.sendAgentMessage(
+          sessionId,
+          'ユーザーからの緊急停止指示です。今すぐすべてのツール実行・作業を中断して即座にターンを終了してください。追加のコマンド実行・ファイル編集・返信以外の行動は一切しないでください。',
+          { now: true },
+        );
+        const label =
+          (typeof req.projectName === 'string' && req.projectName) ||
+          (typeof req.runId === 'string' && req.runId) ||
+          sessionId;
+        audit.record({
+          eventKind: 'interrupt',
+          targetRef: label,
+          reasonCodes: [res.ok ? 'manual_coordinator_stop_now' : 'manual_coordinator_stop_now_failed'],
+          outcome: res.ok
+            ? `Sent immediate --now stop to coordinator (${label})`
+            : `Failed to send --now stop to coordinator (${label}): ${res.error ?? 'unknown'}`,
+          dryRun: state.config.dryRun,
+        });
+        await persistState(Date.now());
+        if (!res.ok) {
+          throw new Error(res.error ?? 'Failed to stop coordinator');
+        }
+        return buildDashboard(Date.now());
+      }),
       orca.panels.handle('refresh.now', async () => {
         await runTick(true);
         return buildDashboard(Date.now());

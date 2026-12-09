@@ -250,22 +250,27 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
   async sendAgentMessage(
     orcaSessionId: string,
     text: string,
+    options?: { readonly now?: boolean },
   ): Promise<{ readonly ok: boolean; readonly error?: string }> {
     const idArg = orcaSessionId.startsWith('orca_session_id:')
       ? orcaSessionId
       : `orca_session_id:${orcaSessionId}`;
+    const args = [
+      'agent',
+      'send',
+      '--environment',
+      'local',
+      '--id',
+      idArg,
+      '--text',
+      text,
+      '--json',
+    ];
+    if (options?.now) {
+      args.push('--now');
+    }
     try {
-      await this.runJson([
-        'agent',
-        'send',
-        '--environment',
-        'local',
-        '--id',
-        idArg,
-        '--text',
-        text,
-        '--json',
-      ]);
+      await this.runJson(args);
       return { ok: true };
     } catch (err) {
       return {

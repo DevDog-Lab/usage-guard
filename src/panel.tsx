@@ -122,6 +122,7 @@ const UI_TEXT = {
     coordStateIdle: 'Idle',
     coordStateUnknown: 'Unknown',
     openWorkspace: 'Open',
+    stopCoordinator: 'Stop',
     freshnessCard: 'Cache Freshness & Safety',
     staleMinutes: 'Stale After (min)',
     staleAction: 'When Cache Is Stale',
@@ -265,6 +266,7 @@ const UI_TEXT = {
     coordStateIdle: '待機中',
     coordStateUnknown: '未取得',
     openWorkspace: '開く',
+    stopCoordinator: '停止',
     freshnessCard: 'キャッシュ鮮度と安全停止',
     staleMinutes: '鮮度切れ判定（分）',
     staleAction: '鮮度不足時の動作',
@@ -933,21 +935,40 @@ export default function UsageGuardPanel() {
                                 ? `${L.workerCountLabel} ${c.activeWorkerCount}件`
                                 : `${c.activeWorkerCount} ${L.workerCountLabel}`}
                             </Text>
-                            {c.worktreeId ? (
-                              <Button
-                                size="xs"
-                                variant="outline"
-                                disabled={busy}
-                                onPress={() =>
-                                  void callWorker('worker.open', {
-                                    worktreeId: c.worktreeId,
-                                    terminalHandle: null,
-                                  })
-                                }
-                              >
-                                {L.openWorkspace}
-                              </Button>
-                            ) : null}
+                            <Row gap="xs" align="center">
+                              {c.sessionId ? (
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  tone="danger"
+                                  disabled={busy}
+                                  onPress={() =>
+                                    void callWorker('coordinator.stopNow', {
+                                      sessionId: c.sessionId,
+                                      projectName: c.projectName,
+                                      runId: c.runId,
+                                    })
+                                  }
+                                >
+                                  {L.stopCoordinator}
+                                </Button>
+                              ) : null}
+                              {c.worktreeId ? (
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  disabled={busy}
+                                  onPress={() =>
+                                    void callWorker('worker.open', {
+                                      worktreeId: c.worktreeId,
+                                      terminalHandle: null,
+                                    })
+                                  }
+                                >
+                                  {L.openWorkspace}
+                                </Button>
+                              ) : null}
+                            </Row>
                           </Row>
                         </Stack>
                       </Box>
