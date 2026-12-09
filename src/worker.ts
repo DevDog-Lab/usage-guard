@@ -1777,7 +1777,9 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     );
   }
 
-  await runTick(true);
+  // Kick off the initial tick asynchronously so `activate()` always becomes ready
+  // well within Orca's 10s worker startup readiness timeout even when CLI/network calls are slow.
+  void runTick(true);
   activeTimer = setInterval(() => {
     void runTick(false);
   }, 15_000);
