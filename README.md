@@ -150,7 +150,7 @@ Because **Coordinator Native Chats are read-only under the current Orca API and 
 #### What NOT to Assign to a Coordinator (Don't)
 - **Do not have the Coordinator perform direct implementation work:** Heavy coding, refactors, long test runs, or deep investigations executed directly inside the Coordinator chat cannot be stopped by Usage Guard during schedule windows or quota thresholds, causing continued quota burn. Always delegate execution to supervised Workers.
 - **Do not run polling or background wait loops in the Coordinator:** Using `sleep` or periodic polling to wait for Workers or quota resets wastes quota during idle periods and triggers 429 errors.
-- **Do not let the Coordinator invent its own schedule or pre-stop rules:** Avoid letting Coordinators create or document local rules such as "do not launch workers after 16:45 because peak stop starts at 17:00." Keep all schedule and quota control centralized in Usage Guard so changing Usage Guard settings always takes effect cleanly.
+- **Do not let the Coordinator assume or encode Usage Guard's schedule windows:** Avoid both inventing local pre-stop rules (such as "do not launch workers after 16:45") and storing or reporting Usage Guard's stop hours as Coordinator assumptions/forecasts. Keep all schedule and quota control centralized in Usage Guard so Coordinators remain schedule-agnostic.
 
 ---
 
