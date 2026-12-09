@@ -962,6 +962,28 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
                 }
               }
 
+              if (!matched && projectName) {
+                const mainCandidates = Array.from(sessions.values())
+                  .filter(
+                    (s) =>
+                      s.repo === projectName &&
+                      (s.workspace === 'main' || s.workspace === 'master'),
+                  )
+                  .sort((a, b) => {
+                    const aCoord = /司令|coordinator|orchestrat/i.test(a.title ?? '') ? 1 : 0;
+                    const bCoord = /司令|coordinator|orchestrat/i.test(b.title ?? '') ? 1 : 0;
+                    if (aCoord !== bCoord) return bCoord - aCoord;
+                    const aWork = a.state === 'working' ? 1 : 0;
+                    const bWork = b.state === 'working' ? 1 : 0;
+                    if (aWork !== bWork) return bWork - aWork;
+                    return (b.updatedAt ?? 0) - (a.updatedAt ?? 0);
+                  });
+                if (mainCandidates[0]) {
+                  matched = mainCandidates[0];
+                  sessionId = matched.orcaSessionId;
+                }
+              }
+
               if (matched) {
                 coords.push({
                   runId,
@@ -980,16 +1002,11 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
                   objective = await orchBridge.getRunObjective(runId);
                   if (objective) runObjectiveCache.set(runId, objective);
                 }
-                const mainSession = projectName
-                  ? Array.from(sessions.values()).find(
-                      (s) => s.repo === projectName && (s.workspace === 'main' || s.workspace === 'master'),
-                    ) ?? null
-                  : null;
                 coords.push({
                   runId,
                   projectName,
-                  workspaceName: mainSession?.workspace ?? null,
-                  worktreeId: mainSession?.worktreeId ?? runWorkers[0]?.worktreeId ?? null,
+                  workspaceName: null,
+                  worktreeId: runWorkers[0]?.worktreeId ?? null,
                   sessionId: null,
                   agent: null,
                   state: null,
