@@ -81,7 +81,7 @@ export function parseCodexDirectUsage(
     readAt,
     sourceUpdatedAt: readAt,
     serverTimestampAvailable: true,
-    resetDetectionCapability: 'reset_timestamp_advance',
+    resetDetectionCapability: 'reset_timestamp_or_unused_null',
     accountFingerprint,
     windows,
   };
@@ -114,12 +114,14 @@ export function parseZaiDirectUsage(
     if (type === 'TOKENS_LIMIT') {
       const pct = clampPercent(item['percentage']);
       const hours = typeof item['number'] === 'number' && item['number'] > 0 ? item['number'] : 5;
+      const isUnusedResetWindow = pct === 0 && nextResetTime === null;
       windows.push({
         quotaKey: `zai-glm:${accountFingerprint}:session`,
         windowKind: 'session',
         windowMinutes: hours * 60,
         usedPercent: pct,
         resetsAt: nextResetTime,
+        ...(isUnusedResetWindow ? { unusedWindowSentinel: true } : {}),
         estimatedOnly: false,
       });
     } else if (type === 'TIME_LIMIT') {
@@ -149,7 +151,7 @@ export function parseZaiDirectUsage(
     readAt,
     sourceUpdatedAt: readAt,
     serverTimestampAvailable: true,
-    resetDetectionCapability: 'reset_timestamp_advance',
+    resetDetectionCapability: 'reset_timestamp_or_unused_null',
     accountFingerprint,
     windows,
   };

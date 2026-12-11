@@ -942,6 +942,81 @@ describe('Codex Independent Review Regression Tests', () => {
     assert.equal(released.lastReleaseReason, 'verified_early_quota_reset');
   });
 
+  it('2026-12-11 Incident Regression: Z.ai 5h reset to unused 0% with null nextResetTime after expectedResetsAt releases latch', () => {
+    const tLatch = Date.parse('2026-12-11T08:02:00Z');
+    const oldExpectedReset = Date.parse('2026-12-11T09:21:11Z');
+    const tAfterReset = Date.parse('2026-12-11T09:39:25Z');
+
+    const rule: QuotaRule = {
+      id: 'zai-glm-5h',
+      enabled: true,
+      quotaKey: 'zai-glm:default:session',
+      stopThresholdPercent: 85,
+    };
+    const fresh: FreshnessAssessment = {
+      state: 'fresh',
+      dataAgeMs: 2_000,
+      allowAutoResume: true,
+      triggerStaleSafetyStop: false,
+      reason: 'within_fresh_threshold',
+    };
+
+    const latched = evaluateQuotaLatch(
+      undefined,
+      rule,
+      {
+        quotaKey: rule.quotaKey,
+        windowKind: 'session',
+        windowMinutes: 300,
+        usedPercent: 90,
+        resetsAt: oldExpectedReset,
+        estimatedOnly: false,
+      },
+      fresh,
+      tLatch,
+      {
+        provider: 'zai-glm',
+        accountFingerprint: 'default',
+        sourceUpdatedAt: tLatch - 1_000,
+        resetDetectionCapability: 'reset_timestamp_or_unused_null',
+      },
+    );
+    assert.equal(latched.latched, true);
+
+    const parsedAfterReset = parseZaiDirectUsage(
+      {
+        code: 200,
+        success: true,
+        data: {
+          limits: [{ type: 'TOKENS_LIMIT', unit: 3, number: 5, percentage: 0 }],
+        },
+      },
+      tAfterReset,
+    );
+    assert.ok(parsedAfterReset);
+    assert.equal(parsedAfterReset.resetDetectionCapability, 'reset_timestamp_or_unused_null');
+    const sessionWin = parsedAfterReset.windows.find((w) => w.quotaKey === 'zai-glm:default:session');
+    assert.equal(sessionWin?.unusedWindowSentinel, true);
+
+    const released = evaluateQuotaLatch(
+      latched,
+      rule,
+      sessionWin,
+      fresh,
+      tAfterReset,
+      {
+        provider: parsedAfterReset.provider,
+        accountFingerprint: parsedAfterReset.accountFingerprint,
+        sourceUpdatedAt: parsedAfterReset.sourceUpdatedAt,
+        ...(parsedAfterReset.resetDetectionCapability !== undefined
+          ? { resetDetectionCapability: parsedAfterReset.resetDetectionCapability }
+          : {}),
+      },
+    );
+    assert.equal(released.latched, false);
+    assert.equal(released.lastReleaseReason, 'verified_unused_new_window_zero');
+  });
+
   it('2026-12-07 Incident Regression: transient storage failure surfaces error (never silent dry_run), recovers on retry, and attributes claude opus alias to zai-glm', async () => {
     const base = createDefaultPersistedState();
     const persisted = {

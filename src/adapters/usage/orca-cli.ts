@@ -69,12 +69,21 @@ function parseWindow(
   const windowMinutes = asFiniteNumber(raw['windowMinutes']);
   const resetsAt = asFiniteNumber(raw['resetsAt']);
 
+  const normalizedResetsAt = resetsAt !== null && resetsAt > 0 ? resetsAt : null;
+  const isZaiUnusedReset =
+    providerId === 'zai-glm' &&
+    kind === 'session' &&
+    validPercent === 0 &&
+    normalizedResetsAt === null &&
+    (raw['resetsAt'] === null || raw['resetsAt'] === undefined);
+
   return {
     quotaKey: `${providerId}:${accountFp}:${suffix}`,
     windowKind: kind,
     windowMinutes,
     usedPercent: validPercent,
-    resetsAt: resetsAt !== null && resetsAt > 0 ? resetsAt : null,
+    resetsAt: normalizedResetsAt,
+    ...(isZaiUnusedReset ? { unusedWindowSentinel: true } : {}),
     estimatedOnly,
   };
 }
@@ -146,7 +155,11 @@ export function parseOrcaAccountListPayload(
       readAt,
       sourceUpdatedAt,
       serverTimestampAvailable: true,
-      resetDetectionCapability: spec.estimatedOnly ? 'none' : 'reset_timestamp_advance',
+      resetDetectionCapability: spec.estimatedOnly
+        ? 'none'
+        : spec.providerId === 'zai-glm'
+          ? 'reset_timestamp_or_unused_null'
+          : 'reset_timestamp_advance',
       accountFingerprint: accountFp,
       windows,
       ...(resetCredits ? { resetCredits } : {}),
