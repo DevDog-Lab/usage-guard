@@ -122,6 +122,7 @@ const UI_TEXT = {
     coordStateIdle: 'Idle',
     coordStateUnknown: 'Unknown',
     openWorkspace: 'Open',
+    dismissWorker: 'Dismiss',
     stopCoordinator: 'Stop',
     freshnessCard: 'Cache Freshness & Safety',
     staleMinutes: 'Stale After (min)',
@@ -266,6 +267,7 @@ const UI_TEXT = {
     coordStateIdle: '待機中',
     coordStateUnknown: '未取得',
     openWorkspace: '開く',
+    dismissWorker: '削除',
     stopCoordinator: '停止',
     freshnessCard: 'キャッシュ鮮度と安全停止',
     staleMinutes: '鮮度切れ判定（分）',
@@ -1014,21 +1016,38 @@ export default function UsageGuardPanel() {
                               {formatProviderName(w.agent ?? 'unknown', lang)}
                               {w.model ? ` · ${w.model}` : ''}
                             </Text>
-                            {canOpen ? (
-                              <Button
-                                size="xs"
-                                variant="outline"
-                                disabled={busy}
-                                onPress={() =>
-                                  void callWorker('worker.open', {
-                                    worktreeId: w.worktreeId,
-                                    terminalHandle: w.terminalHandle,
-                                  })
-                                }
-                              >
-                                {L.openWorkspace}
-                              </Button>
-                            ) : null}
+                            <Row gap="xs" align="center">
+                              {w.trackedByGuard && (w.stopConfirmed || w.holdReason) ? (
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  tone="danger"
+                                  disabled={busy}
+                                  onPress={() =>
+                                    void callWorker('worker.dismiss', {
+                                      dispatchId: w.dispatchId,
+                                    })
+                                  }
+                                >
+                                  {L.dismissWorker}
+                                </Button>
+                              ) : null}
+                              {canOpen ? (
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  disabled={busy}
+                                  onPress={() =>
+                                    void callWorker('worker.open', {
+                                      worktreeId: w.worktreeId,
+                                      terminalHandle: w.terminalHandle,
+                                    })
+                                  }
+                                >
+                                  {L.openWorkspace}
+                                </Button>
+                              ) : null}
+                            </Row>
                           </Row>
                           {w.stopReasons.length > 0 || w.holdReason ? (
                             <Text size="xs" tone="warning">

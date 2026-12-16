@@ -432,7 +432,13 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
 
     const workerViews: PanelWorkerView[] = relevantWorkers.map((w) => {
       const tracked = state.trackedOrchestration[w.dispatchId];
-      const identity = inferOrchestrationWorkerIdentity(w.agent, w.model, claudeRoutedToZai);
+      const effectiveAgent = w.agent ?? tracked?.agent ?? null;
+      const effectiveModel = w.model ?? tracked?.model ?? null;
+      const identity = inferOrchestrationWorkerIdentity(
+        effectiveAgent,
+        effectiveModel,
+        claudeRoutedToZai,
+      );
       const policy = evaluateProviderPolicy(identity.provider, identity.harness, w.dispatchId, identity, now);
       const isWorker = w.role === 'worker';
       return {
@@ -444,8 +450,8 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         projectName: w.projectName ?? null,
         workspaceName: w.workspaceName ?? null,
         threadTitle: w.threadTitle ?? null,
-        agent: w.agent,
-        model: w.model,
+        agent: effectiveAgent,
+        model: effectiveModel,
         surfaceClass: isWorker ? 'orchestration_chat_worker' : 'coordinator_chat',
         state: `${w.outcome ?? 'unknown'} (${w.activity ?? w.liveness ?? 'unknown'})`,
         controllable: canStopOrchestrationWorker(w),
@@ -1421,6 +1427,32 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         });
         if (!res.opened) {
           throw new Error(res.error ?? 'Failed to open workspace');
+        }
+        return buildDashboard(Date.now());
+      }),
+      orca.panels.handle('worker.dismiss', async (input) => {
+        const dispatchId =
+          typeof input === 'string'
+            ? input.trim()
+            : typeof (input as { dispatchId?: unknown })?.dispatchId === 'string'
+              ? String((input as { dispatchId: string }).dispatchId).trim()
+              : '';
+        if (!dispatchId) {
+          throw new Error('dispatchId is required');
+        }
+        if (state.trackedOrchestration[dispatchId]) {
+          const nextTracked = { ...state.trackedOrchestration };
+          delete nextTracked[dispatchId];
+          state = { ...state, trackedOrchestration: nextTracked };
+          audit.record({
+            eventKind: 'reconcile',
+            targetRef: dispatchId,
+            reasonCodes: ['manual_dismiss_tracked_worker'],
+            outcome: `Manually dismissed tracked worker ${dispatchId} from resume standby`,
+            dryRun: state.config.dryRun,
+          });
+          await persistState(Date.now());
+          await runTick(false);
         }
         return buildDashboard(Date.now());
       }),

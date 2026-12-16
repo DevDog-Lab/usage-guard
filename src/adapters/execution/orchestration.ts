@@ -156,6 +156,7 @@ export interface OrchestrationTickEvent {
     | 'resume_held'
     | 'task_already_finished'
     | 'run_already_ended'
+    | 'worker_vanished'
     | 'superseded'
     | 'manual_stop_respected';
   readonly dispatchId: string;
@@ -373,8 +374,13 @@ export class OrchestrationExecutionAdapter {
         continue;
       }
 
-      // 2b. Original finished cleanly on its own
-      if (current && current.outcome === 'succeeded') {
+      // 2b. Original finished cleanly or was cancelled on its own
+      if (
+        current &&
+        (current.outcome === 'succeeded' ||
+          current.outcome === 'cancelled' ||
+          current.outcome === 'canceled')
+      ) {
         nextTracked.delete(dispatchId);
         continue;
       }
@@ -425,6 +431,58 @@ export class OrchestrationExecutionAdapter {
         continue;
       }
 
+      // 2d-pre. Prune finished Tasks, ended Runs, or deleted worktrees even while held on quota/schedule
+      let prefetchedTaskStatus: string | null | undefined;
+      if (this.bridge.getTaskStatus && record.taskId) {
+        try {
+          const ts = await this.bridge.getTaskStatus(record.runId, record.taskId);
+          prefetchedTaskStatus = ts;
+          if (ts === 'completed' || ts === 'cancelled' || ts === 'canceled') {
+            events.push({
+              kind: 'task_already_finished',
+              dispatchId,
+              detail: `Task ${record.taskId} is ${ts}; removed from resume standby`,
+            });
+            nextTracked.delete(dispatchId);
+            continue;
+          }
+        } catch {
+          // Transient CLI error: defer handling to step 2f if resume is eligible
+        }
+      }
+      let prefetchedRunAuth: RunAuthorityInfo | undefined;
+      if (this.bridge.getRunAuthority) {
+        try {
+          const auth = await this.bridge.getRunAuthority(record.runId, record.worktreeId);
+          prefetchedRunAuth = auth;
+          if (
+            auth.status === 'completed' ||
+            auth.status === 'ended' ||
+            auth.status === 'cancelled' ||
+            auth.status === 'canceled'
+          ) {
+            events.push({
+              kind: 'run_already_ended',
+              dispatchId,
+              detail: `Run ${record.runId} is ${auth.status}; removed from resume standby`,
+            });
+            nextTracked.delete(dispatchId);
+            continue;
+          }
+          if (auth.worktreeExists === false) {
+            events.push({
+              kind: 'worker_vanished',
+              dispatchId,
+              detail: `Worktree missing for ${dispatchId}; removed from resume standby`,
+            });
+            nextTracked.delete(dispatchId);
+            continue;
+          }
+        } catch {
+          // Transient CLI error: defer handling to step 2g if resume is eligible
+        }
+      }
+
       // 2e. Check resume eligibility
       const policy = params.policyForTracked(record);
       if (!this.options.autoResume) {
@@ -470,7 +528,10 @@ export class OrchestrationExecutionAdapter {
       // 2f. Pre-resume Task status verification (never re-run completed/cancelled tasks!)
       if (this.bridge.getTaskStatus) {
         try {
-          const taskStatus = await this.bridge.getTaskStatus(record.runId, record.taskId);
+          const taskStatus =
+            prefetchedTaskStatus !== undefined
+              ? prefetchedTaskStatus
+              : await this.bridge.getTaskStatus(record.runId, record.taskId);
           if (
             taskStatus === 'completed' ||
             taskStatus === 'cancelled' ||
@@ -509,7 +570,10 @@ export class OrchestrationExecutionAdapter {
       let callerHandle: string | null = this.options.authorizedCallerForRun?.(record.runId) ?? null;
       if (this.bridge.getRunAuthority) {
         try {
-          const auth = await this.bridge.getRunAuthority(record.runId, record.worktreeId);
+          const auth =
+            prefetchedRunAuth !== undefined
+              ? prefetchedRunAuth
+              : await this.bridge.getRunAuthority(record.runId, record.worktreeId);
           if (
             auth.status === 'completed' ||
             auth.status === 'ended' ||
@@ -525,12 +589,12 @@ export class OrchestrationExecutionAdapter {
             continue;
           }
           if (auth.worktreeExists === false) {
-            nextTracked.set(dispatchId, { ...record, holdReason: 'worktree_missing' });
             events.push({
-              kind: 'resume_held',
+              kind: 'worker_vanished',
               dispatchId,
-              detail: `Worktree missing for ${dispatchId}; holding resume`,
+              detail: `Worktree missing for ${dispatchId}; removed from resume standby`,
             });
+            nextTracked.delete(dispatchId);
             continue;
           }
           if (auth.coordinatorHandle && auth.coordinatorHandle !== callerHandle) {

@@ -1085,4 +1085,98 @@ describe('Codex Independent Review Regression Tests', () => {
     assert.equal(inferOrchestrationWorkerIdentity('claude', 'haiku', true).provider, 'zai-glm');
     assert.equal(inferOrchestrationWorkerIdentity('claude', 'opus', false).provider, 'anthropic');
   });
+
+  it('prunes finished Task, ended Run, or missing worktree even while held on weekly quota latch', async () => {
+    const now = Date.UTC(2026, 11, 16, 14, 30, 0);
+    const heldPolicy: PolicyEvaluation = {
+      activeStopReasons: [
+        { kind: 'quota', code: 'quota:codex:default:weekly', detail: '95%' },
+      ],
+      waivedStopReasons: [],
+      shouldStop: true,
+      eligibleForAutoResume: false,
+      resumeBlockers: ['quota:codex:default:weekly'],
+    };
+
+    const makeTracked = (dispatchId: string, taskId: string, runId: string) => ({
+      dispatchId,
+      runId,
+      taskId,
+      worktreeId: `/wt/${dispatchId}`,
+      agent: 'codex',
+      model: 'gpt-5.4',
+      effort: 'high',
+      stopStartedAt: now - 300_000,
+      stopConfirmedAt: now - 290_000,
+      stopRequestId: `req_${dispatchId}`,
+      stopError: null,
+      attempts: 0,
+      lastAttemptAt: null,
+      retryFromDispatchId: null,
+      replacementDispatchId: null,
+      resumeRequestId: null,
+      resumeError: null,
+      resumeUncertain: false,
+      resumeFailed: false,
+    });
+
+    const bridge: OrchestrationCliBridge = {
+      async listWorkers() {
+        return [];
+      },
+      async getWorkerLaunchEffort() {
+        return null;
+      },
+      async getTaskStatus(_runId, taskId) {
+        if (taskId === 'task_done') return 'completed';
+        if (taskId === 'task_cancelled') return 'cancelled';
+        return 'blocked';
+      },
+      async getRunAuthority(runId) {
+        if (runId === 'run_ended') {
+          return { status: 'completed', coordinatorHandle: null, worktreeExists: true };
+        }
+        if (runId === 'run_missing_wt') {
+          return { status: 'active', coordinatorHandle: null, worktreeExists: false };
+        }
+        return { status: 'active', coordinatorHandle: null, worktreeExists: true };
+      },
+      async stopWorker() {
+        return { state: 'stopped', processAction: 'terminated' };
+      },
+      async startWorkerRetry() {
+        return { dispatchId: 'ctx_never' };
+      },
+    };
+
+    const adapter = new OrchestrationExecutionAdapter(bridge, {
+      dryRun: false,
+      autoResume: true,
+      nowFn: () => now,
+    });
+
+    const res = await adapter.reconcileTick({
+      workers: [],
+      tracked: new Map([
+        ['ctx_task_done', makeTracked('ctx_task_done', 'task_done', 'run_active')],
+        ['ctx_task_cancel', makeTracked('ctx_task_cancel', 'task_cancelled', 'run_active')],
+        ['ctx_run_ended', makeTracked('ctx_run_ended', 'task_blocked_1', 'run_ended')],
+        ['ctx_wt_gone', makeTracked('ctx_wt_gone', 'task_blocked_2', 'run_missing_wt')],
+        ['ctx_legit_hold', makeTracked('ctx_legit_hold', 'task_blocked_3', 'run_active')],
+      ]),
+      policyForWorker: () => heldPolicy,
+      policyForTracked: () => heldPolicy,
+      legacySkillActive: false,
+    });
+
+    assert.equal(res.nextTracked.has('ctx_task_done'), false);
+    assert.equal(res.nextTracked.has('ctx_task_cancel'), false);
+    assert.equal(res.nextTracked.has('ctx_run_ended'), false);
+    assert.equal(res.nextTracked.has('ctx_wt_gone'), false);
+    assert.equal(res.nextTracked.has('ctx_legit_hold'), true);
+    assert.equal(res.nextTracked.get('ctx_legit_hold')?.holdReason, 'quota:codex:default:weekly');
+    assert.ok(res.events.some((e) => e.dispatchId === 'ctx_task_done' && e.kind === 'task_already_finished'));
+    assert.ok(res.events.some((e) => e.dispatchId === 'ctx_run_ended' && e.kind === 'run_already_ended'));
+    assert.ok(res.events.some((e) => e.dispatchId === 'ctx_wt_gone' && e.kind === 'worker_vanished'));
+  });
 });
