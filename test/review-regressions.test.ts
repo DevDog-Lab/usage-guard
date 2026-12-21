@@ -1084,6 +1084,8 @@ describe('Codex Independent Review Regression Tests', () => {
     assert.equal(inferOrchestrationWorkerIdentity('claude', 'sonnet', true).provider, 'zai-glm');
     assert.equal(inferOrchestrationWorkerIdentity('claude', 'haiku', true).provider, 'zai-glm');
     assert.equal(inferOrchestrationWorkerIdentity('claude', 'opus', false).provider, 'anthropic');
+    assert.equal(inferOrchestrationWorkerIdentity('claude', null, true).provider, 'zai-glm');
+    assert.equal(inferOrchestrationWorkerIdentity('claude', null, false).provider, 'anthropic');
   });
 
   it('prunes finished Task, ended Run, or missing worktree even while held on weekly quota latch', async () => {

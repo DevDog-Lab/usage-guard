@@ -54,6 +54,12 @@ import { evaluateTargetPolicy } from './core/policy.ts';
 import { evaluateQuotaLatch } from './core/quota-latch.ts';
 import { findNextScheduleTransition, validateScheduleRule } from './core/schedule.ts';
 import {
+  isEligibleStandaloneChat,
+  reconcileStandaloneChats,
+  STANDALONE_STOP_PROMPT,
+  type TrackedStandaloneChat,
+} from './core/standalone-chat.ts';
+import {
   createDefaultPersistedState,
   PersistentGuardStore,
   type PersistedGuardState,
@@ -82,6 +88,7 @@ import type {
   DashboardSnapshot,
   GuardHealthSummary,
   PanelCoordinatorView,
+  PanelStandaloneChatView,
   PanelWorkerView,
   UsageWithFreshness,
 } from './protocol.ts';
@@ -210,7 +217,13 @@ export function inferOrchestrationWorkerIdentity(
         confidence: 'verified',
       };
     }
-    if (normModel.startsWith('claude') || normModel.includes('sonnet') || normModel.includes('opus') || normModel.includes('haiku')) {
+    if (
+      normModel === '' ||
+      normModel.startsWith('claude') ||
+      normModel.includes('sonnet') ||
+      normModel.includes('opus') ||
+      normModel.includes('haiku')
+    ) {
       return {
         harness,
         surface: 'chat',
@@ -341,6 +354,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
   let latestSnapshots: readonly UsageSnapshot[] = [];
   let latestWorkers: readonly OrchestrationWorkerSnapshot[] = [];
   let latestCoordinators: readonly PanelCoordinatorView[] = [];
+  let latestStandaloneChats: readonly PanelStandaloneChatView[] = [];
   const coordinatorSessionByRun = new Map<string, string>();
   const runObjectiveCache = new Map<string, string>();
   let claudeRoutedToZai = false;
@@ -476,9 +490,11 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     const hasStaleCache = usageWithFreshness.some(
       (u) => u.snapshot.status === 'ok' && u.freshness.state === 'stale',
     );
-    const hasTrackedPending = Object.values(state.trackedOrchestration).some(
-      (t) => t.stopConfirmedAt !== null && t.replacementDispatchId === null,
-    );
+    const hasTrackedPending =
+      Object.values(state.trackedOrchestration).some(
+        (t) => t.stopConfirmedAt !== null && t.replacementDispatchId === null,
+      ) ||
+      Object.values(state.trackedStandaloneChats ?? {}).some((t) => t.stopConfirmedAt !== null);
     const isResuming = Object.values(state.trackedOrchestration).some(
       (t) => t.replacementDispatchId !== null,
     );
@@ -553,6 +569,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       latches: Object.values(state.quotaLatches),
       workers: workerViews,
       coordinators: latestCoordinators,
+      standaloneChats: latestStandaloneChats,
       overrides: state.overrides,
       manualPausedTargets: state.manualPausedTargets,
       nextTransitionAt,
@@ -1166,6 +1183,97 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
             }
           }
         }
+
+        // 4a-2. Reconcile standalone Native Chat sessions (interrupt via --now & auto-resume after reset/clear)
+        if (latestAgentSessions.size > 0) {
+          const excludedSessionIds = new Set<string>();
+          for (const w of latestWorkers) {
+            if (w.sessionId) excludedSessionIds.add(w.sessionId);
+          }
+          for (const c of latestCoordinators) {
+            if (c.sessionId) excludedSessionIds.add(c.sessionId);
+          }
+          for (const sid of coordinatorSessionByRun.values()) {
+            excludedSessionIds.add(sid);
+          }
+          const standaloneTrackedMap = new Map<string, TrackedStandaloneChat>(
+            Object.entries(state.trackedStandaloneChats ?? {}),
+          );
+          const standaloneRes = await reconcileStandaloneChats({
+            sessions: Array.from(latestAgentSessions.values()),
+            excludedSessionIds,
+            tracked: standaloneTrackedMap,
+            policyForSession: (s) => {
+              const id = inferOrchestrationWorkerIdentity(s.agent, null, claudeRoutedToZai);
+              return evaluateProviderPolicy(id.provider, id.harness, s.orcaSessionId, id, Date.now());
+            },
+            policyForTracked: (rec) => {
+              const id = inferOrchestrationWorkerIdentity(rec.agent, null, claudeRoutedToZai);
+              return evaluateProviderPolicy(id.provider, id.harness, rec.sessionId, id, Date.now());
+            },
+            sendMessage: (sid, text, opts) => orchBridge.sendAgentMessage(sid, text, opts),
+            dryRun: state.config.dryRun,
+            autoResume: state.config.autoResume,
+            legacySkillActive: latestLegacyConflict.active,
+            now: Date.now(),
+          });
+          const nextStandaloneObj: Record<string, TrackedStandaloneChat> = {};
+          for (const [k, v] of standaloneRes.nextTracked) nextStandaloneObj[k] = v;
+          state = { ...state, trackedStandaloneChats: nextStandaloneObj };
+
+          for (const ev of standaloneRes.events) {
+            audit.record({
+              eventKind:
+                ev.kind === 'standalone_resumed' || ev.kind === 'standalone_resume_failed'
+                  ? 'orchestration_resume'
+                  : ev.kind === 'standalone_stop_sent' ||
+                      ev.kind === 'standalone_stop_failed' ||
+                      ev.kind === 'standalone_stop_confirmed' ||
+                      ev.kind === 'standalone_dry_run_skip'
+                    ? 'interrupt'
+                    : 'reconcile',
+              targetRef: ev.sessionId,
+              reasonCodes: [ev.kind],
+              outcome: ev.detail,
+              dryRun: state.config.dryRun,
+            });
+          }
+        }
+      }
+
+      // Build panel view for active or tracked standalone chats
+      if (lastError === null && latestAgentSessions.size > 0) {
+        const excluded = new Set<string>();
+        for (const w of latestWorkers) {
+          if (w.sessionId) excluded.add(w.sessionId);
+        }
+        for (const c of latestCoordinators) {
+          if (c.sessionId) excluded.add(c.sessionId);
+        }
+        for (const sid of coordinatorSessionByRun.values()) {
+          excluded.add(sid);
+        }
+        const trackedStandalone = state.trackedStandaloneChats ?? {};
+        const views: PanelStandaloneChatView[] = [];
+        for (const s of latestAgentSessions.values()) {
+          const rec = trackedStandalone[s.orcaSessionId];
+          if (!rec && (!isEligibleStandaloneChat(s, excluded) || s.state !== 'working')) {
+            continue;
+          }
+          views.push({
+            sessionId: s.orcaSessionId,
+            projectName: s.repo ?? rec?.repo ?? null,
+            workspaceName: s.workspace ?? rec?.workspace ?? null,
+            worktreeId: s.worktreeId ?? rec?.worktreeId ?? null,
+            agent: s.agent ?? rec?.agent ?? null,
+            state: s.state,
+            threadTitle: s.title ?? rec?.title ?? null,
+            trackedByGuard: rec !== undefined,
+            stopConfirmed: rec?.stopConfirmedAt !== null && rec?.stopConfirmedAt !== undefined,
+            holdReason: rec?.holdReason ?? null,
+          });
+        }
+        latestStandaloneChats = views;
       }
 
       // 4b. Post-reset automatic health checks (zero-token, anomaly-only notifications)
@@ -1487,6 +1595,59 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         await persistState(Date.now());
         if (!res.ok) {
           throw new Error(res.error ?? 'Failed to stop coordinator');
+        }
+        return buildDashboard(Date.now());
+      }),
+      orca.panels.handle('standalone.stopNow', async (input) => {
+        const req = (input && typeof input === 'object' ? input : {}) as {
+          sessionId?: string | null;
+          projectName?: string | null;
+        };
+        const sessionId = typeof req.sessionId === 'string' && req.sessionId.trim() ? req.sessionId.trim() : null;
+        if (!sessionId) {
+          throw new Error('Standalone chat session ID is not available');
+        }
+        const res = await orchBridge.sendAgentMessage(sessionId, STANDALONE_STOP_PROMPT, { now: true });
+        const label = (typeof req.projectName === 'string' && req.projectName) || sessionId;
+        audit.record({
+          eventKind: 'interrupt',
+          targetRef: label,
+          reasonCodes: [res.ok ? 'manual_standalone_stop_now' : 'manual_standalone_stop_now_failed'],
+          outcome: res.ok
+            ? `Sent immediate --now stop to standalone chat (${label})`
+            : `Failed to send --now stop to standalone chat (${label}): ${res.error ?? 'unknown'}`,
+          dryRun: state.config.dryRun,
+        });
+        await persistState(Date.now());
+        if (!res.ok) {
+          throw new Error(res.error ?? 'Failed to stop standalone chat');
+        }
+        return buildDashboard(Date.now());
+      }),
+      orca.panels.handle('standalone.dismiss', async (input) => {
+        const sessionId =
+          typeof input === 'string'
+            ? input.trim()
+            : typeof (input as { sessionId?: unknown })?.sessionId === 'string'
+              ? String((input as { sessionId: string }).sessionId).trim()
+              : '';
+        if (!sessionId) {
+          throw new Error('sessionId is required');
+        }
+        const existing = state.trackedStandaloneChats ?? {};
+        if (existing[sessionId]) {
+          const nextStandalone = { ...existing };
+          delete nextStandalone[sessionId];
+          state = { ...state, trackedStandaloneChats: nextStandalone };
+          audit.record({
+            eventKind: 'reconcile',
+            targetRef: sessionId,
+            reasonCodes: ['manual_dismiss_standalone_chat'],
+            outcome: `Manually dismissed standalone chat ${sessionId} from auto-resume standby`,
+            dryRun: state.config.dryRun,
+          });
+          await persistState(Date.now());
+          await runTick(false);
         }
         return buildDashboard(Date.now());
       }),

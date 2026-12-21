@@ -1,5 +1,6 @@
 import type { AuditEntry } from './audit.ts';
 import type { TrackedOrchestrationWorker } from '../adapters/execution/orchestration.ts';
+import type { TrackedStandaloneChat } from './standalone-chat.ts';
 import {
   createDefaultHealthMonitorState,
   type PersistedHealthMonitorState,
@@ -61,6 +62,7 @@ export interface PersistedGuardState {
   readonly quotaLatches: Record<string, QuotaLatchState>;
   readonly activeScheduleStops: Record<string, { readonly ruleId: string; readonly since: number }>;
   readonly trackedOrchestration: Record<string, TrackedOrchestrationWorker>;
+  readonly trackedStandaloneChats?: Record<string, TrackedStandaloneChat>;
   readonly sessionLedger: Record<string, SessionLedgerEntry>;
   readonly observedIdentities: Record<string, SessionIdentity>;
   readonly manualPausedTargets: readonly string[];
@@ -130,6 +132,7 @@ export function createDefaultPersistedState(): PersistedGuardState {
     quotaLatches: {},
     activeScheduleStops: {},
     trackedOrchestration: {},
+    trackedStandaloneChats: {},
     sessionLedger: {},
     observedIdentities: {},
     manualPausedTargets: [],
@@ -226,6 +229,9 @@ export function hydratePersistedState(raw: unknown): PersistedGuardState {
       : {},
     trackedOrchestration: isRecord(raw['trackedOrchestration'])
       ? (raw['trackedOrchestration'] as Record<string, TrackedOrchestrationWorker>)
+      : {},
+    trackedStandaloneChats: isRecord(raw['trackedStandaloneChats'])
+      ? (raw['trackedStandaloneChats'] as Record<string, TrackedStandaloneChat>)
       : {},
     sessionLedger: isRecord(raw['sessionLedger'])
       ? (raw['sessionLedger'] as Record<string, SessionLedgerEntry>)

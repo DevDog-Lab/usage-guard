@@ -90,6 +90,19 @@ export interface PanelCoordinatorView {
   readonly activeWorkerCount: number;
 }
 
+export interface PanelStandaloneChatView {
+  readonly sessionId: string;
+  readonly projectName: string | null;
+  readonly workspaceName: string | null;
+  readonly worktreeId: string | null;
+  readonly agent: string | null;
+  readonly state: string | null;
+  readonly threadTitle: string | null;
+  readonly trackedByGuard: boolean;
+  readonly stopConfirmed: boolean;
+  readonly holdReason: string | null;
+}
+
 export interface DashboardSnapshot {
   readonly generatedAt: number;
   readonly statusKind: StatusBarStateKind;
@@ -100,6 +113,7 @@ export interface DashboardSnapshot {
   readonly latches: readonly QuotaLatchState[];
   readonly workers: readonly PanelWorkerView[];
   readonly coordinators: readonly PanelCoordinatorView[];
+  readonly standaloneChats?: readonly PanelStandaloneChatView[];
   readonly overrides: readonly TemporaryOverride[];
   readonly manualPausedTargets: readonly string[];
   readonly nextTransitionAt: number | null;

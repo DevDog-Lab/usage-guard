@@ -43,6 +43,7 @@ function extractProjectFallbackFromWorktreeId(worktreeId: string | null): {
 
 export interface AgentSessionMetadata {
   readonly orcaSessionId: string;
+  readonly kind: string | null;
   readonly repo: string | null;
   readonly workspace: string | null;
   readonly title: string | null;
@@ -99,6 +100,7 @@ export function parseAgentSessionMetadata(payload: unknown): ReadonlyMap<string,
     if (!id) continue;
     map.set(id, {
       orcaSessionId: id,
+      kind: asStringOrNull(item['kind']),
       repo: asStringOrNull(item['repo']),
       workspace: asStringOrNull(item['workspace']),
       title: asStringOrNull(item['title']),

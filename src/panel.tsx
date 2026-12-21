@@ -117,6 +117,8 @@ const UI_TEXT = {
     workersCard: 'Monitored Workers',
     noWorkers: 'No active orchestration workers.',
     coordinatorsCard: 'Active Coordinators (Read-only)',
+    standaloneChatsCard: 'Standalone Chats (Interrupt & Auto-Resume)',
+    standaloneStateWaiting: 'Waiting Reset',
     workerCountLabel: 'workers',
     coordStateWorking: 'Working',
     coordStateIdle: 'Idle',
@@ -262,6 +264,8 @@ const UI_TEXT = {
     workersCard: '監視対象 Worker',
     noWorkers: '稼働中のオーケストレーション Worker はありません。',
     coordinatorsCard: '稼働中の司令塔（読み取り専用）',
+    standaloneChatsCard: '単独チャット（自動停止＆再開対象）',
+    standaloneStateWaiting: '再開待機中',
     workerCountLabel: 'Worker',
     coordStateWorking: '処理中',
     coordStateIdle: '待機中',
@@ -1061,6 +1065,108 @@ export default function UsageGuardPanel() {
                 </Stack>
               )}
             </Card>
+
+            {(snap.standaloneChats?.length ?? 0) > 0 ? (
+              <Card title={L.standaloneChatsCard}>
+                <Stack gap="xs">
+                  {(snap.standaloneChats ?? []).map((sc) => {
+                    const projectLabel = sc.projectName
+                      ? sc.workspaceName && sc.workspaceName !== sc.projectName
+                        ? `${sc.projectName} · ${sc.workspaceName}`
+                        : sc.projectName
+                      : sc.sessionId;
+                    return (
+                      <Box key={sc.sessionId} border radius="sm" padding="sm">
+                        <Stack gap="xs">
+                          <Row justify="between" align="center" wrap>
+                            <Text weight="semibold" size="sm">
+                              {projectLabel}
+                            </Text>
+                            <Badge
+                              tone={
+                                sc.trackedByGuard && sc.stopConfirmed
+                                  ? 'warning'
+                                  : sc.state === 'working'
+                                    ? 'accent'
+                                    : 'neutral'
+                              }
+                            >
+                              {sc.trackedByGuard && sc.stopConfirmed
+                                ? L.standaloneStateWaiting
+                                : sc.state === 'working'
+                                  ? L.coordStateWorking
+                                  : L.coordStateIdle}
+                            </Badge>
+                          </Row>
+                          {sc.threadTitle ? (
+                            <Text size="xs" weight="medium">
+                              {sc.threadTitle}
+                            </Text>
+                          ) : null}
+                          <Row justify="between" align="center" wrap>
+                            <Text size="xs" muted>
+                              {sc.agent ? formatProviderName(sc.agent, lang) : L.unknown}
+                            </Text>
+                            <Row gap="xs" align="center">
+                              {sc.trackedByGuard ? (
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  tone="danger"
+                                  disabled={busy}
+                                  onPress={() =>
+                                    void callWorker('standalone.dismiss', {
+                                      sessionId: sc.sessionId,
+                                    })
+                                  }
+                                >
+                                  {L.dismissWorker}
+                                </Button>
+                              ) : sc.state === 'working' ? (
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  tone="danger"
+                                  disabled={busy}
+                                  onPress={() =>
+                                    void callWorker('standalone.stopNow', {
+                                      sessionId: sc.sessionId,
+                                      projectName: sc.projectName,
+                                    })
+                                  }
+                                >
+                                  {L.stopCoordinator}
+                                </Button>
+                              ) : null}
+                              {sc.worktreeId ? (
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  disabled={busy}
+                                  onPress={() =>
+                                    void callWorker('worker.open', {
+                                      worktreeId: sc.worktreeId,
+                                      terminalHandle: null,
+                                    })
+                                  }
+                                >
+                                  {L.openWorkspace}
+                                </Button>
+                              ) : null}
+                            </Row>
+                          </Row>
+                          {sc.holdReason ? (
+                            <Text size="xs" tone="warning">
+                              {`hold:${sc.holdReason}`}
+                            </Text>
+                          ) : null}
+                        </Stack>
+                      </Box>
+                    );
+                  })}
+                </Stack>
+              </Card>
+            ) : null}
 
             <Card title={L.masterCard}>
               <Stack gap="sm">
