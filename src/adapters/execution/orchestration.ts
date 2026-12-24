@@ -688,6 +688,9 @@ export class OrchestrationExecutionAdapter {
             // If a Native Chat coordinator session exists for this Run, it is NOT vacant:
             // never steal run-use (which would divert future `worker_done` notifications away from the coordinator).
             if (record.coordinatorWokenAt && this.options.hasLiveCoordinatorSession?.(record.runId)) {
+              if (record.holdReason !== 'coordinator_woken') {
+                nextTracked.set(dispatchId, { ...record, holdReason: 'coordinator_woken' });
+              }
               continue;
             }
             // Step 2 (180s fallback for truly vacant/headless Runs): auto-bind monitoring terminal & resume directly

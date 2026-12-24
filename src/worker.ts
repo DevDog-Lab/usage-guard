@@ -1672,43 +1672,97 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
           }
         }
 
-        // 2. Force-refresh usage & reconcile tracked workers
+        // 2. Force-refresh usage & reconcile tracked workers (prunes finished tasks/runs first)
         await runTick(true);
 
-        // 3. Wake coordinators for all Runs that still have idle `in_progress (done)` workers
+        // 3. Wake coordinators for ALL Runs that have either idle `in_progress (done)` workers
+        //    OR tracked stopped workers still waiting in standby (lifting any prior emergency/manual stop).
         const allowlist = state.config.allowedRunIds ?? [];
-        const idleByRun = new Map<string, { worktreeId: string | null; dispatchIds: string[] }>();
+        const wakeByRun = new Map<
+          string,
+          {
+            worktreeId: string | null;
+            idleDispatchIds: string[];
+            stoppedItems: Array<{ dispatchId: string; taskId: string | null }>;
+          }
+        >();
         for (const w of latestWorkers) {
           if (w.role !== 'worker') continue;
           if (w.outcome !== 'in_progress' || w.activity !== 'done') continue;
           if (allowlist.length > 0 && !allowlist.includes(w.runId)) continue;
-          const entry = idleByRun.get(w.runId) ?? { worktreeId: w.worktreeId, dispatchIds: [] };
+          const entry = wakeByRun.get(w.runId) ?? {
+            worktreeId: w.worktreeId,
+            idleDispatchIds: [],
+            stoppedItems: [],
+          };
           if (!entry.worktreeId && w.worktreeId) entry.worktreeId = w.worktreeId;
-          entry.dispatchIds.push(w.dispatchId);
-          idleByRun.set(w.runId, entry);
+          entry.idleDispatchIds.push(w.dispatchId);
+          wakeByRun.set(w.runId, entry);
+        }
+        for (const rec of Object.values(state.trackedOrchestration)) {
+          if (rec.stopConfirmedAt === null || rec.replacementDispatchId !== null) continue;
+          if (allowlist.length > 0 && !allowlist.includes(rec.runId)) continue;
+          const entry = wakeByRun.get(rec.runId) ?? {
+            worktreeId: rec.worktreeId,
+            idleDispatchIds: [],
+            stoppedItems: [],
+          };
+          if (!entry.worktreeId && rec.worktreeId) entry.worktreeId = rec.worktreeId;
+          entry.stoppedItems.push({ dispatchId: rec.dispatchId, taskId: rec.taskId });
+          wakeByRun.set(rec.runId, entry);
         }
 
         let wokeRuns = 0;
         const failedRuns: string[] = [];
-        for (const [runId, info] of idleByRun) {
+        const nextTrackedAfterWake: Record<string, TrackedOrchestrationWorker> = {
+          ...state.trackedOrchestration,
+        };
+        for (const [runId, info] of wakeByRun) {
+          const lines: string[] = [
+            'ユーザー操作により Usage Guard の「強制リスタート＆全プロジェクト再開」が実行されました。過去の緊急停止・手動停止は解除されています。',
+          ];
+          if (info.stoppedItems.length > 0) {
+            lines.push('以下の停止中 Worker を再開して作業を進めてください:');
+            for (const item of info.stoppedItems) {
+              lines.push(
+                `- dispatch ${item.dispatchId} (task ${item.taskId ?? '?'}): orca orchestration worker-start --retry-of ${item.dispatchId}${item.taskId ? ` --task ${item.taskId}` : ''} --run ${runId}`,
+              );
+            }
+          }
+          if (info.idleDispatchIds.length > 0) {
+            lines.push(
+              `また in_progress (done) のまま待機している Worker (${info.idleDispatchIds.join(', ')}) があれば確認し、再開対象を動かしてください。`,
+            );
+          }
           const ok = await orchBridge.wakeRunCoordinator(
             runId,
-            'Usage Guard: 強制リスタート — 停止中Workerを再開してください',
-            `ユーザー操作により Usage Guard の強制リスタート＆再開が実行されました。in_progress (done) のまま停止している Worker (${info.dispatchIds.join(', ')}) を確認し、再開対象を動かしてください（意図的に待機させているものはそのままにしてください）。`,
+            'Usage Guard: 緊急停止解除・強制リスタート — 停止中Workerを再開してください',
+            lines.join('\n'),
             info.worktreeId,
           );
           if (ok) {
             wokeRuns += 1;
+            for (const item of info.stoppedItems) {
+              const prev = nextTrackedAfterWake[item.dispatchId];
+              if (prev) {
+                nextTrackedAfterWake[item.dispatchId] = {
+                  ...prev,
+                  coordinatorWokenAt: now,
+                  holdReason: 'coordinator_woken',
+                };
+              }
+            }
           } else {
             failedRuns.push(runId);
           }
         }
+        state = { ...state, trackedOrchestration: nextTrackedAfterWake };
 
         audit.record({
           eventKind: 'system',
           targetRef: 'worker',
           reasonCodes: ['manual_force_restart_and_resume'],
-          outcome: `Manual force restart triggered (wokeRuns=${wokeRuns}/${idleByRun.size}${failedRuns.length > 0 ? `, failed=${failedRuns.join(',')}` : ''}); reloading plugin`,
+          outcome: `Manual force restart triggered (wokeRuns=${wokeRuns}/${wakeByRun.size}${failedRuns.length > 0 ? `, failed=${failedRuns.join(',')}` : ''}); reloading plugin`,
           dryRun: state.config.dryRun,
         });
         await persistState(now);
@@ -1868,11 +1922,25 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       orca.panels.handle('manual.togglePause', async (input) => {
         const target = typeof input === 'string' ? input : '*';
         const exists = state.manualPausedTargets.includes(target);
+        let nextTracked = state.trackedOrchestration;
+        if (exists && Object.keys(state.trackedOrchestration).length > 0) {
+          // Resuming from manual pause: clear coordinatorWokenAt so coordinators get a fresh wake notice
+          const cleared: Record<string, TrackedOrchestrationWorker> = {};
+          for (const [k, rec] of Object.entries(state.trackedOrchestration)) {
+            cleared[k] = {
+              ...rec,
+              coordinatorWokenAt: null,
+              holdReason: rec.holdReason === 'manual_pause' ? null : (rec.holdReason ?? null),
+            };
+          }
+          nextTracked = cleared;
+        }
         state = {
           ...state,
           manualPausedTargets: exists
             ? state.manualPausedTargets.filter((t) => t !== target)
             : [...state.manualPausedTargets, target],
+          trackedOrchestration: nextTracked,
         };
         await persistState(Date.now());
         await runTick(false);
