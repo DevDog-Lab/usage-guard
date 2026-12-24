@@ -1181,4 +1181,102 @@ describe('Codex Independent Review Regression Tests', () => {
     assert.ok(res.events.some((e) => e.dispatchId === 'ctx_run_ended' && e.kind === 'run_already_ended'));
     assert.ok(res.events.some((e) => e.dispatchId === 'ctx_wt_gone' && e.kind === 'worker_vanished'));
   });
+
+  it('re-wakes an idle Native Chat coordinator once after 5 minutes and clears stale manual_pause holdReason', async () => {
+    const t0 = Date.UTC(2026, 11, 24, 15, 0, 0);
+    let now = t0;
+    let wakeCalls = 0;
+    const clearPolicy: PolicyEvaluation = {
+      activeStopReasons: [],
+      waivedStopReasons: [],
+      shouldStop: false,
+      eligibleForAutoResume: true,
+      resumeBlockers: [],
+    };
+    const bridge: OrchestrationCliBridge = {
+      async listWorkers() {
+        return [];
+      },
+      async getWorkerLaunchEffort() {
+        return null;
+      },
+      async getTaskStatus() {
+        return 'blocked';
+      },
+      async getRunAuthority() {
+        return { status: 'active', coordinatorHandle: null, worktreeExists: true };
+      },
+      async wakeRunCoordinator() {
+        wakeCalls += 1;
+        return true;
+      },
+      async stopWorker() {
+        return { state: 'stopped', processAction: 'terminated' };
+      },
+      async startWorkerRetry() {
+        return { dispatchId: 'ctx_never' };
+      },
+    };
+    const adapter = new OrchestrationExecutionAdapter(bridge, {
+      dryRun: false,
+      autoResume: true,
+      hasLiveCoordinatorSession: () => true,
+      isRunCoordinatorWorking: () => false,
+      nowFn: () => now,
+    });
+
+    const initial = new Map([
+      [
+        'ctx_stuck',
+        {
+          dispatchId: 'ctx_stuck',
+          runId: 'run_1',
+          taskId: 'task_1',
+          worktreeId: '/wt/1',
+          agent: 'claude',
+          model: 'glm-5.4',
+          effort: 'high',
+          stopStartedAt: t0 - 600_000,
+          stopConfirmedAt: t0 - 590_000,
+          stopRequestId: 'req_1',
+          stopError: null,
+          attempts: 0,
+          lastAttemptAt: null,
+          retryFromDispatchId: null,
+          replacementDispatchId: null,
+          resumeRequestId: null,
+          resumeError: null,
+          resumeUncertain: false,
+          resumeFailed: false,
+          holdReason: 'manual_pause',
+          coordinatorWokenAt: t0 - 301_000,
+          coordinatorWakeAttempts: 1,
+        },
+      ],
+    ]);
+
+    // After 5m idle: sends 1 re-wake (attempt 2/2) and clears stale manual_pause holdReason
+    const r1 = await adapter.reconcileTick({
+      workers: [],
+      tracked: initial,
+      policyForWorker: () => clearPolicy,
+      policyForTracked: () => clearPolicy,
+      legacySkillActive: false,
+    });
+    assert.equal(wakeCalls, 1);
+    assert.equal(r1.nextTracked.get('ctx_stuck')?.holdReason, 'coordinator_woken');
+    assert.equal(r1.nextTracked.get('ctx_stuck')?.coordinatorWakeAttempts, 2);
+
+    // Another 10m later: capped at 2 attempts, does NOT spam
+    now = t0 + 600_000;
+    const r2 = await adapter.reconcileTick({
+      workers: [],
+      tracked: r1.nextTracked,
+      policyForWorker: () => clearPolicy,
+      policyForTracked: () => clearPolicy,
+      legacySkillActive: false,
+    });
+    assert.equal(wakeCalls, 1);
+    assert.equal(r2.nextTracked.get('ctx_stuck')?.holdReason, 'coordinator_woken');
+  });
 });

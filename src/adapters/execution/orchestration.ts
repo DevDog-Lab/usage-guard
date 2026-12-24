@@ -68,6 +68,8 @@ export interface TrackedOrchestrationWorker {
   readonly holdReason?: string | null;
   /** Epoch ms when Usage Guard sent a wake message to the Run's coordinator (Native Chat preservation). */
   readonly coordinatorWokenAt?: number | null;
+  /** Number of wake notifications sent to the Run's coordinator for this stop cycle. */
+  readonly coordinatorWakeAttempts?: number;
 }
 
 export interface RunAuthorityInfo {
@@ -105,6 +107,8 @@ export interface OrchestrationCliBridge {
 }
 
 export const COORDINATOR_WAKE_GRACE_MS = 180_000;
+export const COORDINATOR_REWAKE_INTERVAL_MS = 300_000;
+export const MAX_COORDINATOR_WAKE_ATTEMPTS = 2;
 
 export interface OrchestrationAdapterOptions {
   readonly dryRun: boolean;
@@ -640,7 +644,7 @@ export class OrchestrationExecutionAdapter {
               const woken = await this.bridge.wakeRunCoordinator(
                 record.runId,
                 'Usage Guard: Quota reset — please resume stopped worker',
-                `Quota/schedule stop cleared for dispatch ${record.dispatchId} (task ${record.taskId}). Please resume this task with:\norca orchestration worker-start --retry-of ${record.dispatchId} --task ${record.taskId} --run ${record.runId}\n(Usage Guard did NOT take over run-use so worker_done will continue waking you.)`,
+                `Quota/schedule/manual stop cleared for dispatch ${record.dispatchId} (task ${record.taskId}). Any prior Usage Guard stop instruction is lifted. Please resume this task with:\norca orchestration worker-start --retry-of ${record.dispatchId} --task ${record.taskId} --run ${record.runId}\n(Usage Guard did NOT take over run-use so worker_done will continue waking you.)`,
                 record.worktreeId,
               );
               if (woken) {
@@ -648,6 +652,7 @@ export class OrchestrationExecutionAdapter {
                   ...record,
                   holdReason: 'coordinator_woken',
                   coordinatorWokenAt: now,
+                  coordinatorWakeAttempts: (record.coordinatorWakeAttempts ?? 0) + 1,
                 });
                 events.push({
                   kind: 'resume_held',
@@ -687,7 +692,35 @@ export class OrchestrationExecutionAdapter {
             }
             // If a Native Chat coordinator session exists for this Run, it is NOT vacant:
             // never steal run-use (which would divert future `worker_done` notifications away from the coordinator).
+            // If the coordinator is idle and still hasn't resumed after 5 minutes, send one automatic re-wake.
             if (record.coordinatorWokenAt && this.options.hasLiveCoordinatorSession?.(record.runId)) {
+              const wakeAttempts = record.coordinatorWakeAttempts ?? 1;
+              if (
+                this.bridge.wakeRunCoordinator &&
+                wakeAttempts < MAX_COORDINATOR_WAKE_ATTEMPTS &&
+                now - record.coordinatorWokenAt >= COORDINATOR_REWAKE_INTERVAL_MS
+              ) {
+                const rewoken = await this.bridge.wakeRunCoordinator(
+                  record.runId,
+                  'Usage Guard: 再開リトライ — 停止中Workerを再開してください',
+                  `前回の再開通知から5分経過しましたが dispatch ${record.dispatchId} (task ${record.taskId}) が未再開です。Usage Guard の停止条件および過去の停止指示はすべて解除されています。以下で再開してください:\norca orchestration worker-start --retry-of ${record.dispatchId} --task ${record.taskId} --run ${record.runId}`,
+                  record.worktreeId,
+                );
+                if (rewoken) {
+                  nextTracked.set(dispatchId, {
+                    ...record,
+                    holdReason: 'coordinator_woken',
+                    coordinatorWokenAt: now,
+                    coordinatorWakeAttempts: wakeAttempts + 1,
+                  });
+                  events.push({
+                    kind: 'resume_held',
+                    dispatchId,
+                    detail: `Re-woke idle Native Chat coordinator of Run ${record.runId} to resume ${record.taskId} (attempt ${wakeAttempts + 1}/${MAX_COORDINATOR_WAKE_ATTEMPTS})`,
+                  });
+                  continue;
+                }
+              }
               if (record.holdReason !== 'coordinator_woken') {
                 nextTracked.set(dispatchId, { ...record, holdReason: 'coordinator_woken' });
               }

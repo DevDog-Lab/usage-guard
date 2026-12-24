@@ -1576,7 +1576,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         }
         const res = await orchBridge.sendAgentMessage(
           sessionId,
-          'ユーザーからの緊急停止指示です。今すぐすべてのツール実行・作業を中断して即座にターンを終了してください。追加のコマンド実行・ファイル編集・返信以外の行動は一切しないでください。',
+          'ユーザー操作による一時停止指示です。今すぐ進行中のツール実行・作業を中断してターンを終了し、待機してください。このあと Usage Guard から再開通知（手動停止解除・リセット後再開・強制リスタート）が届いた場合は、そのまま再開して構いません。',
           { now: true },
         );
         const label =
@@ -1930,6 +1930,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
             cleared[k] = {
               ...rec,
               coordinatorWokenAt: null,
+              coordinatorWakeAttempts: 0,
               holdReason: rec.holdReason === 'manual_pause' ? null : (rec.holdReason ?? null),
             };
           }
