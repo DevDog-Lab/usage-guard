@@ -1033,10 +1033,30 @@ function makeOptionBHarness(opts: {
     effort: string | null;
     prompt: string;
     retryLaunchId: string;
-  }) => Promise<{ ok: boolean; sessionId: string | null; kind: string | null; uncertain?: boolean; error?: string }> = async () => ({
+  }) => Promise<{
+    ok: boolean;
+    sessionId: string | null;
+    kind: string | null;
+    uncertain?: boolean;
+    error?: string;
+    model?: string | null;
+    effort?: string | null;
+    effortSource?: 'runtime' | 'receipt_admitted' | 'none';
+    worktreeId?: string | null;
+    agent?: string | null;
+    provider?: string | null;
+    accountFingerprint?: string | null;
+  }> = async (params) => ({
     ok: true,
     sessionId: 'sess_new',
     kind: 'launched',
+    worktreeId: params.worktreeId,
+    agent: params.agent,
+    provider: 'zai-glm',
+    accountFingerprint: 'default',
+    model: params.model,
+    effort: params.effort,
+    effortSource: 'runtime',
   });
   let sendBehavior: (
     sessionId: string,
@@ -1204,14 +1224,21 @@ describe('Option B Cooperative Auto-Rotation Runtime Integration', () => {
     assert.equal(req.rotation?.toGeneration, 2);
     assert.equal(req.rotation?.newRunId, 'run_new');
     assert.equal(req.rotation?.newSessionId, 'sess_new');
-    assert.equal(h.sentMessages.length, 0);
     assert.equal(h.launchCalls.length, 1);
+    assert.equal(h.launchCalls[0]?.prompt, '');
+    assert.equal(h.sentMessages.length, 1);
+    assert.equal(h.sentMessages[0]?.sessionId, 'sess_new');
+    assert.equal(h.sentMessages[0]?.options?.now, false);
+    assert.match(h.sentMessages[0]?.text ?? '', /run_new/);
     assert.deepEqual(h.activatedRecords, ['run_new:sess_new']);
 
-    // Durable pre-launch persist MUST happen strictly BEFORE launchFreshAgent!
+    // Durable pre-launch persist AND activation persist MUST happen strictly BEFORE boot prompt send!
     const launchIdx = h.events.indexOf('launchFreshAgent');
+    const bootSendIdx = h.events.indexOf('sendAgentMessage:sess_new:now=false');
     assert.ok(launchIdx > 0);
+    assert.ok(bootSendIdx > launchIdx);
     assert.equal(h.events[launchIdx - 1], 'persistState');
+    assert.equal(h.events[bootSendIdx - 1], 'persistState');
     const snapBeforeLaunch = hydratePersistedState(h.getPersistSnapshotAtLaunch());
     const rotSnap = snapBeforeLaunch.activeRotations?.[req.rotation!.rotationId];
     assert.equal(rotSnap?.launchState, 'pending');
@@ -2043,7 +2070,18 @@ describe('F2 Runtime Wiring Integration (Findings 1-2, 1-3, 1-4, 1-5)', () => {
       createRun: async () => ({ ok: true, runId: 'run_auto_2' }),
       launchFreshAgent: async (params) => {
         launchCalls.push(params.retryLaunchId);
-        return { ok: true, sessionId: 'sess_auto_2', kind: 'launched' };
+        return {
+          ok: true,
+          sessionId: 'sess_auto_2',
+          kind: 'launched',
+          worktreeId: params.worktreeId,
+          agent: params.agent,
+          provider: 'zai-glm',
+          accountFingerprint: 'default',
+          model: params.model,
+          effort: params.effort,
+          effortSource: 'runtime',
+        };
       },
       antigravitySessionsDir: agyDir,
       claudeProjectsDir: claudeDir,
@@ -2459,7 +2497,18 @@ describe('G2 Operational Audit Integration (Items 1-4)', () => {
       listRunTasksStrict: async () => ({ ok: true, items: [] }),
       listRunGatesStrict: async () => ({ ok: true, items: [] }),
       sendAgentMessage: async () => ({ ok: true }),
-      launchFreshAgent: async () => ({ ok: true, sessionId: 'sess_a_2', kind: 'launched' }),
+      launchFreshAgent: async (params) => ({
+        ok: true,
+        sessionId: 'sess_a_2',
+        kind: 'launched',
+        worktreeId: params.worktreeId,
+        agent: params.agent,
+        provider: 'zai-glm',
+        accountFingerprint: 'default',
+        model: params.model,
+        effort: params.effort,
+        effortSource: 'runtime',
+      }),
       buildDashboard: (ts) => ({
         generatedAt: ts,
         statusKind: 'normal',
@@ -2775,6 +2824,8 @@ describe('G2 Operational Audit Integration (Items 1-4)', () => {
     };
     const activatedM: string[] = [];
     const auditM = new AuditLogger({ nowFn: () => 1_800_000_000_000 });
+    const sentM: Array<{ sessionId: string; text: string; now?: boolean }> = [];
+    const launchPromptsM: string[] = [];
     const rtMismatch = createContextGuardRuntime({
       getState: () => stateM,
       setState: (n) => { stateM = n; },
@@ -2809,14 +2860,23 @@ describe('G2 Operational Audit Integration (Items 1-4)', () => {
           title: null,
           model: 'wrong-default-model',
           effort: 'low',
+          effortSource: 'runtime',
+          provider: 'anthropic',
+          accountFingerprint: 'acct_1',
         },
       }),
-      sendAgentMessage: async () => ({ ok: true }),
-      launchFreshAgent: async () => ({
-        ok: true,
-        sessionId: 'sess_new_mm',
-        kind: 'launched',
-      }),
+      sendAgentMessage: async (sid, text, options) => {
+        sentM.push({ sessionId: sid, text, ...(options?.now !== undefined ? { now: options.now } : {}) });
+        return { ok: true };
+      },
+      launchFreshAgent: async (params) => {
+        launchPromptsM.push(params.prompt);
+        return {
+          ok: true,
+          sessionId: 'sess_new_mm',
+          kind: 'launched',
+        };
+      },
       onGenerationActivated: (r) => activatedM.push(r.newSessionId ?? ''),
       buildDashboard: (ts) => ({
         generatedAt: ts,
@@ -2864,6 +2924,15 @@ describe('G2 Operational Audit Integration (Items 1-4)', () => {
     assert.equal(rMismatch.rotation?.phase, 'blocked');
     assert.equal(rMismatch.rotation?.postLaunchVerification?.ok, false);
     assert.equal(activatedM.length, 0);
+    assert.deepEqual(launchPromptsM, ['']);
+    assert.deepEqual(engineM.checkDispatchFence({ sessionId: 'sess_new_mm' }), {
+      fenced: true,
+      reason: 'post_launch_settings_blocked',
+    });
+    assert.equal(sentM.length, 1);
+    assert.equal(sentM[0]?.sessionId, 'sess_new_mm');
+    assert.equal(sentM[0]?.now, true);
+    assert.match(sentM[0]?.text ?? '', /待機/);
     assert.equal(auditM.list().some((e) => e.reasonCodes.includes('post_launch_settings_mismatch')), true);
   });
 
@@ -3224,5 +3293,87 @@ describe('G2 Operational Audit Integration (Items 1-4)', () => {
     assert.equal(d3.contextGuard?.config.projectOverrides[realProjectDir]?.semanticClassifier, undefined);
     // Global default preserved intact
     assert.equal(d3.contextGuard?.config.semanticClassifier?.enabled, true);
+  });
+
+  it('Task V1: two-phase launch delivers boot prompt strictly after verification, handles admitted_only, fences missing_model, and audits delivery failure', async () => {
+    // 1. admitted_only receipt passes matching effort without falsely claiming 'verified'
+    const dirAdm = createTempDir('ug-v1-adm-');
+    const hAdm = makeOptionBHarness({ projectDir: dirAdm });
+    hAdm.setLaunchBehavior(async (params) => ({
+      ok: true,
+      sessionId: 'sess_adm',
+      kind: 'launched',
+      worktreeId: params.worktreeId,
+      agent: params.agent,
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model: params.model,
+      effort: params.effort,
+      effortSource: 'receipt_admitted',
+    }));
+    const rAdm = await hAdm.runtime.handleRequestRotation({ projectId: 'proj-b', runId: 'run_old' });
+    assert.equal(rAdm.ok, true);
+    assert.equal(rAdm.rotation?.phase, 'committed');
+    assert.equal(rAdm.rotation?.postLaunchVerification?.verificationLevel, 'admitted_only');
+    assert.equal(hAdm.launchCalls[0]?.prompt, '');
+    assert.equal(hAdm.sentMessages.length, 1);
+    assert.equal(hAdm.sentMessages[0]?.sessionId, 'sess_adm');
+    assert.equal(hAdm.sentMessages[0]?.options?.now, false);
+    assert.equal(
+      hAdm.audit.list().some((e) => e.reasonCodes.includes('verificationLevel=admitted_only')),
+      true,
+    );
+
+    // 2. Missing model in launch receipt fails closed as post_launch_settings_unverified, NEVER sends boot prompt, and fences session
+    const dirMiss = createTempDir('ug-v1-miss-');
+    const hMiss = makeOptionBHarness({ projectDir: dirMiss });
+    hMiss.setLaunchBehavior(async (params) => ({
+      ok: true,
+      sessionId: 'sess_miss',
+      kind: 'launched',
+      worktreeId: params.worktreeId,
+      agent: params.agent,
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model: null,
+      effort: params.effort,
+      effortSource: 'runtime',
+    }));
+    const rMiss = await hMiss.runtime.handleRequestRotation({ projectId: 'proj-b', runId: 'run_old' });
+    assert.equal(rMiss.ok, false);
+    assert.equal(rMiss.reason, 'post_launch_settings_unverified');
+    assert.equal(rMiss.rotation?.phase, 'blocked');
+    assert.notEqual(rMiss.rotation?.launchState, 'verified');
+    assert.ok(rMiss.rotation?.postLaunchVerification?.missingRequiredFields.includes('missing_model'));
+    assert.equal(hMiss.launchCalls[0]?.prompt, '');
+    assert.equal(hMiss.sentMessages.length, 0);
+    assert.deepEqual(hMiss.rotationEngine.checkDispatchFence({ sessionId: 'sess_miss' }), {
+      fenced: true,
+      reason: 'post_launch_settings_blocked',
+    });
+    assert.equal(collectFencedOrRetiredSessionIds(hMiss.rotationEngine).has('sess_miss'), true);
+    const guard = new HookGuard({
+      dryRun: false,
+      transactions: new ControlTransactionRegistry(),
+      getPolicyForTerminal: () => null,
+      getPolicyForLaunch: () => null,
+      getRotationFence: (target) => hMiss.rotationEngine.checkDispatchFence(target),
+    });
+    assert.equal(
+      guard.onAgentToolBefore({ workspaceId: `wt::${dirMiss}`, sessionId: 'sess_miss', agent: 'claude' }).action,
+      'deny',
+    );
+
+    // 3. Boot prompt delivery failure is explicitly audited as boot_prompt_delivery_failed
+    const dirFail = createTempDir('ug-v1-bootfail-');
+    const hFail = makeOptionBHarness({ projectDir: dirFail });
+    hFail.setSendBehavior(async () => ({ ok: false, error: 'send_rejected' }));
+    const rFail = await hFail.runtime.handleRequestRotation({ projectId: 'proj-b', runId: 'run_old' });
+    assert.equal(rFail.ok, true);
+    assert.equal(rFail.rotation?.phase, 'committed');
+    assert.equal(
+      hFail.audit.list().some((e) => e.reasonCodes.includes('boot_prompt_delivery_failed')),
+      true,
+    );
   });
 });

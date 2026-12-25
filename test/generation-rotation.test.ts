@@ -288,7 +288,7 @@ describe('Shared Safety Priority Gate (REQ-06)', () => {
 });
 
 describe('Strict CLI Wrappers & Arg Builders (Gap #2)', () => {
-  it('builds deterministic arguments and enforces --effort only with --model', () => {
+  it('builds deterministic arguments, omits --prompt when empty, and enforces --effort only with --model', () => {
     const withModel = buildAgentLaunchArgs({
       agent: 'codex',
       worktreeId: 'repo::/wt',
@@ -319,6 +319,25 @@ describe('Strict CLI Wrappers & Arg Builders (Gap #2)', () => {
       'op_123',
       '--json',
     ]);
+
+    const emptyPrompt = buildAgentLaunchArgs({
+      agent: 'codex',
+      worktreeId: 'repo::/wt',
+      surface: 'chat',
+      model: 'gpt-6-astra',
+      effort: 'high',
+      prompt: '',
+    });
+    assert.equal(emptyPrompt.includes('--prompt'), false);
+
+    const undefPrompt = buildAgentLaunchArgs({
+      agent: 'codex',
+      worktreeId: 'repo::/wt',
+      surface: 'chat',
+      model: 'gpt-6-astra',
+      effort: 'high',
+    });
+    assert.equal(undefPrompt.includes('--prompt'), false);
 
     const effortWithoutModel = buildAgentLaunchArgs({
       agent: 'codex',
@@ -1708,9 +1727,11 @@ describe('G1: Candidate Inheritance Gate, Post-Launch Verification, Dynamic Mode
     assert.equal(rejected.reason, 'candidate_integrity_check_failed:missing_model');
   });
 
-  it('verifies launched session settings honestly and fails closed on post_launch_settings_mismatch', () => {
+  it('verifies launched session settings strictly fail-closed and fences mismatched/unverified sessions', () => {
     const candidate = makeCandidate({
-      model: 'claude-sonnet-4',
+      provider: 'zai-glm',
+      accountFingerprint: 'acct:fp1',
+      model: 'glm-5.4',
       effort: 'high',
       effortSupport: 'supported',
       projectName: 'Alpha Project',
@@ -1721,57 +1742,143 @@ describe('G1: Candidate Inheritance Gate, Post-Launch Verification, Dynamic Mode
       sessionId: 'sess_new',
       worktreeId: 'repo::/wt/alpha',
       harness: 'claude',
-      model: 'claude-sonnet-4',
+      provider: 'zai-glm',
+      accountFingerprint: 'acct:fp1',
+      model: 'glm-5.4',
       effort: 'high',
       effortVerificationStatus: 'verified',
     });
     assert.equal(verified.ok, true);
     assert.deepEqual(verified.mismatches, []);
+    assert.deepEqual(verified.missingRequiredFields, []);
     assert.equal(verified.verificationLevel, 'verified');
 
-    // Never falsely claim 'verified' when effort was unobserved for an effort-bearing model.
-    const unobservedEffort = verifyLaunchedSessionSettings(candidate, {
+    // Missing ANY required field MUST fail closed (never silently pass).
+    const baseValid = {
       sessionId: 'sess_new',
       worktreeId: 'repo::/wt/alpha',
       harness: 'claude',
-      model: 'claude-sonnet-4',
-      effort: null,
-      effortVerificationStatus: 'verified',
-    });
-    assert.equal(unobservedEffort.ok, true);
-    assert.equal(unobservedEffort.verificationLevel, 'unverified');
-
-    // Preserve admitted_only honestly.
-    const admittedOnly = verifyLaunchedSessionSettings(candidate, {
-      sessionId: 'sess_new',
-      worktreeId: 'repo::/wt/alpha',
-      harness: 'claude',
-      model: 'claude-sonnet-4',
+      provider: 'zai-glm',
+      accountFingerprint: 'acct:fp1',
+      model: 'glm-5.4',
       effort: 'high',
+      effortVerificationStatus: 'verified' as const,
+    };
+    for (const [patch, expectedMissing] of [
+      [{ sessionId: '' }, 'missing_session_id'],
+      [{ worktreeId: null }, 'missing_worktree_id'],
+      [{ harness: null }, 'missing_harness'],
+      [{ provider: null }, 'missing_or_unknown_provider'],
+      [{ provider: 'unknown' }, 'missing_or_unknown_provider'],
+      [{ accountFingerprint: null }, 'missing_account_fingerprint'],
+      [{ model: null }, 'missing_model'],
+      [{ effort: null }, 'missing_effort_or_unverified'],
+    ] as const) {
+      const res = verifyLaunchedSessionSettings(candidate, { ...baseValid, ...patch });
+      assert.equal(res.ok, false, `Expected missing ${expectedMissing} to fail closed`);
+      assert.ok(
+        res.missingRequiredFields.includes(expectedMissing),
+        `Expected ${expectedMissing} in ${JSON.stringify(res.missingRequiredFields)}`,
+      );
+    }
+
+    // effortVerificationStatus='unverified' MUST fail closed even when effort string matches.
+    const unverifiedStatus = verifyLaunchedSessionSettings(candidate, {
+      ...baseValid,
+      effortVerificationStatus: 'unverified',
+    });
+    assert.equal(unverifiedStatus.ok, false);
+    assert.ok(unverifiedStatus.missingRequiredFields.includes('effort_unverified'));
+    assert.equal(unverifiedStatus.verificationLevel, 'unverified');
+
+    // effortSupport='unknown' with missing effort MUST fail closed.
+    const unknownSupportMissingEffort = verifyLaunchedSessionSettings(
+      makeCandidate({
+        provider: 'zai-glm',
+        accountFingerprint: 'acct:fp1',
+        model: 'glm-5.4',
+        effort: 'high',
+        effortSupport: 'unknown',
+      }),
+      { ...baseValid, effort: null },
+    );
+    assert.equal(unknownSupportMissingEffort.ok, false);
+    assert.ok(unknownSupportMissingEffort.missingRequiredFields.includes('missing_effort_or_unverified'));
+
+    // Preserve admitted_only honestly (ok=true, NEVER 'verified').
+    const admittedOnly = verifyLaunchedSessionSettings(candidate, {
+      ...baseValid,
       effortVerificationStatus: 'admitted_only',
     });
     assert.equal(admittedOnly.ok, true);
     assert.equal(admittedOnly.verificationLevel, 'admitted_only');
 
-    // Fixed-effort model passes with effort=null and reports verified.
-    const fixedVerified = verifyLaunchedSessionSettings(
-      makeCandidate({ model: 'fixed-model', effort: null, effortSupport: 'unsupported_fixed' }),
-      {
-        sessionId: 'sess_fixed',
-        worktreeId: 'repo::/wt/alpha',
-        harness: 'claude',
-        model: 'fixed-model',
-        effort: null,
-      },
+    // Unbound candidate (accountFingerprint=null) does not fail solely when observed account is absent.
+    const unboundOk = verifyLaunchedSessionSettings(
+      makeCandidate({
+        provider: 'zai-glm',
+        accountFingerprint: null,
+        model: 'glm-5.4',
+        effort: 'high',
+        effortSupport: 'supported',
+      }),
+      { ...baseValid, accountFingerprint: null },
     );
+    assert.equal(unboundOk.ok, true);
+
+    // Omitted effortVerificationStatus MUST NEVER claim 'verified'.
+    const omittedStatus = verifyLaunchedSessionSettings(candidate, {
+      sessionId: 'sess_new',
+      worktreeId: 'repo::/wt/alpha',
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'acct:fp1',
+      model: 'glm-5.4',
+      effort: 'high',
+    });
+    assert.notEqual(omittedStatus.verificationLevel, 'verified');
+
+    // Fixed-effort model passes with effort=null and reports verified; unexpected effort fails closed.
+    const fixedCandidate = makeCandidate({
+      provider: 'zai-glm',
+      accountFingerprint: 'acct:fp1',
+      model: 'fixed-model',
+      effort: null,
+      effortSupport: 'unsupported_fixed',
+    });
+    const fixedVerified = verifyLaunchedSessionSettings(fixedCandidate, {
+      sessionId: 'sess_fixed',
+      worktreeId: 'repo::/wt/alpha',
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'acct:fp1',
+      model: 'fixed-model',
+      effort: null,
+    });
     assert.equal(fixedVerified.ok, true);
     assert.equal(fixedVerified.verificationLevel, 'verified');
 
-    // Mismatches on sessionId, worktreeId, harness, model, effort all fail closed.
+    const fixedUnexpectedEffort = verifyLaunchedSessionSettings(fixedCandidate, {
+      sessionId: 'sess_fixed',
+      worktreeId: 'repo::/wt/alpha',
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'acct:fp1',
+      model: 'fixed-model',
+      effort: 'high',
+    });
+    assert.equal(fixedUnexpectedEffort.ok, false);
+    assert.ok(
+      fixedUnexpectedEffort.mismatches.some((m) => m.startsWith('unexpected_effort_for_fixed_model:')),
+    );
+
+    // Mismatches on sessionId, worktreeId, harness, provider, accountFingerprint, model, effort all fail closed.
     const mismatched = verifyLaunchedSessionSettings(candidate, {
       sessionId: '',
       worktreeId: 'repo::/wt/wrong',
       harness: 'codex',
+      provider: 'anthropic',
+      accountFingerprint: 'acct:wrong',
       model: 'wrong-model',
       effort: 'low',
     });
@@ -1779,51 +1886,94 @@ describe('G1: Candidate Inheritance Gate, Post-Launch Verification, Dynamic Mode
     assert.ok(mismatched.mismatches.includes('missing_session_id'));
     assert.ok(mismatched.mismatches.some((m) => m.startsWith('worktree_mismatch:')));
     assert.ok(mismatched.mismatches.some((m) => m.startsWith('harness_mismatch:')));
+    assert.ok(mismatched.mismatches.some((m) => m.startsWith('provider_mismatch:')));
+    assert.ok(mismatched.mismatches.some((m) => m.startsWith('account_mismatch:')));
     assert.ok(mismatched.mismatches.some((m) => m.startsWith('model_mismatch:')));
     assert.ok(mismatched.mismatches.some((m) => m.startsWith('effort_mismatch:')));
 
-    // activateNewGeneration fails closed on postLaunchVerification.ok === false.
-    const engine = new GenerationRotationEngine();
-    engine.registerCoordinatorBinding(makeBinding());
-    engine.requestRotation({
-      rotationId: 'rot_plv',
-      projectId: 'proj-alpha',
-      worktreeId: 'repo::/wt/alpha',
-      role: 'coordinator',
-      oldRunId: 'run_gen1',
-      oldSessionId: 'sess_coord_1',
-      oldHandle: 'term_coord_1',
-      fromGeneration: 1,
-      launchOperationId: 'op_plv',
-      fenceRequestId: 'fence_plv',
-      safetyGate: allowedSafetyGate(),
-      now: 100,
-    });
-    engine.startDrain({ rotationId: 'rot_plv', generation: 1, safetyGate: allowedSafetyGate(), now: 110 });
-    engine.evaluateDrain({
-      rotationId: 'rot_plv',
+    // Missing-only verification failure blocks as post_launch_settings_unverified and fences newSessionId.
+    const makeEngineAtOldFenced = (rotationId: string, opId: string) => {
+      const eng = new GenerationRotationEngine();
+      eng.registerCoordinatorBinding(makeBinding());
+      eng.requestRotation({
+        rotationId,
+        projectId: 'proj-alpha',
+        worktreeId: 'repo::/wt/alpha',
+        role: 'coordinator',
+        oldRunId: 'run_gen1',
+        oldSessionId: 'sess_coord_1',
+        oldHandle: 'term_coord_1',
+        fromGeneration: 1,
+        launchOperationId: opId,
+        fenceRequestId: `fence_${rotationId}`,
+        safetyGate: allowedSafetyGate(),
+        now: 100,
+      });
+      eng.startDrain({ rotationId, generation: 1, safetyGate: allowedSafetyGate(), now: 110 });
+      eng.evaluateDrain({
+        rotationId,
+        generation: 1,
+        safetyGate: allowedSafetyGate(),
+        workerListResult: { ok: true, items: [] },
+        sessionListResult: { ok: true, items: [] },
+        taskListResult: { ok: true, items: [] },
+        gateListResult: { ok: true, items: [] },
+        now: 120,
+      });
+      eng.prepareCandidate({
+        rotationId,
+        generation: 1,
+        safetyGate: allowedSafetyGate(),
+        candidate,
+        now: 130,
+      });
+      eng.fenceOldGeneration({
+        rotationId,
+        generation: 1,
+        safetyGate: allowedSafetyGate(),
+        fenceVerified: true,
+        now: 140,
+      });
+      return eng;
+    };
+
+    const unverifiedEngine = makeEngineAtOldFenced('rot_unv', 'op_unv');
+    const missingModelOnly = verifyLaunchedSessionSettings(candidate, { ...baseValid, model: null });
+    const blockedUnv = unverifiedEngine.activateNewGeneration({
+      rotationId: 'rot_unv',
       generation: 1,
+      launchOperationId: 'op_unv',
       safetyGate: allowedSafetyGate(),
-      workerListResult: { ok: true, items: [] },
-      sessionListResult: { ok: true, items: [] },
-      taskListResult: { ok: true, items: [] },
-      gateListResult: { ok: true, items: [] },
-      now: 120,
+      launchResult: { kind: 'launched', newRunId: 'run_gen2', newSessionId: 'sess_unv', newHandle: 'term_unv' },
+      postLaunchVerification: missingModelOnly,
+      now: 150,
     });
-    engine.prepareCandidate({
-      rotationId: 'rot_plv',
-      generation: 1,
-      safetyGate: allowedSafetyGate(),
-      candidate,
-      now: 130,
+    assert.equal(blockedUnv.ok, false);
+    assert.equal(blockedUnv.reason, 'post_launch_settings_unverified');
+    assert.equal(blockedUnv.record?.phase, 'blocked');
+    assert.equal(blockedUnv.record?.blockReason, 'post_launch_settings_unverified');
+    assert.notEqual(blockedUnv.record?.launchState, 'verified');
+    assert.equal(unverifiedEngine.getCoordinatorBinding('proj-alpha', 'run_gen2'), null);
+    assert.deepEqual(unverifiedEngine.checkDispatchFence({ sessionId: 'sess_unv' }), {
+      fenced: true,
+      reason: 'post_launch_settings_blocked',
     });
-    engine.fenceOldGeneration({
-      rotationId: 'rot_plv',
-      generation: 1,
-      safetyGate: allowedSafetyGate(),
-      fenceVerified: true,
-      now: 140,
+    assert.deepEqual(unverifiedEngine.checkDispatchFence({ terminalId: 'term_unv' }), {
+      fenced: true,
+      reason: 'post_launch_settings_blocked',
     });
+    assert.equal(
+      unverifiedEngine.resumeFromSafetyHold({
+        rotationId: 'rot_unv',
+        generation: 1,
+        safetyGate: allowedSafetyGate(),
+        now: 160,
+      }).reason,
+      'post_launch_settings_unverified',
+    );
+
+    // activateNewGeneration fails closed on postLaunchVerification.ok === false (mismatch) and fences session.
+    const engine = makeEngineAtOldFenced('rot_plv', 'op_plv');
     const blockedAct = engine.activateNewGeneration({
       rotationId: 'rot_plv',
       generation: 1,
@@ -1837,8 +1987,21 @@ describe('G1: Candidate Inheritance Gate, Post-Launch Verification, Dynamic Mode
     assert.equal(blockedAct.reason, 'post_launch_settings_mismatch');
     assert.equal(blockedAct.record?.phase, 'blocked');
     assert.equal(blockedAct.record?.blockReason, 'post_launch_settings_mismatch');
+    assert.notEqual(blockedAct.record?.launchState, 'verified');
     assert.equal(blockedAct.record?.holdBothGenerations, true);
+    assert.equal(engine.getCoordinatorBinding('proj-alpha', 'run_gen2'), null);
+    assert.deepEqual(engine.checkDispatchFence({ sessionId: 'sess_2' }), {
+      fenced: true,
+      reason: 'post_launch_settings_blocked',
+    });
     assert.deepEqual(blockedAct.record?.postLaunchVerification, mismatched);
+
+    // Fence survives exportState -> hydrateState round-trip.
+    const rehydrated = new GenerationRotationEngine(engine.exportState());
+    assert.deepEqual(rehydrated.checkDispatchFence({ sessionId: 'sess_2' }), {
+      fenced: true,
+      reason: 'post_launch_settings_blocked',
+    });
 
     // resumeFromSafetyHold MUST NOT clear post_launch_settings_mismatch.
     const noBypass = engine.resumeFromSafetyHold({
@@ -1976,6 +2139,9 @@ if (args[0] === 'agent' && args[1] === 'models') {
           title: 'Test Thread',
           model: 'glm-5.4',
           effort: 'high',
+          effortSource: 'runtime',
+          provider: null,
+          accountFingerprint: null,
         });
       }
 
@@ -1988,8 +2154,102 @@ if (args[0] === 'agent' && args[1] === 'models') {
       assert.equal(launchRes.orcaSessionId, 'sess_launched');
       assert.equal(launchRes.model, 'glm-5.4');
       assert.equal(launchRes.effort, 'high');
+      assert.equal(launchRes.effortSource, 'receipt_admitted');
       assert.equal(launchRes.worktreeId, 'repo::/wt/main');
       assert.equal(launchRes.agent, 'claude');
+      assert.equal(launchRes.provider, null);
+      assert.equal(launchRes.accountFingerprint, null);
+
+      // Verify settings.runtime vs settings.configured, provider, and accountFingerprint extraction.
+      writeFileSync(
+        mockBin,
+        `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === 'agent' && args[1] === 'show') {
+  if (args.includes('orca_session_id:sess_rt')) {
+    process.stdout.write(JSON.stringify({
+      ok: true,
+      result: {
+        orcaSessionId: 'sess_rt',
+        places: [{
+          orcaSessionId: 'sess_rt',
+          agent: 'claude',
+          state: 'idle',
+          worktreeId: 'repo::/wt/main',
+          settings: {
+            runtime: { model: 'glm-5.4', effort: 'high', provider: 'zai-glm', accountFingerprint: 'acct_rt' },
+            configured: { model: 'other', effort: 'low', provider: 'anthropic' }
+          }
+        }]
+      }
+    }));
+  } else {
+    process.stdout.write(JSON.stringify({
+      ok: true,
+      result: {
+        orcaSessionId: 'sess_cfg',
+        places: [{
+          orcaSessionId: 'sess_cfg',
+          agent: 'claude',
+          state: 'idle',
+          worktreeId: 'repo::/wt/main',
+          settings: {
+            configured: { model: 'glm-5.4', effort: 'medium', provider: 'zai-glm' }
+          }
+        }]
+      }
+    }));
+  }
+} else if (args[0] === 'agent' && args[1] === 'launch') {
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    result: {
+      orcaSessionId: 'sess_rt_launch',
+      outcome: { kind: 'launched' },
+      session: {
+        agent: 'claude',
+        worktreeId: 'repo::/wt/main',
+        settings: {
+          runtime: { model: 'glm-5.4', effort: 'high', provider: 'zai-glm', accountFingerprint: 'acct_rt' }
+        }
+      }
+    }
+  }));
+} else {
+  process.exit(1);
+}
+`,
+      );
+      chmodSync(mockBin, 0o755);
+
+      const rtShow = await bridge.showAgentSession('sess_rt');
+      assert.equal(rtShow.ok, true);
+      if (rtShow.ok) {
+        assert.equal(rtShow.session.effort, 'high');
+        assert.equal(rtShow.session.effortSource, 'runtime');
+        assert.equal(rtShow.session.provider, 'zai-glm');
+        assert.equal(rtShow.session.accountFingerprint, 'acct_rt');
+      }
+
+      const cfgShow = await bridge.showAgentSession('sess_cfg');
+      assert.equal(cfgShow.ok, true);
+      if (cfgShow.ok) {
+        assert.equal(cfgShow.session.effort, 'medium');
+        assert.equal(cfgShow.session.effortSource, 'receipt_admitted');
+        assert.equal(cfgShow.session.provider, 'zai-glm');
+        assert.equal(cfgShow.session.accountFingerprint, null);
+      }
+
+      const rtLaunch = await bridge.launchFreshAgent({
+        agent: 'claude',
+        worktreeId: 'repo::/wt/main',
+        model: 'glm-5.4',
+        effort: 'high',
+        prompt: '',
+      });
+      assert.equal(rtLaunch.effortSource, 'runtime');
+      assert.equal(rtLaunch.provider, 'zai-glm');
+      assert.equal(rtLaunch.accountFingerprint, 'acct_rt');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }

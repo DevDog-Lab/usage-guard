@@ -84,6 +84,9 @@ export interface AgentSessionShowInfo {
   readonly title: string | null;
   readonly model: string | null;
   readonly effort: string | null;
+  readonly provider?: string | null;
+  readonly accountFingerprint?: string | null;
+  readonly effortSource?: 'runtime' | 'receipt_admitted' | 'none';
 }
 
 export interface AgentLaunchReceipt {
@@ -94,8 +97,11 @@ export interface AgentLaunchReceipt {
   readonly detail: string | null;
   readonly model?: string | null;
   readonly effort?: string | null;
+  readonly effortSource?: 'runtime' | 'receipt_admitted' | 'none';
   readonly worktreeId?: string | null;
   readonly agent?: string | null;
+  readonly provider?: string | null;
+  readonly accountFingerprint?: string | null;
 }
 
 export interface WorkerReleaseReceipt {
@@ -458,6 +464,35 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
       if (!resolvedId && (!places || places.length === 0)) {
         return { ok: false, error: 'malformed_response_shape' };
       }
+      const settings = isRecord(firstPlace['settings'])
+        ? firstPlace['settings']
+        : isRecord(result['settings'])
+          ? result['settings']
+          : {};
+      const runtimeSettings = isRecord(settings['runtime']) ? settings['runtime'] : {};
+      const configuredSettings = isRecord(settings['configured']) ? settings['configured'] : {};
+      const runtimeEffort = asStringOrNull(runtimeSettings['effort']);
+      const directEffort =
+        asStringOrNull(firstPlace['effort']) ?? asStringOrNull(result['effort']);
+      const configuredEffort = asStringOrNull(configuredSettings['effort']);
+      const effort = runtimeEffort ?? directEffort ?? configuredEffort;
+      const effortSource: 'runtime' | 'receipt_admitted' | 'none' = runtimeEffort
+        ? 'runtime'
+        : directEffort
+          ? 'runtime'
+          : configuredEffort
+            ? 'receipt_admitted'
+            : 'none';
+      const provider =
+        asStringOrNull(runtimeSettings['provider']) ??
+        asStringOrNull(firstPlace['provider']) ??
+        asStringOrNull(result['provider']) ??
+        asStringOrNull(configuredSettings['provider']);
+      const accountFingerprint =
+        asStringOrNull(runtimeSettings['accountFingerprint']) ??
+        asStringOrNull(firstPlace['accountFingerprint']) ??
+        asStringOrNull(result['accountFingerprint']) ??
+        asStringOrNull(configuredSettings['accountFingerprint']);
       return {
         ok: true,
         session: {
@@ -470,8 +505,15 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
           workspace:
             asStringOrNull(firstPlace['workspace']) ?? asStringOrNull(result['workspace']),
           title: asStringOrNull(firstPlace['title']) ?? asStringOrNull(result['title']),
-          model: asStringOrNull(firstPlace['model']) ?? asStringOrNull(result['model']),
-          effort: asStringOrNull(firstPlace['effort']) ?? asStringOrNull(result['effort']),
+          model:
+            asStringOrNull(runtimeSettings['model']) ??
+            asStringOrNull(firstPlace['model']) ??
+            asStringOrNull(result['model']) ??
+            asStringOrNull(configuredSettings['model']),
+          effort,
+          effortSource,
+          provider,
+          accountFingerprint,
         },
       };
     } catch (err) {
@@ -492,6 +534,48 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
     const terminal = isRecord(result['terminal']) ? result['terminal'] : {};
     const launch = isRecord(result['launch']) ? result['launch'] : {};
     const launchEffective = isRecord(launch['effective']) ? launch['effective'] : {};
+    const settings = isRecord(session['settings'])
+      ? session['settings']
+      : isRecord(result['settings'])
+        ? result['settings']
+        : isRecord(outcome['settings'])
+          ? outcome['settings']
+          : {};
+    const runtimeSettings = isRecord(settings['runtime']) ? settings['runtime'] : {};
+    const configuredSettings = isRecord(settings['configured']) ? settings['configured'] : {};
+    const runtimeEffort = asStringOrNull(runtimeSettings['effort']);
+    const admittedEffort =
+      asStringOrNull(receiptEffective['effort']) ??
+      asStringOrNull(launchEffective['effort']) ??
+      asStringOrNull(receipt['effort']) ??
+      asStringOrNull(configuredSettings['effort']) ??
+      asStringOrNull(session['effort']) ??
+      asStringOrNull(outcome['effort']) ??
+      asStringOrNull(result['effort']);
+    const effort = runtimeEffort ?? admittedEffort;
+    const effortSource: 'runtime' | 'receipt_admitted' | 'none' = runtimeEffort
+      ? 'runtime'
+      : admittedEffort
+        ? 'receipt_admitted'
+        : 'none';
+    const provider =
+      asStringOrNull(runtimeSettings['provider']) ??
+      asStringOrNull(receiptEffective['provider']) ??
+      asStringOrNull(launchEffective['provider']) ??
+      asStringOrNull(receipt['provider']) ??
+      asStringOrNull(session['provider']) ??
+      asStringOrNull(outcome['provider']) ??
+      asStringOrNull(configuredSettings['provider']) ??
+      asStringOrNull(result['provider']);
+    const accountFingerprint =
+      asStringOrNull(runtimeSettings['accountFingerprint']) ??
+      asStringOrNull(receiptEffective['accountFingerprint']) ??
+      asStringOrNull(launchEffective['accountFingerprint']) ??
+      asStringOrNull(receipt['accountFingerprint']) ??
+      asStringOrNull(session['accountFingerprint']) ??
+      asStringOrNull(outcome['accountFingerprint']) ??
+      asStringOrNull(configuredSettings['accountFingerprint']) ??
+      asStringOrNull(result['accountFingerprint']);
     return {
       kind: asStringOrNull(outcome['kind']) ?? asStringOrNull(result['kind']),
       orcaSessionId:
@@ -507,19 +591,16 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
         asStringOrNull(receipt['operationId']),
       detail: asStringOrNull(receipt['detail']),
       model:
+        asStringOrNull(runtimeSettings['model']) ??
         asStringOrNull(receiptEffective['model']) ??
         asStringOrNull(launchEffective['model']) ??
         asStringOrNull(receipt['model']) ??
+        asStringOrNull(configuredSettings['model']) ??
         asStringOrNull(session['model']) ??
         asStringOrNull(outcome['model']) ??
         asStringOrNull(result['model']),
-      effort:
-        asStringOrNull(receiptEffective['effort']) ??
-        asStringOrNull(launchEffective['effort']) ??
-        asStringOrNull(receipt['effort']) ??
-        asStringOrNull(session['effort']) ??
-        asStringOrNull(outcome['effort']) ??
-        asStringOrNull(result['effort']),
+      effort,
+      effortSource,
       worktreeId:
         asStringOrNull(session['worktreeId']) ??
         asStringOrNull(outcome['worktreeId']) ??
@@ -531,6 +612,8 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
         asStringOrNull(outcome['agent']) ??
         asStringOrNull(receipt['agent']) ??
         asStringOrNull(result['agent']),
+      provider,
+      accountFingerprint,
     };
   }
 
@@ -1039,7 +1122,7 @@ export function buildAgentLaunchArgs(params: AgentLaunchParams): readonly string
       args.push('--effort', params.effort);
     }
   }
-  if (params.prompt) {
+  if (typeof params.prompt === 'string' && params.prompt.trim().length > 0) {
     args.push('--prompt', params.prompt);
   }
   if (params.retryLaunchOperationId) {

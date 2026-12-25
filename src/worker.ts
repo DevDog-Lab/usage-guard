@@ -95,6 +95,7 @@ import {
   type CandidateLaunchResult,
   type CoordinatorGenerationBinding,
   type EffortSupportKind,
+  type EffortVerificationStatus,
   type GenerationRotationRecord,
   type ProjectContextGuardMode,
   type RotationTransitionResult,
@@ -389,7 +390,10 @@ const ACTIVE_ROTATION_PHASES: ReadonlySet<GenerationRotationRecord['phase']> = n
 export function collectFencedOrRetiredSessionIds(
   engine: GenerationRotationEngine,
 ): ReadonlySet<string> {
-  const ids = new Set<string>(engine.getRetiredSessionIds());
+  const ids = new Set<string>([
+    ...engine.getRetiredSessionIds(),
+    ...engine.getFencedMismatchedSessionIds(),
+  ]);
   for (const record of engine.listRotations()) {
     const isHeldRollback = record.phase === 'rolled_back' && record.holdBothGenerations;
     if (!ACTIVE_ROTATION_PHASES.has(record.phase) && record.phase !== 'blocked' && !isHeldRollback) {
@@ -788,6 +792,59 @@ function validateSemanticClassifierConfigInput(
       ...(timeoutMs !== undefined ? { timeoutMs } : {}),
     },
   };
+}
+
+export function resolveObservedLaunchIdentity(params: {
+  readonly observedHarness: string | null;
+  readonly observedModel: string | null;
+  readonly observedProvider: string | null;
+  readonly observedAccountFingerprint: string | null;
+  readonly newSessionId: string | null;
+  readonly newHandle: string | null;
+  readonly observedIdentities: Record<string, SessionIdentity>;
+  readonly latestUsage: readonly UsageSnapshot[];
+  readonly claudeRoutedToZai: boolean;
+}): {
+  readonly provider: string | null;
+  readonly accountFingerprint: string | null;
+} {
+  const rawProvider =
+    typeof params.observedProvider === 'string' ? params.observedProvider.trim() : '';
+  const rawAccount =
+    typeof params.observedAccountFingerprint === 'string'
+      ? params.observedAccountFingerprint.trim()
+      : '';
+  const observedId =
+    (params.newSessionId ? params.observedIdentities[params.newSessionId] : undefined) ??
+    (params.newHandle ? params.observedIdentities[params.newHandle] : undefined) ??
+    null;
+
+  let provider: string | null =
+    rawProvider && rawProvider.toLowerCase() !== 'unknown' ? rawProvider : null;
+  if (!provider && observedId?.provider && observedId.provider.toLowerCase() !== 'unknown') {
+    provider = observedId.provider;
+  }
+  const normHarness = (params.observedHarness ?? '').trim();
+  if (!provider && normHarness && normHarness.toLowerCase() !== 'unknown') {
+    const inferred = inferOrchestrationWorkerIdentity(
+      normHarness,
+      params.observedModel,
+      params.claudeRoutedToZai,
+    );
+    if (inferred.provider && inferred.provider.toLowerCase() !== 'unknown') {
+      provider = inferred.provider;
+    }
+  }
+
+  let accountFingerprint: string | null = rawAccount || null;
+  if (!accountFingerprint && observedId?.accountFingerprint?.trim()) {
+    accountFingerprint = observedId.accountFingerprint.trim();
+  }
+  if (!accountFingerprint && provider && provider.toLowerCase() !== 'unknown') {
+    accountFingerprint = inferAccountFingerprintFromUsage(provider, params.latestUsage);
+  }
+
+  return { provider, accountFingerprint };
 }
 
 function inferAccountFingerprintFromUsage(
@@ -1542,9 +1599,16 @@ export interface ContextGuardRuntimeDeps {
     readonly terminalHandle?: string | null;
     readonly model?: string | null;
     readonly effort?: string | null;
+    readonly effortSource?: 'runtime' | 'receipt_admitted' | 'none';
     readonly worktreeId?: string | null;
     readonly agent?: string | null;
+    readonly provider?: string | null;
+    readonly accountFingerprint?: string | null;
   }>;
+  /** Optional authoritative Claude→Z.ai routing state for post-launch provider verification. */
+  readonly isClaudeRoutedToZai?: () => boolean;
+  /** Optional latest usage snapshots for authoritative account fingerprint lookup. */
+  readonly getLatestUsageSnapshots?: () => readonly UsageSnapshot[];
   readonly createRun?: (objective: string) => Promise<{
     readonly ok: boolean;
     readonly runId: string | null;
@@ -3516,15 +3580,8 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     const heldAfterCreateRun = await abortHeldLaunch(record);
     if (heldAfterCreateRun) return heldAfterCreateRun;
 
-    // 5) Launch. Secret-free boot prompt built ONLY from validated record identifiers.
-    const prompt = buildSuccessorBootPrompt({
-      newRunId,
-      newRunVerified,
-      toGeneration: record.toGeneration,
-      handoffPath: candidate.handoffPath,
-      oldRunId: record.oldRunId,
-      carriedBacklogTaskIds: record.carriedBacklogTaskIds,
-    });
+    // 5) Phase A: Launch dormant successor WITHOUT work prompt so unverified/mismatched sessions
+    //    cannot begin real work before post-launch verification passes.
     const releaseExemptions: Array<() => void> = [];
     let raw: LaunchHookOutcome;
     try {
@@ -3551,7 +3608,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           candidate.model && candidate.effortSupport !== 'unsupported_fixed'
             ? candidate.effort
             : null,
-        prompt,
+        prompt: '',
         retryLaunchId: launchOpId,
       });
       raw = { ...res, sessionId: res.sessionId ?? null, kind: res.kind ?? null };
@@ -3570,32 +3627,86 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       for (const release of releaseExemptions) release();
     }
 
+    // 6) Phase B: Verify ALL 6 dimensions (harness, provider, accountFingerprint, model, effort, worktreeId).
     const launchResult = classifyLaunchOutcome(raw, newRunId);
     let postLaunchVerification: ReturnType<typeof verifyLaunchedSessionSettings> | null = null;
+    let shownState: string | null = null;
     if (launchResult.kind === 'launched') {
-      let observedModel = raw.model ?? null;
-      let observedEffort = raw.effort ?? null;
-      let observedWorktreeId = raw.worktreeId ?? null;
-      let observedHarness = raw.agent ?? null;
+      const rawEffort = raw.effort?.trim() ? raw.effort.trim() : null;
+      const rawEffortSource = raw.effortSource;
+      let shownModel: string | null = null;
+      let shownEffort: string | null = null;
+      let shownEffortSource: 'runtime' | 'receipt_admitted' | 'none' | undefined;
+      let shownWorktreeId: string | null = null;
+      let shownHarness: string | null = null;
+      let shownProvider: string | null = null;
+      let shownAccountFingerprint: string | null = null;
       if (launchResult.newSessionId && deps.showAgentSession) {
         try {
           const shown = await deps.showAgentSession(launchResult.newSessionId);
           if (shown.ok) {
-            observedModel = shown.session.model ?? observedModel;
-            observedEffort = shown.session.effort ?? observedEffort;
-            observedWorktreeId = shown.session.worktreeId ?? observedWorktreeId;
-            observedHarness = shown.session.agent ?? observedHarness;
+            shownState = shown.session.state ?? null;
+            shownModel = shown.session.model ?? null;
+            shownEffort = shown.session.effort?.trim() ? shown.session.effort.trim() : null;
+            shownEffortSource = shown.session.effortSource;
+            shownWorktreeId = shown.session.worktreeId ?? null;
+            shownHarness = shown.session.agent ?? null;
+            shownProvider = shown.session.provider ?? null;
+            shownAccountFingerprint = shown.session.accountFingerprint ?? null;
           }
         } catch {
-          // Proceed with receipt-only verification when showAgentSession fails softly
+          // Proceed strictly with receipt-only fields; missing required fields fail closed below.
         }
       }
+
+      const observedModel = shownModel ?? raw.model ?? null;
+      const observedWorktreeId = shownWorktreeId ?? raw.worktreeId ?? null;
+      const observedHarness = shownHarness ?? raw.agent ?? null;
+      const observedEffort =
+        shownEffort && shownEffortSource === 'runtime'
+          ? shownEffort
+          : rawEffort && rawEffortSource === 'runtime'
+            ? rawEffort
+            : shownEffort ?? rawEffort;
+
+      const resolvedIdentity = resolveObservedLaunchIdentity({
+        observedHarness,
+        observedModel,
+        observedProvider: shownProvider ?? raw.provider ?? null,
+        observedAccountFingerprint: shownAccountFingerprint ?? raw.accountFingerprint ?? null,
+        newSessionId: launchResult.newSessionId,
+        newHandle: launchResult.newHandle,
+        observedIdentities: deps.getState().observedIdentities,
+        latestUsage: deps.getLatestUsageSnapshots?.() ?? [],
+        claudeRoutedToZai: deps.isClaudeRoutedToZai?.() ?? false,
+      });
+
+      let effortVerificationStatus: EffortVerificationStatus;
+      if (candidate.effortSupport === 'unsupported_fixed') {
+        effortVerificationStatus = 'verified';
+      } else if (
+        (shownEffort && shownEffortSource === 'runtime') ||
+        (rawEffort && rawEffortSource === 'runtime')
+      ) {
+        effortVerificationStatus = 'verified';
+      } else if (
+        (shownEffort && (shownEffortSource === 'receipt_admitted' || shownEffortSource === undefined)) ||
+        (rawEffort && (rawEffortSource === 'receipt_admitted' || rawEffortSource === undefined))
+      ) {
+        effortVerificationStatus = 'admitted_only';
+      } else {
+        effortVerificationStatus = 'unverified';
+      }
+
       postLaunchVerification = verifyLaunchedSessionSettings(candidate, {
         sessionId: launchResult.newSessionId ?? launchResult.newHandle,
         worktreeId: observedWorktreeId,
         harness: observedHarness,
+        provider: resolvedIdentity.provider,
+        accountFingerprint: resolvedIdentity.accountFingerprint,
         model: observedModel,
         effort: observedEffort,
+        effortVerificationStatus,
       });
     }
 
@@ -3612,17 +3723,70 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     syncEngineToState();
     await deps.persistState(nowFn());
 
+    // 7) Phase C-Fail: NEVER send boot prompt; fence mismatched/unverified session; send --now hold if working.
     if (postLaunchVerification && !postLaunchVerification.ok) {
+      const blockReason =
+        activated.record?.blockReason ??
+        (postLaunchVerification.missingRequiredFields.length > 0 &&
+        postLaunchVerification.mismatches.length === 0
+          ? 'post_launch_settings_unverified'
+          : 'post_launch_settings_mismatch');
+      const issueDetails = [
+        ...postLaunchVerification.mismatches,
+        ...postLaunchVerification.missingRequiredFields,
+      ];
       auditRotation(
         rotationId,
-        ['post_launch_settings_mismatch', ...postLaunchVerification.mismatches],
-        `Post-launch verification failed closed (${postLaunchVerification.mismatches.join('; ')}); mismatched session NOT committed as active`,
+        [
+          blockReason,
+          `verificationLevel=${postLaunchVerification.verificationLevel}`,
+          ...issueDetails,
+        ],
+        `Post-launch verification failed closed (${issueDetails.join('; ')}); boot prompt withheld and session fenced`,
         true,
       );
+      if (
+        shownState?.trim().toLowerCase() === 'working' &&
+        launchResult.kind === 'launched' &&
+        launchResult.newSessionId &&
+        deps.sendAgentMessage
+      ) {
+        try {
+          const holdRes = await deps.sendAgentMessage(
+            launchResult.newSessionId,
+            'Usage Guard: 新司令塔の設定照合で不一致または未確認項目が検出されたため、実作業を開始せず待機してください。',
+            { now: true },
+          );
+          if (!holdRes.ok) {
+            auditRotation(
+              rotationId,
+              ['post_launch_hold_send_failed', safeErrorText(holdRes.error, 'agent_send_failed')],
+              `Failed to deliver --now hold to unverified/mismatched session ${launchResult.newSessionId}`,
+              true,
+            );
+          } else {
+            auditRotation(
+              rotationId,
+              ['post_launch_hold_sent', blockReason],
+              `Sent --now hold to working unverified/mismatched session ${launchResult.newSessionId}`,
+              true,
+            );
+          }
+        } catch (err) {
+          auditRotation(
+            rotationId,
+            ['post_launch_hold_send_failed', safeErrorText(err, 'agent_send_failed')],
+            `Failed to deliver --now hold to unverified/mismatched session ${launchResult.newSessionId}`,
+            true,
+          );
+        }
+      }
       return activated;
     }
 
+    // 8) Phase C-Pass: Persist/commit activation first, THEN deliver boot prompt strictly after verified activation.
     if (launchResult.kind === 'launched' && activated.record?.launchState === 'verified') {
+      const verificationLevel = postLaunchVerification?.verificationLevel ?? 'unverified';
       // The successor is on record. It is either active, or held (both generations) because safety
       // flipped during the launch call; the hold resumes to `new_active` without any relaunch.
       deps.onGenerationActivated?.(activated.record);
@@ -3632,12 +3796,72 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           activated.ok ? 'successor_launched' : 'successor_launched_held',
           `kind=${raw.kind ?? 'unknown'}`,
           `run=${newRunId}`,
+          `verificationLevel=${verificationLevel}`,
         ],
         `Launched successor coordinator (generation ${record.toGeneration}) on run ${newRunId}` +
-          `${newRunVerified ? '' : ' (derived run id)'}${activated.ok ? '' : `; held: ${activated.reason}`}`,
+          `${newRunVerified ? '' : ' (derived run id)'} (settings=${verificationLevel})${activated.ok ? '' : `; held: ${activated.reason}`}`,
         !activated.ok,
       );
-      return activated.ok ? finishActivation(activated.record) : activated;
+      if (!activated.ok) {
+        return activated;
+      }
+
+      const finalRes = finishActivation(activated.record);
+      syncEngineToState();
+      await deps.persistState(nowFn());
+
+      const gateAfterCommit = evaluateSharedSafetyGate(
+        rotationSafetyGateFor(finalRes?.record ?? activated.record),
+      );
+      if (gateAfterCommit.allowed && finalRes?.ok !== false) {
+        const prompt = buildSuccessorBootPrompt({
+          newRunId,
+          newRunVerified,
+          toGeneration: record.toGeneration,
+          handoffPath: candidate.handoffPath,
+          oldRunId: record.oldRunId,
+          carriedBacklogTaskIds: record.carriedBacklogTaskIds,
+        });
+        if (!deps.sendAgentMessage || !launchResult.newSessionId) {
+          auditRotation(
+            rotationId,
+            ['boot_prompt_delivery_failed', !deps.sendAgentMessage ? 'send_hook_unavailable' : 'missing_session_id'],
+            `Verified successor launched on run ${newRunId}, but boot prompt could not be delivered`,
+            true,
+          );
+        } else {
+          try {
+            const sendRes = await deps.sendAgentMessage(launchResult.newSessionId, prompt, {
+              now: false,
+            });
+            if (!sendRes.ok) {
+              auditRotation(
+                rotationId,
+                ['boot_prompt_delivery_failed', safeErrorText(sendRes.error, 'agent_send_failed')],
+                `Verified successor launched on run ${newRunId}, but boot prompt delivery failed (${safeErrorText(sendRes.error, 'agent_send_failed')})`,
+                true,
+              );
+            } else {
+              auditRotation(
+                rotationId,
+                ['boot_prompt_delivered', `verificationLevel=${verificationLevel}`],
+                `Delivered boot prompt to verified successor ${launchResult.newSessionId} (settings=${verificationLevel})`,
+                false,
+              );
+            }
+          } catch (err) {
+            const errText = safeErrorText(err, 'agent_send_failed');
+            auditRotation(
+              rotationId,
+              ['boot_prompt_delivery_failed', errText],
+              `Verified successor launched on run ${newRunId}, but boot prompt delivery threw (${errText})`,
+              true,
+            );
+          }
+        }
+      }
+
+      return finalRes;
     }
 
     const failed = launchResult.kind === 'failed';
@@ -5077,6 +5301,8 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     rotationEngine,
     getAllowedWorkspaceRoots: getKnownWorkspaceRoots,
     getSafetyFlagsForProject,
+    isClaudeRoutedToZai: () => claudeRoutedToZai,
+    getLatestUsageSnapshots: () => latestSnapshots,
     getProviderQuotaStatus: (provider) => {
       const normalized = normalizeQuotaProviderId(provider);
       const pol = providerPolicyCache.get(normalized) ?? providerPolicyCache.get(provider);
@@ -5184,8 +5410,11 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
             terminalHandle,
             model: receipt.model ?? null,
             effort: receipt.effort ?? null,
+            ...(receipt.effortSource !== undefined ? { effortSource: receipt.effortSource } : {}),
             worktreeId: receipt.worktreeId ?? null,
             agent: receipt.agent ?? null,
+            provider: receipt.provider ?? null,
+            accountFingerprint: receipt.accountFingerprint ?? null,
             ...(receipt.detail ? { error: receipt.detail } : {}),
           };
         }

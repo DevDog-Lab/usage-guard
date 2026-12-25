@@ -23,6 +23,8 @@ export interface PostLaunchSettingsCheckInput {
   readonly sessionId: string | null;
   readonly worktreeId: string | null;
   readonly harness: string | null;
+  readonly provider?: string | null;
+  readonly accountFingerprint?: string | null;
   readonly model: string | null;
   readonly effort: string | null;
   readonly effortVerificationStatus?: EffortVerificationStatus;
@@ -31,6 +33,7 @@ export interface PostLaunchSettingsCheckInput {
 export interface PostLaunchSettingsCheckResult {
   readonly ok: boolean;
   readonly mismatches: readonly string[];
+  readonly missingRequiredFields: readonly string[];
   readonly verificationLevel: EffortVerificationStatus;
   readonly checkedFields: readonly string[];
 }
@@ -655,83 +658,132 @@ export function validateCandidateIntegrity(candidate: RotationCandidateSpec): st
 
 /**
  * Verifies observed launched session settings against the prepared candidate spec.
- * Never claims `verified` when backend effort was not observed for an effort-bearing model.
+ * Strictly fail-closed: missing or unverified required fields NEVER pass as OK.
  */
 export function verifyLaunchedSessionSettings(
   candidate: RotationCandidateSpec,
   observed: PostLaunchSettingsCheckInput,
 ): PostLaunchSettingsCheckResult {
   const mismatches: string[] = [];
+  const missingRequiredFields: string[] = [];
   const checkedFields: string[] = ['sessionId'];
 
   const observedSessionId =
     typeof observed.sessionId === 'string' ? observed.sessionId.trim() : '';
   if (!observedSessionId) {
+    missingRequiredFields.push('missing_session_id');
     mismatches.push('missing_session_id');
   }
 
+  checkedFields.push('worktreeId');
   const observedWorktreeId =
     typeof observed.worktreeId === 'string' ? observed.worktreeId.trim() : '';
-  if (observedWorktreeId) {
-    checkedFields.push('worktreeId');
-    if (observedWorktreeId !== candidate.worktreeId.trim()) {
-      mismatches.push(
-        `worktree_mismatch:expected=${candidate.worktreeId.trim()},observed=${observedWorktreeId}`,
-      );
-    }
+  const expectedWorktreeId = candidate.worktreeId.trim();
+  if (!observedWorktreeId) {
+    missingRequiredFields.push('missing_worktree_id');
+  } else if (observedWorktreeId !== expectedWorktreeId) {
+    mismatches.push(
+      `worktree_mismatch:expected=${expectedWorktreeId},observed=${observedWorktreeId}`,
+    );
   }
 
+  checkedFields.push('harness');
   const observedHarness =
     typeof observed.harness === 'string' ? observed.harness.trim() : '';
-  if (observedHarness) {
-    checkedFields.push('harness');
-    if (observedHarness.toLowerCase() !== candidate.harness.trim().toLowerCase()) {
-      mismatches.push(
-        `harness_mismatch:expected=${candidate.harness.trim()},observed=${observedHarness}`,
-      );
-    }
+  const expectedHarness = candidate.harness.trim();
+  if (!observedHarness) {
+    missingRequiredFields.push('missing_harness');
+  } else if (observedHarness.toLowerCase() !== expectedHarness.toLowerCase()) {
+    mismatches.push(
+      `harness_mismatch:expected=${expectedHarness},observed=${observedHarness}`,
+    );
   }
 
-  const observedModel = typeof observed.model === 'string' ? observed.model.trim() : '';
-  if (observedModel) {
-    checkedFields.push('model');
-    const expectedModel = (candidate.model ?? '').trim();
-    if (observedModel !== expectedModel) {
+  checkedFields.push('provider');
+  const observedProvider =
+    typeof observed.provider === 'string' ? observed.provider.trim() : '';
+  const expectedProvider = candidate.provider.trim();
+  if (!observedProvider || observedProvider.toLowerCase() === 'unknown') {
+    missingRequiredFields.push('missing_or_unknown_provider');
+  } else if (observedProvider.toLowerCase() !== expectedProvider.toLowerCase()) {
+    mismatches.push(
+      `provider_mismatch:expected=${expectedProvider},observed=${observedProvider}`,
+    );
+  }
+
+  const expectedAccount =
+    typeof candidate.accountFingerprint === 'string' ? candidate.accountFingerprint.trim() : '';
+  const observedAccount =
+    typeof observed.accountFingerprint === 'string' ? observed.accountFingerprint.trim() : '';
+  if (expectedAccount) {
+    checkedFields.push('accountFingerprint');
+    if (!observedAccount) {
+      missingRequiredFields.push('missing_account_fingerprint');
+    } else if (observedAccount !== expectedAccount) {
       mismatches.push(
-        `model_mismatch:expected=${expectedModel || 'none'},observed=${observedModel}`,
+        `account_mismatch:expected=${expectedAccount},observed=${observedAccount}`,
       );
     }
+  } else if (observedAccount) {
+    checkedFields.push('accountFingerprint');
+  }
+
+  checkedFields.push('model');
+  const observedModel = typeof observed.model === 'string' ? observed.model.trim() : '';
+  const expectedModel = (candidate.model ?? '').trim();
+  if (!observedModel) {
+    missingRequiredFields.push('missing_model');
+  } else if (observedModel !== expectedModel) {
+    mismatches.push(
+      `model_mismatch:expected=${expectedModel || 'none'},observed=${observedModel}`,
+    );
   }
 
   const effortSupport: EffortSupportKind = candidate.effortSupport ?? 'unknown';
   const observedEffort =
     typeof observed.effort === 'string' ? observed.effort.trim() : '';
-  if (effortSupport !== 'unsupported_fixed' && observedEffort) {
-    checkedFields.push('effort');
+  checkedFields.push('effort');
+  let verificationLevel: EffortVerificationStatus;
+  if (effortSupport === 'unsupported_fixed') {
+    if (observedEffort) {
+      mismatches.push(`unexpected_effort_for_fixed_model:observed=${observedEffort}`);
+    }
+    if (observed.effortVerificationStatus === 'unverified') {
+      verificationLevel = 'unverified';
+    } else if (observed.effortVerificationStatus === 'admitted_only') {
+      verificationLevel = 'admitted_only';
+    } else {
+      verificationLevel = 'verified';
+    }
+  } else {
     const expectedEffort = (candidate.effort ?? '').trim();
-    if (observedEffort.toLowerCase() !== expectedEffort.toLowerCase()) {
+    let effortMatches = false;
+    if (!observedEffort) {
+      missingRequiredFields.push('missing_effort_or_unverified');
+    } else if (observedEffort.toLowerCase() !== expectedEffort.toLowerCase()) {
       mismatches.push(
         `effort_mismatch:expected=${expectedEffort || 'none'},observed=${observedEffort}`,
       );
+    } else {
+      effortMatches = true;
+    }
+
+    if (observed.effortVerificationStatus === 'unverified') {
+      missingRequiredFields.push('effort_unverified');
+      verificationLevel = 'unverified';
+    } else if (observed.effortVerificationStatus === 'admitted_only') {
+      verificationLevel = effortMatches ? 'admitted_only' : 'unverified';
+    } else if (effortMatches && observed.effortVerificationStatus === 'verified') {
+      verificationLevel = 'verified';
+    } else {
+      verificationLevel = 'unverified';
     }
   }
 
-  let verificationLevel: EffortVerificationStatus;
-  if (observed.effortVerificationStatus === 'unverified') {
-    verificationLevel = 'unverified';
-  } else if (observed.effortVerificationStatus === 'admitted_only') {
-    verificationLevel = 'admitted_only';
-  } else if (effortSupport === 'unsupported_fixed') {
-    verificationLevel = 'verified';
-  } else if (observedEffort) {
-    verificationLevel = 'verified';
-  } else {
-    verificationLevel = 'unverified';
-  }
-
   return {
-    ok: mismatches.length === 0,
+    ok: mismatches.length === 0 && missingRequiredFields.length === 0,
     mismatches,
+    missingRequiredFields,
     verificationLevel,
     checkedFields,
   };
@@ -778,6 +830,8 @@ export class GenerationRotationEngine {
   private readonly latestRotationByProjectRun = new Map<string, string>();
   private readonly retiredRunIds = new Set<string>();
   private readonly retiredSessionIds = new Set<string>();
+  /** Newly launched sessions blocked by post-launch settings mismatch or unverified settings. */
+  private readonly fencedMismatchedSessionIds = new Set<string>();
 
   constructor(initialState?: Partial<GenerationRotationEngineState> | unknown) {
     if (isPlainRecord(initialState)) {
@@ -789,6 +843,7 @@ export class GenerationRotationEngine {
     this.bindings.clear();
     this.rotations.clear();
     this.latestRotationByProjectRun.clear();
+    this.fencedMismatchedSessionIds.clear();
     // Retired sets are REPLACED only when the caller supplies them. Callers that omit them
     // (e.g. partial re-hydration) must never silently clear a permanent fence.
     const suppliedRetiredRunIds = isPlainRecord(state) ? state['retiredRunIds'] : undefined;
@@ -828,6 +883,18 @@ export class GenerationRotationEngine {
           this.retiredRunIds.add(record.oldRunId);
           if (typeof record.oldSessionId === 'string' && record.oldSessionId.trim()) {
             this.retiredSessionIds.add(record.oldSessionId.trim());
+          }
+        }
+        if (
+          record.postLaunchVerification?.ok === false ||
+          record.blockReason === 'post_launch_settings_mismatch' ||
+          record.blockReason === 'post_launch_settings_unverified'
+        ) {
+          if (typeof record.newSessionId === 'string' && record.newSessionId.trim()) {
+            this.fencedMismatchedSessionIds.add(record.newSessionId.trim());
+          }
+          if (typeof record.newHandle === 'string' && record.newHandle.trim()) {
+            this.fencedMismatchedSessionIds.add(record.newHandle.trim());
           }
         }
         const prKey = makeCoordinatorBindingKey(record.projectId, record.oldRunId);
@@ -889,6 +956,14 @@ export class GenerationRotationEngine {
 
   isSessionRetired(sessionId: string): boolean {
     return this.retiredSessionIds.has(sessionId);
+  }
+
+  getFencedMismatchedSessionIds(): readonly string[] {
+    return [...this.fencedMismatchedSessionIds];
+  }
+
+  isSessionFencedForSettings(sessionId: string): boolean {
+    return this.fencedMismatchedSessionIds.has(sessionId);
   }
 
   // --- Coordinator Registry ---
@@ -1015,6 +1090,13 @@ export class GenerationRotationEngine {
   checkDispatchFence(
     target: RotationFenceCheckTarget,
   ): { readonly fenced: boolean; readonly reason: string } | null {
+    // Newly launched sessions that failed post-launch settings verification remain fenced.
+    if (target.sessionId && this.fencedMismatchedSessionIds.has(target.sessionId)) {
+      return { fenced: true, reason: 'post_launch_settings_blocked' };
+    }
+    if (target.terminalId && this.fencedMismatchedSessionIds.has(target.terminalId)) {
+      return { fenced: true, reason: 'post_launch_settings_blocked' };
+    }
     // Retired old Runs remain permanently fenced even after rotation commit.
     if (target.runId && this.retiredRunIds.has(target.runId)) {
       return { fenced: true, reason: `retired_run_fenced:${target.runId}` };
@@ -1938,10 +2020,25 @@ export class GenerationRotationEngine {
       return { ok: false, record, reason: receiptError };
     }
 
-    // Fail closed if post-launch verification explicitly detected a settings mismatch.
+    // Fail closed if post-launch verification explicitly detected a mismatch or missing required field.
     if (input.postLaunchVerification && input.postLaunchVerification.ok === false) {
-      const mismatchSummary =
-        input.postLaunchVerification.mismatches.join('; ') || 'post_launch_settings_mismatch';
+      const hasMismatches = input.postLaunchVerification.mismatches.length > 0;
+      const hasMissing = input.postLaunchVerification.missingRequiredFields.length > 0;
+      const blockReason =
+        hasMissing && !hasMismatches
+          ? 'post_launch_settings_unverified'
+          : 'post_launch_settings_mismatch';
+      const issueSummary =
+        [
+          ...input.postLaunchVerification.mismatches,
+          ...input.postLaunchVerification.missingRequiredFields,
+        ].join('; ') || blockReason;
+      if (input.launchResult.newSessionId?.trim()) {
+        this.fencedMismatchedSessionIds.add(input.launchResult.newSessionId.trim());
+      }
+      if (input.launchResult.newHandle?.trim()) {
+        this.fencedMismatchedSessionIds.add(input.launchResult.newHandle.trim());
+      }
       const blocked: GenerationRotationRecord = {
         ...record,
         phase: 'blocked',
@@ -1951,23 +2048,23 @@ export class GenerationRotationEngine {
         newHandle: input.launchResult.newHandle,
         launchAttempted: true,
         launchOutcomeUncertain: false,
-        launchState: 'verified',
-        blockReason: 'post_launch_settings_mismatch',
-        holdReason: mismatchSummary,
+        launchState: 'uncertain_failed',
+        blockReason,
+        holdReason: issueSummary,
         holdBothGenerations: true,
         postLaunchVerification: input.postLaunchVerification,
         events: appendEvent(
           record,
           'blocked',
-          'post_launch_settings_mismatch',
-          mismatchSummary,
+          blockReason,
+          issueSummary,
           input.now,
           record.toGeneration,
         ),
         updatedAt: input.now,
       };
       this.rotations.set(blocked.rotationId, blocked);
-      return { ok: false, record: blocked, reason: 'post_launch_settings_mismatch' };
+      return { ok: false, record: blocked, reason: blockReason };
     }
 
     const updated: GenerationRotationRecord = {
@@ -2237,8 +2334,11 @@ export class GenerationRotationEngine {
     if (record.blockReason === 'native_chat_hard_fence_unavailable') {
       return { ok: false, record, reason: 'native_chat_hard_fence_unavailable' };
     }
-    if (record.blockReason === 'post_launch_settings_mismatch') {
-      return { ok: false, record, reason: 'post_launch_settings_mismatch' };
+    if (
+      record.blockReason === 'post_launch_settings_mismatch' ||
+      record.blockReason === 'post_launch_settings_unverified'
+    ) {
+      return { ok: false, record, reason: record.blockReason };
     }
 
     const gate = evaluateSharedSafetyGate(input.safetyGate);
