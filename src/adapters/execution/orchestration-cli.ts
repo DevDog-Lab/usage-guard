@@ -689,7 +689,7 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
     orcaSessionId: string,
     text: string,
     options?: { readonly now?: boolean },
-  ): Promise<{ readonly ok: boolean; readonly error?: string }> {
+  ): Promise<{ readonly ok: boolean; readonly requestId?: string | null; readonly error?: string }> {
     const idArg = orcaSessionId.startsWith('orca_session_id:')
       ? orcaSessionId
       : `orca_session_id:${orcaSessionId}`;
@@ -708,12 +708,133 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
       args.push('--now');
     }
     try {
-      await this.runJson(args);
-      return { ok: true };
+      const result = await this.runJson(args);
+      const receipt = isRecord(result['receipt']) ? result['receipt'] : {};
+      const mutation = isRecord(result['mutation']) ? result['mutation'] : {};
+      const requestId =
+        asStringOrNull(receipt['requestId']) ??
+        asStringOrNull(mutation['requestId']) ??
+        null;
+      return { ok: true, requestId };
     } catch (err) {
       return {
         ok: false,
+        requestId: null,
         error: err instanceof Error ? err.message : 'agent_send_failed',
+      };
+    }
+  }
+
+  async waitAgentTurn(
+    requestId: string,
+    timeoutSeconds = 30,
+  ): Promise<{
+    readonly ok: boolean;
+    readonly status: string | null;
+    readonly outcome: string | null;
+    readonly error?: string;
+  }> {
+    const trimmed = requestId.trim();
+    if (!trimmed) {
+      return { ok: false, status: null, outcome: null, error: 'missing_request_id' };
+    }
+    const boundedTimeout = Math.max(
+      1,
+      Math.min(600, Number.isFinite(timeoutSeconds) ? Math.floor(timeoutSeconds) : 30),
+    );
+    const args = [
+      'agent',
+      'wait',
+      '--environment',
+      'local',
+      '--request-id',
+      trimmed,
+      '--timeout',
+      String(boundedTimeout),
+      '--json',
+    ];
+    const execTimeoutMs = Math.max(this.timeoutMs, (boundedTimeout + 15) * 1000);
+    const parseWaitPayload = (
+      stdout: string,
+    ): {
+      readonly ok: boolean;
+      readonly status: string | null;
+      readonly outcome: string | null;
+      readonly error?: string;
+    } | null => {
+      if (!stdout.trim()) return null;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(stdout);
+      } catch {
+        return null;
+      }
+      if (!isRecord(parsed)) return null;
+      const result = isRecord(parsed['result']) ? parsed['result'] : parsed;
+      const status =
+        asStringOrNull(result['status']) ?? asStringOrNull(result['state']);
+      const rawOutcome = result['outcome'];
+      const outcome = isRecord(rawOutcome)
+        ? asStringOrNull(rawOutcome['kind']) ?? asStringOrNull(rawOutcome['status'])
+        : asStringOrNull(rawOutcome);
+      if (parsed['ok'] === true) {
+        const outcomeOk =
+          outcome === null ||
+          outcome === 'success' ||
+          outcome === 'succeeded' ||
+          outcome === 'completed';
+        const statusOk = status === 'done' || status === null;
+        if (statusOk && outcomeOk) {
+          return { ok: true, status, outcome };
+        }
+        return {
+          ok: false,
+          status,
+          outcome,
+          error:
+            asStringOrNull(result['error']) ??
+            outcome ??
+            status ??
+            'agent_wait_not_done',
+        };
+      }
+      const errObj = isRecord(parsed['error']) ? parsed['error'] : {};
+      const errData = isRecord(errObj['data']) ? errObj['data'] : {};
+      return {
+        ok: false,
+        status:
+          status ??
+          asStringOrNull(errData['status']) ??
+          asStringOrNull(errData['state']),
+        outcome: outcome ?? asStringOrNull(errData['outcome']),
+        error: asStringOrNull(errObj['message']) ?? status ?? 'agent_wait_failed',
+      };
+    };
+
+    try {
+      const { stdout } = await execFileAsync(this.orcaBin, args, {
+        timeout: execTimeoutMs,
+        maxBuffer: 8 * 1024 * 1024,
+      });
+      return (
+        parseWaitPayload(stdout) ?? {
+          ok: false,
+          status: null,
+          outcome: null,
+          error: 'malformed_response_shape',
+        }
+      );
+    } catch (err) {
+      const e = err as NodeJS.ErrnoException & { stdout?: string; killed?: boolean };
+      if (typeof e.stdout === 'string') {
+        const parsed = parseWaitPayload(e.stdout);
+        if (parsed) return parsed;
+      }
+      return {
+        ok: false,
+        status: e.killed ? 'timed_out' : null,
+        outcome: null,
+        error: e.message || 'agent_wait_failed',
       };
     }
   }

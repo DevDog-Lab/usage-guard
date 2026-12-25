@@ -11,6 +11,7 @@ import { AuditLogger } from '../src/core/audit.ts';
 import {
   COOPERATIVE_RETIREMENT_STOP_RETRY_INTERVAL_MS,
   COORDINATOR_RETIREMENT_PROMPT,
+  DEFAULT_ROTATION_FAILURE_COOLDOWN_MS,
   evaluateSharedSafetyGate,
   GenerationRotationEngine,
   makeCoordinatorBindingKey,
@@ -35,6 +36,7 @@ import { JA_MESSAGES } from '../src/i18n/ja.ts';
 import type { DashboardSnapshot } from '../src/protocol.ts';
 import { MAX_ORCA_TOOLTIP_LENGTH } from '../src/ui/status-bar.ts';
 import {
+  buildVerificationBootstrapPrompt,
   collectFencedOrRetiredSessionIds,
   COORDINATOR_ROLLBACK_CONTINUE_PROMPT,
   createContextGuardRuntime,
@@ -3741,5 +3743,595 @@ describe('Task R1: Telemetry-verified rotation & safe rollback continuity', () =
     assert.equal(h.sentMessages[0]?.sessionId, 'sess_new');
     assert.equal(h.sentMessages[0]?.now, false);
     assert.match(h.sentMessages[0]?.text ?? '', /run_new/);
+  });
+
+  it('Task B1: runs 1-shot bootstrap verification for dormant Claude+Z.ai launch, fences during turn, verifies real telemetry, then delivers formal boot prompt', async () => {
+    const dir = createTempDir('ug-b1-e2e-');
+    const claudeProjectsDir = join(dir, '.claude-projects');
+    const encoded = dir.replace(/[^a-zA-Z0-9]/g, '-');
+    const sessionDir = join(claudeProjectsDir, encoded);
+    mkdirSync(sessionDir, { recursive: true });
+    const handoff = writeTestHandoffFile(dir, 'docs/HANDOFF.md');
+    const mem = new Map<string, unknown>();
+    const store = new PersistentGuardStore({
+      get: async (k) => mem.get(k),
+      set: async (k, v) => { mem.set(k, v); },
+    });
+    const audit = new AuditLogger();
+    const rotationEngine = new GenerationRotationEngine();
+    const wt = `wt::${dir}`;
+    rotationEngine.registerCoordinatorBinding({
+      projectId: 'proj-b1',
+      worktreeId: wt,
+      runId: 'run_old',
+      coordinatorSessionId: 'sess_old',
+      coordinatorHandle: null,
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model: 'glm-5.3-flash',
+      effort: 'high',
+      effortSupport: 'supported',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: 1_800_000_000_000,
+    });
+    let state: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        autoResume: true,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            [dir]: { mode: 'active', allowAutoRotation: true, approvedMigration: false },
+          },
+        },
+      },
+      coordinatorGenerations: rotationEngine.exportState().coordinatorGenerations,
+      activeRotations: {},
+      retiredRunIds: [],
+      retiredSessionIds: [],
+    };
+    const events: string[] = [];
+    const sentMessages: Array<{ sessionId: string; text: string; now?: boolean }> = [];
+    let fenceDuringWait: { readonly fenced: boolean; readonly reason: string } | null = null;
+    let clock = 1_800_000_000_000;
+    const txRegistry = new ControlTransactionRegistry();
+    const hookGuard = new HookGuard({
+      dryRun: false,
+      transactions: txRegistry,
+      getPolicyForTerminal: () => null,
+      getPolicyForLaunch: () => null,
+      getRotationFence: (target) => rotationEngine.checkDispatchFence(target),
+    });
+    let hookDecisionDuringBootstrap: string | null = null;
+    let promptExemptionAllowed: string | null = null;
+    let showCalls = 0;
+    const runtime = createContextGuardRuntime({
+      getState: () => state,
+      setState: (next) => { state = next; },
+      persistState: async () => { await store.save(state); },
+      getAudit: () => audit,
+      rotationEngine,
+      getAllowedWorkspaceRoots: () => [dir],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      isClaudeRoutedToZai: () => true,
+      verifyRotationCheckpoint: async () => ({
+        ok: true,
+        handoffPath: handoff.absPath,
+        handoffHash: handoff.sha256,
+        uncommittedStateVerified: true,
+        hasUncommittedConflicts: false,
+        reason: 'verified',
+      }),
+      claudeProjectsDir,
+      listWorkersStrict: async () => ({ ok: true, items: [] }),
+      listSessionsStrict: async () => ({
+        ok: true,
+        items: [{ orcaSessionId: 'sess_old', state: 'done' }],
+      }),
+      listRunTasksStrict: async () => ({ ok: true, items: [] }),
+      listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      showAgentSession: async (sessionId) => {
+        showCalls += 1;
+        // Simulate real Orca 1.4.321: dormant pre-bootstrap chat has places: [] (agent=null, state=null, worktreeId=null),
+        // then post-bootstrap show populates agent, state, and worktreeId.
+        if (showCalls === 1) {
+          return {
+            ok: true,
+            session: {
+              orcaSessionId: sessionId,
+              agent: null,
+              state: null,
+              worktreeId: null,
+              repo: null,
+              workspace: null,
+              title: null,
+              model: null,
+              effort: null,
+              provider: null,
+              accountFingerprint: null,
+            },
+          };
+        }
+        return {
+          ok: true,
+          session: {
+            orcaSessionId: sessionId,
+            agent: 'claude',
+            state: 'done',
+            worktreeId: wt,
+            repo: 'repo',
+            workspace: 'main',
+            title: null,
+            model: null,
+            effort: null,
+            provider: null,
+            accountFingerprint: null,
+          },
+        };
+      },
+      getLatestUsageSnapshots: () => [
+        {
+          provider: 'zai-glm',
+          accountFingerprint: 'default',
+          status: 'ok',
+          readAt: 1_800_000_000_000,
+          sourceUpdatedAt: 1_800_000_000_000,
+          serverTimestampAvailable: true,
+          source: 'test',
+          windows: [],
+        },
+      ],
+      createRun: async () => ({ ok: true, runId: 'run_new' }),
+      registerControlTransaction: (input) => {
+        const txId = txRegistry.register(input);
+        return () => txRegistry.release(txId);
+      },
+      launchFreshAgent: async (params) => {
+        events.push(`launch:${params.prompt === '' ? 'dormant' : 'with_prompt'}`);
+        return {
+          ok: true,
+          sessionId: 'sess_new',
+          kind: 'launched',
+          worktreeId: params.worktreeId,
+        };
+      },
+      sendAgentMessage: async (sessionId, text, options) => {
+        sentMessages.push({ sessionId, text, ...(options?.now !== undefined ? { now: options.now } : {}) });
+        if (text.includes('UG-VERIFY-')) {
+          events.push('bootstrap_send');
+          // Exact payload exemption allows bootstrap prompt; unrelated tool call is denied!
+          const promptCheck = hookGuard.onAgentPromptBefore({ terminalId: sessionId, prompt: text });
+          promptExemptionAllowed = promptCheck.action;
+          const toolCheck = hookGuard.onAgentToolBefore({
+            terminalId: sessionId,
+            sessionId,
+            workspaceId: wt,
+            agent: 'claude',
+          });
+          hookDecisionDuringBootstrap = toolCheck.action;
+          // Simulate provider writing brand new JSONL containing the exact nonce + real model/effort.
+          const nonceMatch = text.match(/UG-VERIFY-[A-Za-z0-9_-]+/);
+          const nonce = nonceMatch?.[0] ?? 'UG-VERIFY-missing';
+          writeFileSync(
+            join(sessionDir, 'provider-boot.jsonl'),
+            [
+              JSON.stringify({ type: 'user', sessionId: 'prov_new', cwd: dir, message: { content: nonce } }),
+              JSON.stringify({ type: 'api-request-route', sessionId: 'prov_new', cwd: dir, provider: 'customEndpoint' }),
+              JSON.stringify({
+                type: 'assistant',
+                sessionId: 'prov_new',
+                cwd: dir,
+                effort: 'high',
+                message: { id: 'm_boot', model: 'glm-5.3-flash', content: [{ type: 'text', text: 'OK' }], usage: { input_tokens: 40 } },
+              }),
+            ].join('\n') + '\n',
+            'utf8',
+          );
+          return { ok: true, requestId: 'req_boot_1' };
+        }
+        events.push('formal_boot_send');
+        return { ok: true, requestId: 'req_formal_1' };
+      },
+      waitAgentTurn: async (requestId, timeoutSeconds) => {
+        events.push(`wait:${requestId}:${timeoutSeconds}`);
+        fenceDuringWait = rotationEngine.checkDispatchFence({ sessionId: 'sess_new' });
+        return { ok: true, status: 'done', outcome: 'success' };
+      },
+      buildDashboard: (ts) => ({
+        generatedAt: ts,
+        statusKind: 'normal',
+        health: {
+          healthy: true,
+          storageHealthy: true,
+          startedAt: ts,
+          lastTickAt: ts,
+          lastUsageReadAt: ts,
+          lastResetCheckAt: null,
+          lastResetCheckStatus: null,
+          lastResetCheckSummary: null,
+          nextResetCheckAt: null,
+          nextResetCheckProvider: null,
+          scheduledResetChecks: [],
+        },
+        config: state.config,
+        legacyConflict: {
+          active: false,
+          legacyStopActive: false,
+          legacyResumeActive: false,
+          launchAgentLoaded: false,
+          heartbeatAgeMs: null,
+          pendingLegacyHolds: [],
+          reason: 'inactive',
+        },
+        usage: [],
+        latches: [],
+        workers: [],
+        coordinators: [],
+        overrides: [],
+        manualPausedTargets: [],
+        nextTransitionAt: null,
+        supportMatrix: AGENT_CAPABILITY_MATRIX,
+        auditEntries: audit.list(),
+        lastError: null,
+        contextGuard: runtime.buildSummary(),
+      }),
+      nowFn: () => {
+        clock += 100;
+        return clock;
+      },
+    });
+
+    const res = await runtime.handleRequestRotation({ projectId: 'proj-b1', runId: 'run_old' });
+    assert.equal(res.ok, true);
+    assert.equal(res.rotation?.phase, 'committed');
+    assert.equal(res.rotation?.postLaunchVerification?.ok, true);
+    assert.equal(res.rotation?.postLaunchVerification?.verificationLevel, 'verified');
+    assert.deepEqual(events, [
+      'launch:dormant',
+      'bootstrap_send',
+      'wait:req_boot_1:30',
+      'formal_boot_send',
+    ]);
+    assert.equal(promptExemptionAllowed, 'allow');
+    assert.equal(hookDecisionDuringBootstrap, 'deny');
+    assert.deepEqual(fenceDuringWait, { fenced: true, reason: 'bootstrap_verification_fenced' });
+    assert.equal(sentMessages.length, 2);
+    assert.equal(sentMessages[0]?.text, buildVerificationBootstrapPrompt(`UG-VERIFY-${res.rotation!.rotationId.slice(-8)}`));
+    assert.match(sentMessages[1]?.text ?? '', /run_new/);
+    assert.equal(rotationEngine.isRunRetired('run_old'), true);
+    assert.equal(rotationEngine.isSessionRetired('sess_old'), true);
+  });
+
+  it('Task B1: fails closed with bootstrap_unexpected_activity on tool_use or git status change, fences newSessionId, and rolls back safely', async () => {
+    const runGuardCase = async (mode: 'tool_use' | 'git_changed') => {
+      const dir = createTempDir(`ug-b1-guard-${mode}-`);
+      const claudeProjectsDir = join(dir, '.claude-projects');
+      const encoded = dir.replace(/[^a-zA-Z0-9]/g, '-');
+      const sessionDir = join(claudeProjectsDir, encoded);
+      mkdirSync(sessionDir, { recursive: true });
+      const handoff = writeTestHandoffFile(dir, 'docs/HANDOFF.md');
+      const mem = new Map<string, unknown>();
+      const store = new PersistentGuardStore({
+        get: async (k) => mem.get(k),
+        set: async (k, v) => { mem.set(k, v); },
+      });
+      const audit = new AuditLogger();
+      const rotationEngine = new GenerationRotationEngine();
+      const wt = `wt::${dir}`;
+      rotationEngine.registerCoordinatorBinding({
+        projectId: 'proj-b1',
+        worktreeId: wt,
+        runId: 'run_old',
+        coordinatorSessionId: 'sess_old',
+        coordinatorHandle: null,
+        harness: 'claude',
+        provider: 'zai-glm',
+        accountFingerprint: 'default',
+        model: 'glm-5.3-flash',
+        effort: 'high',
+        effortSupport: 'supported',
+        surface: 'chat',
+        generation: 1,
+        status: 'active',
+        updatedAt: 1_800_000_000_000,
+      });
+      let state: PersistedGuardState = {
+        ...createDefaultPersistedState(),
+        config: {
+          ...createDefaultPersistedState().config,
+          dryRun: false,
+          autoResume: true,
+          contextGuard: {
+            defaultMode: 'observe_only',
+            softHandoffTokenBudget: 8_000,
+            projectOverrides: {
+              [dir]: { mode: 'active', allowAutoRotation: true, approvedMigration: false },
+            },
+          },
+        },
+        coordinatorGenerations: rotationEngine.exportState().coordinatorGenerations,
+        activeRotations: {},
+        retiredRunIds: [],
+        retiredSessionIds: [],
+      };
+      let gitCheckCount = 0;
+      const sentMessages: Array<{ sessionId: string; text: string }> = [];
+      let clock = 1_800_000_000_000;
+
+      const runtime = createContextGuardRuntime({
+        getState: () => state,
+        setState: (next) => { state = next; },
+        persistState: async () => { await store.save(state); },
+        getAudit: () => audit,
+        rotationEngine,
+        getAllowedWorkspaceRoots: () => [dir],
+        getSafetyFlagsForProject: () => ({
+          manualPaused: false,
+          legacyConflictActive: false,
+          quotaLatched: false,
+          scheduleStopped: false,
+          staleSafetyActive: false,
+          dryRun: false,
+        }),
+        isClaudeRoutedToZai: () => true,
+        inspectGitWorktreeState: async () => {
+          gitCheckCount += 1;
+          return {
+            ok: true,
+            isGitRepo: true,
+            headCommit: 'abc123',
+            statusPorcelain: mode === 'git_changed' && gitCheckCount >= 2 ? 'M dirty.ts\n' : '',
+            hasConflicts: false,
+            conflictPaths: [],
+            summary: 'ok',
+          };
+        },
+        verifyRotationCheckpoint: async () => ({
+          ok: true,
+          handoffPath: handoff.absPath,
+          handoffHash: handoff.sha256,
+          uncommittedStateVerified: true,
+          hasUncommittedConflicts: false,
+          reason: 'verified',
+        }),
+        claudeProjectsDir,
+        listWorkersStrict: async () => ({ ok: true, items: [] }),
+        listSessionsStrict: async () => ({
+          ok: true,
+          items: [{ orcaSessionId: 'sess_old', state: 'done' }],
+        }),
+        listRunTasksStrict: async () => ({ ok: true, items: [] }),
+        listRunGatesStrict: async () => ({ ok: true, items: [] }),
+        showAgentSession: async (sessionId) => ({
+          ok: true,
+          session: {
+            orcaSessionId: sessionId,
+            agent: 'claude',
+            state: 'idle',
+            worktreeId: wt,
+            repo: 'repo',
+            workspace: 'main',
+            title: null,
+            model: null,
+            effort: null,
+            provider: null,
+            accountFingerprint: 'default',
+          },
+        }),
+        createRun: async () => ({ ok: true, runId: 'run_new' }),
+        launchFreshAgent: async (params) => ({
+          ok: true,
+          sessionId: 'sess_bad',
+          kind: 'launched',
+          worktreeId: params.worktreeId,
+          agent: params.agent,
+        }),
+        sendAgentMessage: async (sessionId, text) => {
+          sentMessages.push({ sessionId, text });
+          const nonce = text.match(/UG-VERIFY-[A-Za-z0-9_-]+/)?.[0] ?? 'UG-VERIFY-x';
+          writeFileSync(
+            join(sessionDir, 'provider-bad.jsonl'),
+            [
+              JSON.stringify({ type: 'user', sessionId: 'prov_bad', cwd: dir, message: { content: nonce } }),
+              JSON.stringify({
+                type: 'assistant',
+                sessionId: 'prov_bad',
+                cwd: dir,
+                effort: 'high',
+                message: {
+                  id: 'm_bad',
+                  model: 'glm-5.3-flash',
+                  content:
+                    mode === 'tool_use'
+                      ? [{ type: 'tool_use', id: 'tu_1', name: 'Write', input: {} }]
+                      : [{ type: 'text', text: 'OK' }],
+                },
+              }),
+            ].join('\n') + '\n',
+            'utf8',
+          );
+          return { ok: true, requestId: 'req_bad' };
+        },
+        waitAgentTurn: async () => ({ ok: true, status: 'done', outcome: 'success' }),
+        buildDashboard: (ts) => ({
+          generatedAt: ts,
+          statusKind: 'normal',
+          health: {
+            healthy: true,
+            storageHealthy: true,
+            startedAt: ts,
+            lastTickAt: ts,
+            lastUsageReadAt: ts,
+            lastResetCheckAt: null,
+            lastResetCheckStatus: null,
+            lastResetCheckSummary: null,
+            nextResetCheckAt: null,
+            nextResetCheckProvider: null,
+            scheduledResetChecks: [],
+          },
+          config: state.config,
+          legacyConflict: {
+            active: false,
+            legacyStopActive: false,
+            legacyResumeActive: false,
+            launchAgentLoaded: false,
+            heartbeatAgeMs: null,
+            pendingLegacyHolds: [],
+            reason: 'inactive',
+          },
+          usage: [],
+          latches: [],
+          workers: [],
+          coordinators: [],
+          overrides: [],
+          manualPausedTargets: [],
+          nextTransitionAt: null,
+          supportMatrix: AGENT_CAPABILITY_MATRIX,
+          auditEntries: audit.list(),
+          lastError: null,
+          contextGuard: runtime.buildSummary(),
+        }),
+        nowFn: () => {
+          clock += 100;
+          return clock;
+        },
+      });
+
+      const res = await runtime.handleRequestRotation({ projectId: 'proj-b1', runId: 'run_old' });
+      assert.equal(res.ok, false);
+      assert.equal(res.reason, 'bootstrap_unexpected_activity');
+      assert.equal(res.rotation?.phase, 'rolled_back');
+      assert.equal(res.rotation?.blockReason, 'bootstrap_unexpected_activity');
+      assert.equal(res.rotation?.rollbackReason, 'bootstrap_unexpected_activity');
+      assert.deepEqual(rotationEngine.checkDispatchFence({ sessionId: 'sess_bad' }), {
+        fenced: true,
+        reason: 'post_launch_settings_blocked',
+      });
+      assert.equal(rotationEngine.getCoordinatorBinding('proj-b1', 'run_old')?.status, 'active');
+      assert.equal(sentMessages.some((m) => m.text.includes('run_new')), false);
+      assert.equal(sentMessages.length, 1);
+    };
+
+    await runGuardCase('tool_use');
+    await runGuardCase('git_changed');
+  });
+
+  it('Task B1: suppresses autonomous rotation during cooldown after 1 failure and trips circuit breaker after 2 same-reason failures', () => {
+    const engine = new GenerationRotationEngine();
+    const safetyGate = {
+      operation: 'rotation' as const,
+      manualPaused: false,
+      legacyConflictActive: false,
+      quotaLatched: false,
+      scheduleStopped: false,
+      staleSafetyActive: false,
+      dryRun: false,
+      projectMode: 'active' as const,
+      projectAllowAutoRotation: true,
+      capabilitySupported: true,
+    };
+    const t0 = 1_800_000_000_000;
+    engine.registerCoordinatorBinding({
+      projectId: 'proj-cb',
+      worktreeId: 'wt::/repo',
+      runId: 'run_1',
+      coordinatorSessionId: 'sess_1',
+      coordinatorHandle: null,
+      harness: 'antigravity',
+      provider: 'antigravity',
+      accountFingerprint: 'default',
+      model: 'gemini-pro',
+      effort: 'high',
+      effortSupport: 'supported',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: t0,
+    });
+
+    assert.equal(engine.canAttemptAutonomousRotation('proj-cb', 'run_1', t0).allowed, true);
+
+    // 1st failure (rolled back)
+    engine.requestRotation({
+      rotationId: 'rot_cb_1',
+      projectId: 'proj-cb',
+      worktreeId: 'wt::/repo',
+      role: 'coordinator',
+      oldRunId: 'run_1',
+      oldSessionId: 'sess_1',
+      oldHandle: null,
+      fromGeneration: 1,
+      launchOperationId: 'op_1',
+      fenceRequestId: 'f_1',
+      safetyGate,
+      now: t0,
+    });
+    engine.rollbackRotation({
+      rotationId: 'rot_cb_1',
+      generation: 1,
+      reason: 'post_launch_settings_unverified',
+      now: t0 + 1_000,
+    });
+
+    // Inside 15-minute cooldown -> suppressed
+    const duringCooldown = engine.canAttemptAutonomousRotation('proj-cb', 'run_1', t0 + 60_000);
+    assert.equal(duringCooldown.allowed, false);
+    assert.equal(duringCooldown.reason, 'rotation_failure_cooldown_active');
+    assert.equal(duringCooldown.failureCount, 1);
+    assert.ok(duringCooldown.cooldownRemainingMs > 0);
+
+    // After cooldown expires -> allowed again once
+    const afterCooldown = engine.canAttemptAutonomousRotation(
+      'proj-cb',
+      'run_1',
+      t0 + 1_000 + DEFAULT_ROTATION_FAILURE_COOLDOWN_MS,
+    );
+    assert.equal(afterCooldown.allowed, true);
+
+    // 2nd consecutive failure with the exact same reason -> circuit breaker trips permanently!
+    const t2 = t0 + 1_000 + DEFAULT_ROTATION_FAILURE_COOLDOWN_MS + 100;
+    engine.requestRotation({
+      rotationId: 'rot_cb_2',
+      projectId: 'proj-cb',
+      worktreeId: 'wt::/repo',
+      role: 'coordinator',
+      oldRunId: 'run_1',
+      oldSessionId: 'sess_1',
+      oldHandle: null,
+      fromGeneration: 1,
+      launchOperationId: 'op_2',
+      fenceRequestId: 'f_2',
+      safetyGate,
+      now: t2,
+    });
+    engine.rollbackRotation({
+      rotationId: 'rot_cb_2',
+      generation: 1,
+      reason: 'post_launch_settings_unverified',
+      now: t2 + 1_000,
+    });
+
+    const tripped = engine.canAttemptAutonomousRotation(
+      'proj-cb',
+      'run_1',
+      t2 + DEFAULT_ROTATION_FAILURE_COOLDOWN_MS * 10,
+    );
+    assert.equal(tripped.allowed, false);
+    assert.equal(tripped.reason, 'rotation_circuit_breaker_same_reason');
+    assert.equal(tripped.failureCount, 2);
+    assert.equal(tripped.lastFailureReason, 'post_launch_settings_unverified');
   });
 });

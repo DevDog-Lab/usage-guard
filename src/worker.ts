@@ -34,10 +34,12 @@ import {
   type SemanticClassifierHarness,
 } from './adapters/context/semantic-classifier.ts';
 import {
+  findBootstrappedSessionMetadata,
   listAntigravitySessionContexts,
   readClaudeSessionContext,
   readCodexSessionContext,
   readSessionMetadataForSessionId,
+  snapshotHarnessTelemetryFiles,
   type ClaudeSessionAccumulator,
   type CodexSessionAccumulator,
   type IncrementalJsonlCursor,
@@ -448,6 +450,15 @@ export function buildRotationLaunchOperationId(rotationId: string): string {
 
 export const COORDINATOR_ROLLBACK_CONTINUE_PROMPT =
   'Usage Guard: 新司令塔の起動または設定照合を完了できなかったため、世代交代を安全にロールバックしました（新セッションは隔離済みです）。現在の Run のまま作業を継続してください。';
+
+/**
+ * Single-shot, strictly non-actionable bootstrap prompt used only when a dormant Native Chat
+ * launch has not yet produced runtime telemetry. The reply text is NEVER trusted; only the
+ * newly created JSONL telemetry file matching `cwd` + `nonce` is verified.
+ */
+export function buildVerificationBootstrapPrompt(nonce: string): string {
+  return `Usage Guard 設定照合 (${nonce}): ツール実行・ファイル操作・Worker起動・コマンド実行は一切禁止です。'OK' とだけ1語返してターンを終了してください。`;
+}
 
 /**
  * Builds the concise, secret-free boot prompt for a successor coordinator. Only allow-listed,
@@ -1585,7 +1596,21 @@ export interface ContextGuardRuntimeDeps {
     sessionId: string,
     text: string,
     options?: { readonly now?: boolean },
-  ) => Promise<{ readonly ok: boolean; readonly error?: string }>;
+  ) => Promise<{ readonly ok: boolean; readonly requestId?: string | null; readonly error?: string }>;
+  /** Optional turn-completion waiter (`orca agent wait --request-id`) for single-shot bootstrap. */
+  readonly waitAgentTurn?: (
+    requestId: string,
+    timeoutSeconds?: number,
+  ) => Promise<{
+    readonly ok: boolean;
+    readonly status: string | null;
+    readonly outcome: string | null;
+    readonly error?: string;
+  }>;
+  /** Optional pre-bootstrap telemetry file snapshot hook. */
+  readonly snapshotHarnessTelemetryFiles?: typeof snapshotHarnessTelemetryFiles;
+  /** Optional post-bootstrap telemetry correlation & tool-use inspection hook. */
+  readonly findBootstrappedSessionMetadata?: typeof findBootstrappedSessionMetadata;
   readonly launchFreshAgent?: (params: {
     readonly agent: string;
     readonly worktreeId: string;
@@ -3669,8 +3694,8 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         }
       }
 
-      const observedWorktreeId = shownWorktreeId ?? raw.worktreeId ?? null;
-      const observedHarness = shownHarness ?? raw.agent ?? null;
+      let observedWorktreeId = shownWorktreeId ?? raw.worktreeId ?? null;
+      let observedHarness = shownHarness ?? raw.agent ?? null;
       let telemetryModel: string | null = null;
       let telemetryEffort: string | null = null;
       let telemetryProviderHint: string | null = null;
@@ -3700,66 +3725,294 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         }
       }
 
-      const observedModel = telemetryModel ?? shownModel ?? raw.model ?? null;
-      const observedEffort =
+      const preliminaryModel = telemetryModel ?? shownModel ?? raw.model ?? null;
+      const preliminaryEffort =
         telemetryEffort ??
         (shownEffort && shownEffortSource === 'runtime'
           ? shownEffort
           : rawEffort && rawEffortSource === 'runtime'
             ? rawEffort
             : shownEffort ?? rawEffort);
+      const effortNeedsBootstrap =
+        candidate.effortSupport !== 'unsupported_fixed' &&
+        !telemetryEffort &&
+        !(shownEffort && shownEffortSource === 'runtime') &&
+        !(rawEffort && rawEffortSource === 'runtime');
+      const currentRecordForBootstrap = deps.rotationEngine.getRotation(rotationId);
+      const needsBootstrap =
+        (!preliminaryModel || !preliminaryEffort || effortNeedsBootstrap) &&
+        launchResult.kind === 'launched' &&
+        Boolean(launchResult.newSessionId) &&
+        candidate.surface === 'chat' &&
+        Boolean(deps.sendAgentMessage) &&
+        Boolean(deps.waitAgentTurn) &&
+        !currentRecordForBootstrap?.bootstrapAttempted;
 
-      const normObservedHarness = (observedHarness ?? '').trim().toLowerCase();
-      const usableTelemetryProviderHint =
-        telemetryProviderHint &&
-        normObservedHarness !== '' &&
-        normObservedHarness !== 'unknown' &&
-        telemetryProviderHint !== 'customEndpoint' &&
-        !(normObservedHarness === 'codex' && telemetryProviderHint.toLowerCase() === 'openai')
-          ? telemetryProviderHint
-          : null;
+      let bootstrapUnexpectedActivityReason: string | null = null;
+      if (needsBootstrap && launchResult.newSessionId && deps.sendAgentMessage && deps.waitAgentTurn) {
+        const snapFn = deps.snapshotHarnessTelemetryFiles ?? snapshotHarnessTelemetryFiles;
+        const findBootFn = deps.findBootstrappedSessionMetadata ?? findBootstrappedSessionMetadata;
+        const bootHarness = (observedHarness ?? candidate.harness).trim();
+        const bootWorktreePath = extractWorkspacePathFromWorktreeId(
+          observedWorktreeId ?? candidate.worktreeId,
+        );
+        const nonce = `UG-VERIFY-${rotationId.slice(-8)}`;
+        const bootstrapPrompt = buildVerificationBootstrapPrompt(nonce);
+        const bootstrapStartedAtMs = Date.now();
+        const markNow = nowFn();
 
-      const resolvedIdentity = resolveObservedLaunchIdentity({
-        observedHarness,
-        observedModel,
-        observedProvider: shownProvider ?? raw.provider ?? usableTelemetryProviderHint,
-        observedAccountFingerprint:
-          telemetryAccountFingerprint ?? shownAccountFingerprint ?? raw.accountFingerprint ?? null,
-        newSessionId: launchResult.newSessionId,
-        newHandle: launchResult.newHandle,
-        observedIdentities: deps.getState().observedIdentities,
-        latestUsage: deps.getLatestUsageSnapshots?.() ?? [],
-        claudeRoutedToZai: deps.isClaudeRoutedToZai?.() ?? false,
-      });
+        // 1) Fence newSessionId in engine/HookGuard before sending the bootstrap prompt and persist.
+        deps.rotationEngine.markBootstrapVerificationStarted({
+          rotationId,
+          generation: record.fromGeneration,
+          sessionId: launchResult.newSessionId,
+          nonce,
+          now: markNow,
+        });
+        syncEngineToState();
+        await deps.persistState(markNow);
 
-      let effortVerificationStatus: EffortVerificationStatus;
-      if (candidate.effortSupport === 'unsupported_fixed') {
-        effortVerificationStatus = 'verified';
-      } else if (
-        telemetryEffort ||
-        (shownEffort && shownEffortSource === 'runtime') ||
-        (rawEffort && rawEffortSource === 'runtime')
-      ) {
-        effortVerificationStatus = 'verified';
-      } else if (
-        (shownEffort && (shownEffortSource === 'receipt_admitted' || shownEffortSource === undefined)) ||
-        (rawEffort && (rawEffortSource === 'receipt_admitted' || rawEffortSource === undefined))
-      ) {
-        effortVerificationStatus = 'admitted_only';
-      } else {
-        effortVerificationStatus = 'unverified';
+        // 2) Snapshot pre-existing telemetry files and pre-bootstrap git status.
+        const preExistingFiles = snapFn({
+          harness: bootHarness,
+          worktreePath: bootWorktreePath,
+          ...(deps.claudeProjectsDir ? { claudeProjectsDir: deps.claudeProjectsDir } : {}),
+          ...(deps.codexSessionsDir ? { codexSessionsDir: deps.codexSessionsDir } : {}),
+        });
+        const preGitRoot = bootWorktreePath ? resolve(bootWorktreePath) : null;
+        let preGitStatus: string | null = null;
+        let preGitOk = false;
+        if (preGitRoot) {
+          try {
+            const preGit = await inspectGitState(preGitRoot);
+            if (preGit.ok && preGit.isGitRepo) {
+              preGitOk = true;
+              preGitStatus = preGit.statusPorcelain;
+            }
+          } catch {
+            // Non-readable git repo: leave preGitOk=false.
+          }
+        }
+
+        // 3) Send ONE strictly non-actionable bootstrap prompt with single-use ControlTransaction exemption.
+        const releaseBootExemptions: Array<() => void> = [];
+        let sendOk = false;
+        let sendRequestId: string | null = null;
+        try {
+          if (deps.registerControlTransaction) {
+            releaseBootExemptions.push(
+              deps.registerControlTransaction({
+                kind: 'continue',
+                terminalId: launchResult.newSessionId,
+                expectedPayload: bootstrapPrompt,
+                ttlMs: SELF_EXEMPTION_TTL_MS,
+              }),
+            );
+          }
+          const sendRes = await deps.sendAgentMessage(
+            launchResult.newSessionId,
+            bootstrapPrompt,
+            { now: false },
+          );
+          sendOk = sendRes.ok;
+          sendRequestId = sendRes.requestId?.trim() ? sendRes.requestId.trim() : null;
+          if (!sendOk) {
+            auditRotation(
+              rotationId,
+              ['bootstrap_send_failed', safeErrorText(sendRes.error, 'agent_send_failed')],
+              `Bootstrap verification send failed for ${launchResult.newSessionId}`,
+              true,
+            );
+          }
+        } catch (err) {
+          auditRotation(
+            rotationId,
+            ['bootstrap_send_failed', safeErrorText(err, 'agent_send_failed')],
+            `Bootstrap verification send threw for ${launchResult.newSessionId}`,
+            true,
+          );
+        } finally {
+          for (const release of releaseBootExemptions) release();
+        }
+
+        // 4) Wait for the single bootstrap turn to complete.
+        let waitOk = false;
+        if (sendOk && sendRequestId) {
+          try {
+            const waitRes = await deps.waitAgentTurn(sendRequestId, 30);
+            waitOk = waitRes.ok;
+            if (!waitOk) {
+              auditRotation(
+                rotationId,
+                [
+                  'bootstrap_wait_failed',
+                  waitRes.status ?? 'unknown',
+                  safeErrorText(waitRes.error, 'agent_wait_failed'),
+                ],
+                `Bootstrap verification wait did not finish cleanly (${waitRes.status ?? 'unknown'})`,
+                true,
+              );
+            }
+          } catch (err) {
+            auditRotation(
+              rotationId,
+              ['bootstrap_wait_failed', safeErrorText(err, 'agent_wait_failed')],
+              `Bootstrap verification wait threw for ${launchResult.newSessionId}`,
+              true,
+            );
+          }
+        }
+
+        // 5) Re-inspect session state, post-bootstrap git status, and newly created telemetry file.
+        if (deps.showAgentSession) {
+          try {
+            const shownAfter = await deps.showAgentSession(launchResult.newSessionId);
+            if (shownAfter.ok) {
+              shownOk = true;
+              shownState = shownAfter.session.state ?? null;
+              shownModel = shownAfter.session.model ?? shownModel;
+              if (shownAfter.session.effort?.trim()) {
+                shownEffort = shownAfter.session.effort.trim();
+                shownEffortSource = shownAfter.session.effortSource;
+              }
+              shownWorktreeId = shownAfter.session.worktreeId ?? shownWorktreeId;
+              shownHarness = shownAfter.session.agent ?? shownHarness;
+              shownProvider = shownAfter.session.provider ?? shownProvider;
+              shownAccountFingerprint =
+                shownAfter.session.accountFingerprint ?? shownAccountFingerprint;
+            }
+          } catch {
+            // Keep prior shown values.
+          }
+        }
+        observedWorktreeId = shownWorktreeId ?? raw.worktreeId ?? null;
+        observedHarness = shownHarness ?? raw.agent ?? null;
+
+        let gitChanged = false;
+        if (preGitOk && preGitRoot && preGitStatus !== null) {
+          try {
+            const postGit = await inspectGitState(preGitRoot);
+            if (!postGit.ok || postGit.statusPorcelain !== preGitStatus) {
+              gitChanged = true;
+            }
+          } catch {
+            gitChanged = true;
+          }
+        }
+
+        if (sendOk) {
+          let bootMeta: ReturnType<typeof findBootstrappedSessionMetadata> | null = null;
+          try {
+            bootMeta = findBootFn({
+              harness: bootHarness,
+              worktreePath: bootWorktreePath,
+              sessionId: launchResult.newSessionId,
+              nonce,
+              preExistingFiles,
+              startedAtMs: bootstrapStartedAtMs,
+              ...(deps.claudeProjectsDir ? { claudeProjectsDir: deps.claudeProjectsDir } : {}),
+              ...(deps.codexSessionsDir ? { codexSessionsDir: deps.codexSessionsDir } : {}),
+              ...(deps.antigravitySessionsDir
+                ? { antigravitySessionsDir: deps.antigravitySessionsDir }
+                : {}),
+            });
+          } catch {
+            bootMeta = null;
+          }
+
+          if (bootMeta?.hasToolUse === true) {
+            bootstrapUnexpectedActivityReason = 'bootstrap_tool_use_detected';
+          } else if (gitChanged) {
+            bootstrapUnexpectedActivityReason = 'bootstrap_git_status_changed';
+          } else if (waitOk && bootMeta?.found && bootMeta.source === 'runtime_telemetry') {
+            if (bootMeta.model?.trim()) telemetryModel = bootMeta.model.trim();
+            if (bootMeta.effort?.trim()) telemetryEffort = bootMeta.effort.trim();
+            if (bootMeta.providerHint?.trim()) telemetryProviderHint = bootMeta.providerHint.trim();
+            if (bootMeta.accountFingerprint?.trim()) {
+              telemetryAccountFingerprint = bootMeta.accountFingerprint.trim();
+            }
+            auditRotation(
+              rotationId,
+              ['bootstrap_telemetry_verified', `harness=${bootHarness}`],
+              `Bootstrap telemetry matched nonce ${nonce} with zero tool calls and unchanged git status`,
+              false,
+            );
+          }
+        } else if (gitChanged) {
+          bootstrapUnexpectedActivityReason = 'bootstrap_git_status_changed';
+        }
       }
 
-      postLaunchVerification = verifyLaunchedSessionSettings(candidate, {
-        sessionId: launchResult.newSessionId ?? launchResult.newHandle,
-        worktreeId: observedWorktreeId,
-        harness: observedHarness,
-        provider: resolvedIdentity.provider,
-        accountFingerprint: resolvedIdentity.accountFingerprint,
-        model: observedModel,
-        effort: observedEffort,
-        effortVerificationStatus,
-      });
+      if (bootstrapUnexpectedActivityReason) {
+        postLaunchVerification = {
+          ok: false,
+          mismatches: [`bootstrap_unexpected_activity:${bootstrapUnexpectedActivityReason}`],
+          missingRequiredFields: [],
+          verificationLevel: 'unverified',
+          checkedFields: ['bootstrap_safety'],
+        };
+      } else {
+        const observedModel = telemetryModel ?? shownModel ?? raw.model ?? null;
+        const observedEffort =
+          telemetryEffort ??
+          (shownEffort && shownEffortSource === 'runtime'
+            ? shownEffort
+            : rawEffort && rawEffortSource === 'runtime'
+              ? rawEffort
+              : shownEffort ?? rawEffort);
+
+        const normObservedHarness = (observedHarness ?? '').trim().toLowerCase();
+        const usableTelemetryProviderHint =
+          telemetryProviderHint &&
+          normObservedHarness !== '' &&
+          normObservedHarness !== 'unknown' &&
+          telemetryProviderHint !== 'customEndpoint' &&
+          !(normObservedHarness === 'codex' && telemetryProviderHint.toLowerCase() === 'openai')
+            ? telemetryProviderHint
+            : null;
+
+        const resolvedIdentity = resolveObservedLaunchIdentity({
+          observedHarness,
+          observedModel,
+          observedProvider: shownProvider ?? raw.provider ?? usableTelemetryProviderHint,
+          observedAccountFingerprint:
+            telemetryAccountFingerprint ?? shownAccountFingerprint ?? raw.accountFingerprint ?? null,
+          newSessionId: launchResult.newSessionId,
+          newHandle: launchResult.newHandle,
+          observedIdentities: deps.getState().observedIdentities,
+          latestUsage: deps.getLatestUsageSnapshots?.() ?? [],
+          claudeRoutedToZai: deps.isClaudeRoutedToZai?.() ?? false,
+        });
+
+        let effortVerificationStatus: EffortVerificationStatus;
+        if (candidate.effortSupport === 'unsupported_fixed') {
+          effortVerificationStatus = 'verified';
+        } else if (
+          telemetryEffort ||
+          (shownEffort && shownEffortSource === 'runtime') ||
+          (rawEffort && rawEffortSource === 'runtime')
+        ) {
+          effortVerificationStatus = 'verified';
+        } else if (
+          (shownEffort && (shownEffortSource === 'receipt_admitted' || shownEffortSource === undefined)) ||
+          (rawEffort && (rawEffortSource === 'receipt_admitted' || rawEffortSource === undefined))
+        ) {
+          effortVerificationStatus = 'admitted_only';
+        } else {
+          effortVerificationStatus = 'unverified';
+        }
+
+        postLaunchVerification = verifyLaunchedSessionSettings(candidate, {
+          sessionId: launchResult.newSessionId ?? launchResult.newHandle,
+          worktreeId: observedWorktreeId,
+          harness: observedHarness,
+          provider: resolvedIdentity.provider,
+          accountFingerprint: resolvedIdentity.accountFingerprint,
+          model: observedModel,
+          effort: observedEffort,
+          effortVerificationStatus,
+        });
+      }
     }
 
     const activated = deps.rotationEngine.activateNewGeneration({
@@ -4171,6 +4424,21 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
             r.phase !== 'rolled_back',
         );
         if (hasOpenRotation) continue;
+
+        const cooldownCheck = deps.rotationEngine.canAttemptAutonomousRotation(
+          binding.projectId,
+          binding.runId,
+          now,
+        );
+        if (!cooldownCheck.allowed) {
+          auditHoldOnce(
+            `${binding.projectId}:${binding.runId}`,
+            `auto_rotation_suppressed:${cooldownCheck.reason}`,
+            cooldownCheck.reason,
+            `Autonomous rotation suppressed for ${binding.runId}: ${cooldownCheck.reason} (failures=${cooldownCheck.failureCount}, last=${cooldownCheck.lastFailureReason ?? 'none'})`,
+          );
+          continue;
+        }
 
         const override = resolveProjectOverride(cgCfg, {
           projectId: binding.projectId,
@@ -5510,6 +5778,20 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       return res;
     },
     readSessionMetadataForSessionId,
+    snapshotHarnessTelemetryFiles,
+    findBootstrappedSessionMetadata,
+    waitAgentTurn: async (requestId, timeoutSeconds) => {
+      try {
+        return await orchBridge.waitAgentTurn(requestId, timeoutSeconds);
+      } catch (err) {
+        return {
+          ok: false,
+          status: null,
+          outcome: null,
+          error: redactSensitiveText(err instanceof Error ? err.message : 'agent_wait_failed'),
+        };
+      }
+    },
     getAvailableModels: () => ({ ...availableModelsCache }),
     getDiscoveredProjects: () => buildDiscoveredProjects(),
     getRunObjective: (runId) => orchBridge.getRunObjective(runId),

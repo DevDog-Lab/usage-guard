@@ -282,6 +282,10 @@ export interface GenerationRotationRecord {
   readonly launchOutcomeUncertain: boolean;
   readonly launchState?: 'none' | 'pending' | 'uncertain_failed' | 'verified';
   readonly launchAttempted: boolean;
+  /** Single-shot post-launch verification bootstrap tracking (backward compatible). */
+  readonly bootstrapAttempted?: boolean;
+  readonly bootstrapSessionId?: string | null;
+  readonly bootstrapNonce?: string | null;
   /** Option B cooperative retirement journal (backward compatible; absent on legacy records). */
   readonly retirementStopSentAt?: number | null;
   readonly retirementStopAttempts?: number;
@@ -538,6 +542,10 @@ export const COORDINATOR_RETIREMENT_PROMPT =
 export const COOPERATIVE_RETIREMENT_MAX_STOP_ATTEMPTS = 2;
 /** Minimum interval between `--now` retirement stop attempts. */
 export const COOPERATIVE_RETIREMENT_STOP_RETRY_INTERVAL_MS = 60_000;
+/** Default cooldown after a failed/rolled-back autonomous rotation before retrying. */
+export const DEFAULT_ROTATION_FAILURE_COOLDOWN_MS = 15 * 60_000;
+/** Consecutive same-reason failures that trip the autonomous rotation circuit breaker. */
+export const DEFAULT_ROTATION_CIRCUIT_BREAKER_THRESHOLD = 2;
 
 export type FallbackToManualReason =
   | 'old_session_id_unresolved'
@@ -894,13 +902,18 @@ export class GenerationRotationEngine {
         if (
           record.postLaunchVerification?.ok === false ||
           record.blockReason === 'post_launch_settings_mismatch' ||
-          record.blockReason === 'post_launch_settings_unverified'
+          record.blockReason === 'post_launch_settings_unverified' ||
+          record.blockReason === 'bootstrap_unexpected_activity' ||
+          record.rollbackReason === 'bootstrap_unexpected_activity'
         ) {
           if (typeof record.newSessionId === 'string' && record.newSessionId.trim()) {
             this.fencedMismatchedSessionIds.add(record.newSessionId.trim());
           }
           if (typeof record.newHandle === 'string' && record.newHandle.trim()) {
             this.fencedMismatchedSessionIds.add(record.newHandle.trim());
+          }
+          if (typeof record.bootstrapSessionId === 'string' && record.bootstrapSessionId.trim()) {
+            this.fencedMismatchedSessionIds.add(record.bootstrapSessionId.trim());
           }
         }
         const prKey = makeCoordinatorBindingKey(record.projectId, record.oldRunId);
@@ -1096,6 +1109,19 @@ export class GenerationRotationEngine {
   checkDispatchFence(
     target: RotationFenceCheckTarget,
   ): { readonly fenced: boolean; readonly reason: string } | null {
+    // Newly launched sessions undergoing single-shot bootstrap verification remain strictly fenced.
+    if (target.sessionId || target.terminalId) {
+      for (const record of this.rotations.values()) {
+        if (
+          record.launchState === 'pending' &&
+          record.bootstrapSessionId &&
+          (target.sessionId === record.bootstrapSessionId ||
+            target.terminalId === record.bootstrapSessionId)
+        ) {
+          return { fenced: true, reason: 'bootstrap_verification_fenced' };
+        }
+      }
+    }
     // Newly launched sessions that failed post-launch settings verification remain fenced.
     if (target.sessionId && this.fencedMismatchedSessionIds.has(target.sessionId)) {
       return { fenced: true, reason: 'post_launch_settings_blocked' };
@@ -1933,6 +1959,148 @@ export class GenerationRotationEngine {
     return { ok: true, record: updated, reason: 'launch_pending_journaled' };
   }
 
+  /**
+   * Evaluates per-(projectId, oldRunId) failure cooldown and same-reason circuit breaker derived
+   * directly from persisted rotation records so autonomous rotation never loops or spawns
+   * duplicate sessions on repeated failures.
+   */
+  canAttemptAutonomousRotation(
+    projectId: string,
+    oldRunId: string,
+    now: number,
+    options?: {
+      readonly cooldownMs?: number;
+      readonly circuitBreakerThreshold?: number;
+    },
+  ): {
+    readonly allowed: boolean;
+    readonly reason: string;
+    readonly failureCount: number;
+    readonly lastFailureReason: string | null;
+    readonly cooldownRemainingMs: number;
+  } {
+    const cooldownMs = Math.max(0, options?.cooldownMs ?? DEFAULT_ROTATION_FAILURE_COOLDOWN_MS);
+    const threshold = Math.max(
+      1,
+      Math.floor(options?.circuitBreakerThreshold ?? DEFAULT_ROTATION_CIRCUIT_BREAKER_THRESHOLD),
+    );
+    const history = [...this.rotations.values()]
+      .filter((r) => r.projectId === projectId && r.oldRunId === oldRunId)
+      .sort((a, b) => (b.updatedAt - a.updatedAt) || (b.createdAt - a.createdAt));
+
+    const consecutiveFailures: GenerationRotationRecord[] = [];
+    for (const rec of history) {
+      if (rec.phase === 'rolled_back' || rec.phase === 'blocked') {
+        consecutiveFailures.push(rec);
+        continue;
+      }
+      break;
+    }
+
+    if (consecutiveFailures.length === 0) {
+      return {
+        allowed: true,
+        reason: 'ok',
+        failureCount: 0,
+        lastFailureReason: null,
+        cooldownRemainingMs: 0,
+      };
+    }
+
+    const failureReasonOf = (rec: GenerationRotationRecord): string | null => {
+      const raw = rec.rollbackReason ?? rec.blockReason ?? null;
+      return typeof raw === 'string' && raw.trim() ? raw.trim() : null;
+    };
+
+    const latest = consecutiveFailures[0]!;
+    const latestReason = failureReasonOf(latest);
+
+    if (latestReason !== null) {
+      let sameReasonStreak = 0;
+      for (const rec of consecutiveFailures) {
+        if (failureReasonOf(rec) === latestReason) {
+          sameReasonStreak += 1;
+        } else {
+          break;
+        }
+      }
+      if (sameReasonStreak >= threshold) {
+        return {
+          allowed: false,
+          reason: 'rotation_circuit_breaker_same_reason',
+          failureCount: sameReasonStreak,
+          lastFailureReason: latestReason,
+          cooldownRemainingMs: 0,
+        };
+      }
+    }
+
+    const elapsedMs = now - latest.updatedAt;
+    if (elapsedMs < cooldownMs) {
+      return {
+        allowed: false,
+        reason: 'rotation_failure_cooldown_active',
+        failureCount: consecutiveFailures.length,
+        lastFailureReason: latestReason,
+        cooldownRemainingMs: Math.max(0, cooldownMs - Math.max(0, elapsedMs)),
+      };
+    }
+
+    return {
+      allowed: true,
+      reason: 'ok',
+      failureCount: consecutiveFailures.length,
+      lastFailureReason: latestReason,
+      cooldownRemainingMs: 0,
+    };
+  }
+
+  /**
+   * Records that the single-shot verification bootstrap prompt is starting for `sessionId`,
+   * keeping `sessionId` strictly fenced during the verification turn and preventing retries.
+   */
+  markBootstrapVerificationStarted(input: {
+    readonly rotationId: string;
+    readonly generation: number;
+    readonly sessionId: string;
+    readonly nonce: string;
+    readonly now: number;
+  }): RotationTransitionResult {
+    const fresh = this.checkFreshness(input.rotationId, input.generation);
+    if (!fresh.ok) {
+      return { ok: false, record: fresh.record, reason: fresh.reason };
+    }
+    const record = fresh.record;
+    if (record.phase !== 'old_fenced' || record.launchState !== 'pending') {
+      return { ok: false, record, reason: `invalid_phase:${record.phase}` };
+    }
+    if (record.bootstrapAttempted) {
+      return { ok: false, record, reason: 'bootstrap_already_attempted' };
+    }
+    const sessionId = input.sessionId.trim();
+    const nonce = input.nonce.trim();
+    if (!sessionId || !nonce) {
+      return { ok: false, record, reason: 'invalid_bootstrap_params' };
+    }
+    const updated: GenerationRotationRecord = {
+      ...record,
+      bootstrapAttempted: true,
+      bootstrapSessionId: sessionId,
+      bootstrapNonce: nonce,
+      events: appendEvent(
+        record,
+        record.phase,
+        'bootstrap_verification_started',
+        `Started single-shot verification bootstrap for ${sessionId} (nonce=${nonce})`,
+        input.now,
+        record.toGeneration,
+      ),
+      updatedAt: input.now,
+    };
+    this.rotations.set(updated.rotationId, updated);
+    return { ok: true, record: updated, reason: 'bootstrap_verification_started' };
+  }
+
   activateNewGeneration(input: ActivateNewGenerationInput): RotationTransitionResult {
     const fresh = this.checkFreshness(input.rotationId, input.generation);
     if (!fresh.ok) {
@@ -2031,10 +2199,16 @@ export class GenerationRotationEngine {
 
     // Fail closed if post-launch verification explicitly detected a mismatch or missing required field.
     if (input.postLaunchVerification && input.postLaunchVerification.ok === false) {
+      const hasUnexpectedBootstrap = input.postLaunchVerification.mismatches.some(
+        (m) =>
+          m === 'bootstrap_unexpected_activity' ||
+          m.startsWith('bootstrap_unexpected_activity:'),
+      );
       const hasMismatches = input.postLaunchVerification.mismatches.length > 0;
       const hasMissing = input.postLaunchVerification.missingRequiredFields.length > 0;
-      const blockReason =
-        hasMissing && !hasMismatches
+      const blockReason = hasUnexpectedBootstrap
+        ? 'bootstrap_unexpected_activity'
+        : hasMissing && !hasMismatches
           ? 'post_launch_settings_unverified'
           : 'post_launch_settings_mismatch';
       const issueSummary =
@@ -2416,7 +2590,8 @@ export class GenerationRotationEngine {
     }
     if (
       record.blockReason === 'post_launch_settings_mismatch' ||
-      record.blockReason === 'post_launch_settings_unverified'
+      record.blockReason === 'post_launch_settings_unverified' ||
+      record.blockReason === 'bootstrap_unexpected_activity'
     ) {
       return { ok: false, record, reason: record.blockReason };
     }

@@ -25,10 +25,11 @@ import {
   readFileSync,
   readSync,
   readdirSync,
+  realpathSync,
   statSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
-import { join } from 'node:path';
+import { join, resolve } from 'node:path';
 import { StringDecoder } from 'node:string_decoder';
 import type {
   CompactionEvent,
@@ -1800,4 +1801,403 @@ export function readSessionMetadataForSessionId(
   }
 
   return EMPTY_SESSION_METADATA;
+}
+
+// ============================================================================
+// Single-Shot Bootstrap Verification Telemetry Snapshot & Lookup
+// ============================================================================
+
+export interface SnapshotHarnessTelemetryFilesParams {
+  readonly harness: string;
+  readonly worktreePath: string | null;
+  readonly claudeProjectsDir?: string;
+  readonly codexSessionsDir?: string;
+}
+
+export interface BootstrappedSessionMetadataParams {
+  readonly harness: string;
+  readonly worktreePath: string | null;
+  readonly sessionId: string;
+  readonly nonce: string;
+  readonly preExistingFiles: ReadonlySet<string>;
+  readonly startedAtMs: number;
+  readonly claudeProjectsDir?: string;
+  readonly codexSessionsDir?: string;
+  readonly antigravitySessionsDir?: string;
+}
+
+export interface BootstrappedSessionMetadataResult {
+  readonly found: boolean;
+  readonly providerSessionId: string | null;
+  readonly model: string | null;
+  readonly effort: string | null;
+  readonly providerHint: string | null;
+  readonly accountFingerprint: string | null;
+  readonly hasToolUse: boolean;
+  readonly source: 'runtime_telemetry' | 'none';
+}
+
+const EMPTY_BOOTSTRAPPED_METADATA: BootstrappedSessionMetadataResult = {
+  found: false,
+  providerSessionId: null,
+  model: null,
+  effort: null,
+  providerHint: null,
+  accountFingerprint: null,
+  hasToolUse: false,
+  source: 'none',
+};
+
+const BOOTSTRAP_MTIME_SKEW_MS = 2_000;
+const CLAUDE_TOOL_USE_TYPES: ReadonlySet<string> = new Set([
+  'tool_use',
+  'server_tool_use',
+  'mcp_tool_use',
+]);
+const CODEX_TOOL_CALL_TYPES: ReadonlySet<string> = new Set([
+  'custom_tool_call',
+  'function_call',
+  'local_shell_call',
+]);
+
+function normalizeCwdForMatch(value: string): string {
+  const trimmed = value.trim();
+  if (!trimmed) return '';
+  try {
+    return realpathSync(resolve(trimmed));
+  } catch {
+    return resolve(trimmed);
+  }
+}
+
+function getCandidateClaudeProjectDirs(claudeRoot: string, worktreePath: string): readonly string[] {
+  const dirs = new Set<string>();
+  const trimmed = worktreePath.trim();
+  if (!trimmed) return [];
+  dirs.add(join(claudeRoot, encodeClaudeProjectDir(trimmed)));
+  const normalized = normalizeCwdForMatch(trimmed);
+  if (normalized && normalized !== trimmed) {
+    dirs.add(join(claudeRoot, encodeClaudeProjectDir(normalized)));
+  }
+  return [...dirs];
+}
+
+function readAllBoundedJsonlLines(filePath: string): readonly string[] {
+  const res = readIncrementalJsonlLines(filePath, undefined, {
+    maxBytesPerRead: DEFAULT_MAX_BYTES_PER_READ,
+    maxInitialTailBytes: DEFAULT_MAX_INITIAL_TAIL_BYTES,
+    maxLineBytes: DEFAULT_MAX_LINE_BYTES,
+  });
+  const partial = res.cursor.partialLine.trim();
+  return partial ? [...res.lines, partial] : res.lines;
+}
+
+function detectClaudeToolUse(lines: readonly string[]): boolean {
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    let entry: unknown;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!isRecord(entry)) continue;
+    const entryType = toNonEmptyStringOrNull(entry['type']);
+    if (entryType && CLAUDE_TOOL_USE_TYPES.has(entryType)) return true;
+    if (entryType === 'assistant' && isRecord(entry['message'])) {
+      const content = entry['message']['content'];
+      if (Array.isArray(content)) {
+        for (const block of content) {
+          if (!isRecord(block)) continue;
+          const blockType = toNonEmptyStringOrNull(block['type']);
+          if (blockType && CLAUDE_TOOL_USE_TYPES.has(blockType)) return true;
+        }
+      }
+    }
+  }
+  return false;
+}
+
+function detectCodexToolUse(lines: readonly string[]): boolean {
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    let entry: unknown;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!isRecord(entry)) continue;
+    const entryType = toNonEmptyStringOrNull(entry['type']);
+    if (entryType && CODEX_TOOL_CALL_TYPES.has(entryType)) return true;
+    if (entryType === 'response_item' && isRecord(entry['payload'])) {
+      const payloadType = toNonEmptyStringOrNull(entry['payload']['type']);
+      if (payloadType && CODEX_TOOL_CALL_TYPES.has(payloadType)) return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Captures existing JSONL telemetry file paths for the given harness/worktree BEFORE sending a
+ * single-shot verification bootstrap prompt so only newly created files are eligible candidates.
+ */
+export function snapshotHarnessTelemetryFiles(
+  params: SnapshotHarnessTelemetryFilesParams,
+): ReadonlySet<string> {
+  const harness = typeof params.harness === 'string' ? params.harness.trim().toLowerCase() : '';
+  const files = new Set<string>();
+  try {
+    if (harness === 'claude') {
+      const worktreePath =
+        typeof params.worktreePath === 'string' ? params.worktreePath.trim() : '';
+      if (!worktreePath) return files;
+      const claudeRoot = params.claudeProjectsDir ?? join(homedir(), '.claude', 'projects');
+      for (const projectDir of getCandidateClaudeProjectDirs(claudeRoot, worktreePath)) {
+        if (!existsSync(projectDir)) continue;
+        let names: string[];
+        try {
+          names = readdirSync(projectDir);
+        } catch {
+          continue;
+        }
+        for (const name of names) {
+          if (name.startsWith('.') || !name.endsWith('.jsonl')) continue;
+          files.add(join(projectDir, name));
+        }
+      }
+      return files;
+    }
+
+    if (harness === 'codex') {
+      const codexRoot = params.codexSessionsDir ?? join(homedir(), '.codex', 'sessions');
+      if (!existsSync(codexRoot)) return files;
+      let inspectedFiles = 0;
+      const visit = (dirPath: string, depth: number): void => {
+        if (depth > MAX_CODEX_SCAN_DEPTH || inspectedFiles >= MAX_CODEX_SCAN_FILES) return;
+        let names: string[];
+        try {
+          names = readdirSync(dirPath).sort().reverse();
+        } catch {
+          return;
+        }
+        const subdirs: string[] = [];
+        for (const name of names) {
+          if (inspectedFiles >= MAX_CODEX_SCAN_FILES) break;
+          if (name.startsWith('.')) continue;
+          const fullPath = join(dirPath, name);
+          let st: ReturnType<typeof statSync>;
+          try {
+            st = statSync(fullPath);
+          } catch {
+            continue;
+          }
+          if (st.isDirectory()) {
+            if (depth < MAX_CODEX_SCAN_DEPTH) subdirs.push(fullPath);
+            continue;
+          }
+          if (!st.isFile() || !name.endsWith('.jsonl')) continue;
+          inspectedFiles += 1;
+          files.add(fullPath);
+        }
+        for (const sub of subdirs) {
+          if (inspectedFiles >= MAX_CODEX_SCAN_FILES) break;
+          visit(sub, depth + 1);
+        }
+      };
+      visit(codexRoot, 0);
+      return files;
+    }
+  } catch {
+    return files;
+  }
+  return files;
+}
+
+/**
+ * Deterministically correlates the newly created runtime telemetry file produced by a single-shot
+ * verification bootstrap turn using:
+ *   1. NOT present in `preExistingFiles`
+ *   2. `mtimeMs >= startedAtMs - 2000`
+ *   3. Exact correlation `nonce` match inside the JSONL lines
+ *   4. Normalized `cwd === worktreePath` match
+ * Also scans for any tool invocation (`tool_use` / `custom_tool_call` / `function_call`) so
+ * callers can fail closed on unexpected activity. Never trusts model self-reports or fabricates fields.
+ */
+export function findBootstrappedSessionMetadata(
+  params: BootstrappedSessionMetadataParams,
+): BootstrappedSessionMetadataResult {
+  const harness = typeof params.harness === 'string' ? params.harness.trim().toLowerCase() : '';
+  const nonce = typeof params.nonce === 'string' ? params.nonce.trim() : '';
+  if (!harness) return EMPTY_BOOTSTRAPPED_METADATA;
+
+  if (harness === 'antigravity') {
+    const res = readSessionMetadataForSessionId({
+      harness,
+      worktreePath: params.worktreePath,
+      sessionId: params.sessionId,
+      ...(params.antigravitySessionsDir
+        ? { antigravitySessionsDir: params.antigravitySessionsDir }
+        : {}),
+    });
+    return {
+      found: res.found,
+      providerSessionId: res.found ? params.sessionId : null,
+      model: res.model,
+      effort: res.effort,
+      providerHint: res.providerHint,
+      accountFingerprint: res.accountFingerprint,
+      hasToolUse: false,
+      source: res.source,
+    };
+  }
+
+  if (!nonce || /[\u0000-\u001f\u007f]/.test(nonce)) {
+    return EMPTY_BOOTSTRAPPED_METADATA;
+  }
+  const worktreePath =
+    typeof params.worktreePath === 'string' ? params.worktreePath.trim() : '';
+  if (!worktreePath) return EMPTY_BOOTSTRAPPED_METADATA;
+  const realWorktreePath = normalizeCwdForMatch(worktreePath);
+  if (!realWorktreePath) return EMPTY_BOOTSTRAPPED_METADATA;
+  const minMtimeMs = params.startedAtMs - BOOTSTRAP_MTIME_SKEW_MS;
+
+  try {
+    if (harness === 'claude') {
+      const claudeRoot = params.claudeProjectsDir ?? join(homedir(), '.claude', 'projects');
+      let bestMtimeMs = -Infinity;
+      let bestResult: BootstrappedSessionMetadataResult | null = null;
+      const seenPaths = new Set<string>();
+
+      for (const projectDir of getCandidateClaudeProjectDirs(claudeRoot, worktreePath)) {
+        if (!existsSync(projectDir)) continue;
+        let names: string[];
+        try {
+          names = readdirSync(projectDir);
+        } catch {
+          continue;
+        }
+        for (const name of names) {
+          if (name.startsWith('.') || !name.endsWith('.jsonl')) continue;
+          const filePath = join(projectDir, name);
+          if (seenPaths.has(filePath)) continue;
+          seenPaths.add(filePath);
+          if (params.preExistingFiles.has(filePath)) continue;
+          let st: ReturnType<typeof statSync>;
+          try {
+            st = statSync(filePath);
+          } catch {
+            continue;
+          }
+          if (!st.isFile() || st.mtimeMs < minMtimeMs) continue;
+
+          const lines = readAllBoundedJsonlLines(filePath);
+          if (!lines.some((line) => line.includes(nonce))) continue;
+          const parsed = parseClaudeJsonlLines(lines, { provider: 'unknown' });
+          const fileCwd = parsed.state.cwd ? normalizeCwdForMatch(parsed.state.cwd) : '';
+          if (!fileCwd || fileCwd !== realWorktreePath) continue;
+
+          const hasToolUse = detectClaudeToolUse(lines);
+          const model = parsed.state.model;
+          const effort = parsed.state.effort;
+          const providerHint = parsed.state.routeProvider;
+          const hasAny =
+            model !== null || effort !== null || providerHint !== null || hasToolUse;
+
+          if (st.mtimeMs > bestMtimeMs) {
+            bestMtimeMs = st.mtimeMs;
+            bestResult = {
+              found: true,
+              providerSessionId: parsed.state.sessionId,
+              model,
+              effort,
+              providerHint,
+              accountFingerprint: null,
+              hasToolUse,
+              source: hasAny ? 'runtime_telemetry' : 'none',
+            };
+          }
+        }
+      }
+      return bestResult ?? EMPTY_BOOTSTRAPPED_METADATA;
+    }
+
+    if (harness === 'codex') {
+      const codexRoot = params.codexSessionsDir ?? join(homedir(), '.codex', 'sessions');
+      if (!existsSync(codexRoot)) return EMPTY_BOOTSTRAPPED_METADATA;
+      let inspectedFiles = 0;
+      let bestMtimeMs = -Infinity;
+      let bestResult: BootstrappedSessionMetadataResult | null = null;
+
+      const visit = (dirPath: string, depth: number): void => {
+        if (depth > MAX_CODEX_SCAN_DEPTH || inspectedFiles >= MAX_CODEX_SCAN_FILES) return;
+        let names: string[];
+        try {
+          names = readdirSync(dirPath).sort().reverse();
+        } catch {
+          return;
+        }
+        const subdirs: string[] = [];
+        for (const name of names) {
+          if (inspectedFiles >= MAX_CODEX_SCAN_FILES) break;
+          if (name.startsWith('.')) continue;
+          const fullPath = join(dirPath, name);
+          let st: ReturnType<typeof statSync>;
+          try {
+            st = statSync(fullPath);
+          } catch {
+            continue;
+          }
+          if (st.isDirectory()) {
+            if (depth < MAX_CODEX_SCAN_DEPTH) subdirs.push(fullPath);
+            continue;
+          }
+          if (!st.isFile() || !name.endsWith('.jsonl')) continue;
+          inspectedFiles += 1;
+          if (params.preExistingFiles.has(fullPath)) continue;
+          if (st.mtimeMs < minMtimeMs) continue;
+
+          const lines = readAllBoundedJsonlLines(fullPath);
+          if (!lines.some((line) => line.includes(nonce))) continue;
+          const parsed = parseCodexJsonlLines(lines, {});
+          const fileCwd = parsed.state.cwd ? normalizeCwdForMatch(parsed.state.cwd) : '';
+          if (!fileCwd || fileCwd !== realWorktreePath) continue;
+
+          const hasToolUse = detectCodexToolUse(lines);
+          const model = parsed.state.model;
+          const effort = parsed.state.effort;
+          const providerHint = parsed.state.modelProvider;
+          const hasAny =
+            model !== null || effort !== null || providerHint !== null || hasToolUse;
+
+          if (st.mtimeMs > bestMtimeMs) {
+            bestMtimeMs = st.mtimeMs;
+            bestResult = {
+              found: true,
+              providerSessionId: parsed.state.sessionId,
+              model,
+              effort,
+              providerHint,
+              accountFingerprint: null,
+              hasToolUse,
+              source: hasAny ? 'runtime_telemetry' : 'none',
+            };
+          }
+        }
+        for (const sub of subdirs) {
+          if (inspectedFiles >= MAX_CODEX_SCAN_FILES) break;
+          visit(sub, depth + 1);
+        }
+      };
+
+      visit(codexRoot, 0);
+      return bestResult ?? EMPTY_BOOTSTRAPPED_METADATA;
+    }
+  } catch {
+    return EMPTY_BOOTSTRAPPED_METADATA;
+  }
+
+  return EMPTY_BOOTSTRAPPED_METADATA;
 }

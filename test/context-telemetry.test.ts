@@ -17,6 +17,7 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  findBootstrappedSessionMetadata,
   listAntigravitySessionContexts,
   parseAntigravitySessionContext,
   parseClaudeJsonlLines,
@@ -24,6 +25,7 @@ import {
   readClaudeSessionContext,
   readCodexSessionContext,
   readSessionMetadataForSessionId,
+  snapshotHarnessTelemetryFiles,
 } from '../src/adapters/context/telemetry.ts';
 import { AGENT_CAPABILITY_MATRIX } from '../src/adapters/usage/types.ts';
 import {
@@ -1173,6 +1175,239 @@ describe('Task R1: Multi-source harness metadata extraction', () => {
         providerHint: null,
         accountFingerprint: null,
         source: 'none',
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('snapshotHarnessTelemetryFiles + findBootstrappedSessionMetadata matches ONLY new cwd+nonce files and detects tool_use/custom_tool_call', () => {
+    const root = mkdtempSync(join(tmpdir(), 'ug-b1-boot-'));
+    try {
+      const worktreePath = join(root, 'repo-main');
+      mkdirSync(worktreePath, { recursive: true });
+      const realWorktreePath = resolve(worktreePath);
+      const startedAtMs = Date.now();
+      const nonce = 'UG-VERIFY-deadbeef';
+
+      // --- 1. Claude ---
+      const claudeDir = join(root, 'claude-projects');
+      const claudeProjDir = join(claudeDir, realWorktreePath.replace(/[^a-zA-Z0-9]/g, '-'));
+      mkdirSync(claudeProjDir, { recursive: true });
+      const preExistingClaude = join(claudeProjDir, 'pre-existing.jsonl');
+      writeFileSync(
+        preExistingClaude,
+        JSON.stringify({
+          type: 'assistant',
+          sessionId: 'old-claude',
+          cwd: realWorktreePath,
+          effort: 'low',
+          message: { id: 'm0', model: 'wrong-preexisting', content: [{ type: 'text', text: nonce }] },
+        }) + '\n',
+        'utf8',
+      );
+      const preSnapClaude = snapshotHarnessTelemetryFiles({
+        harness: 'claude',
+        worktreePath: realWorktreePath,
+        claudeProjectsDir: claudeDir,
+      });
+      assert.equal(preSnapClaude.has(preExistingClaude), true);
+
+      // New decoy file with wrong nonce (ignored)
+      writeFileSync(
+        join(claudeProjDir, 'wrong-nonce.jsonl'),
+        JSON.stringify({
+          type: 'assistant',
+          sessionId: 'decoy-1',
+          cwd: realWorktreePath,
+          effort: 'low',
+          message: { id: 'md', model: 'decoy-model', content: [{ type: 'text', text: 'UG-VERIFY-00000000' }] },
+        }) + '\n',
+        'utf8',
+      );
+      // New decoy file with wrong cwd (ignored)
+      writeFileSync(
+        join(claudeProjDir, 'wrong-cwd.jsonl'),
+        JSON.stringify({
+          type: 'assistant',
+          sessionId: 'decoy-2',
+          cwd: '/some/other/repo',
+          effort: 'low',
+          message: { id: 'mc', model: 'decoy-cwd', content: [{ type: 'text', text: nonce }] },
+        }) + '\n',
+        'utf8',
+      );
+      // Real bootstrapped Claude file with zero tool use
+      const newClaudeClean = join(claudeProjDir, 'new-clean.jsonl');
+      writeFileSync(
+        newClaudeClean,
+        [
+          JSON.stringify({ type: 'user', sessionId: 'prov-cl-1', cwd: realWorktreePath, message: { content: nonce } }),
+          JSON.stringify({ type: 'api-request-route', sessionId: 'prov-cl-1', cwd: realWorktreePath, provider: 'customEndpoint' }),
+          JSON.stringify({
+            type: 'assistant',
+            sessionId: 'prov-cl-1',
+            cwd: realWorktreePath,
+            effort: 'high',
+            message: { id: 'm1', model: 'glm-5.3-flash', content: [{ type: 'text', text: 'OK' }], usage: { input_tokens: 50 } },
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      const claudeCleanHit = findBootstrappedSessionMetadata({
+        harness: 'claude',
+        worktreePath: realWorktreePath,
+        sessionId: 'orca-cl-1',
+        nonce,
+        preExistingFiles: preSnapClaude,
+        startedAtMs,
+        claudeProjectsDir: claudeDir,
+      });
+      assert.deepEqual(claudeCleanHit, {
+        found: true,
+        providerSessionId: 'prov-cl-1',
+        model: 'glm-5.3-flash',
+        effort: 'high',
+        providerHint: 'customEndpoint',
+        accountFingerprint: null,
+        hasToolUse: false,
+        source: 'runtime_telemetry',
+      });
+
+      // Claude file with tool_use MUST report hasToolUse: true
+      const newClaudeTool = join(claudeProjDir, 'new-tool.jsonl');
+      writeFileSync(
+        newClaudeTool,
+        [
+          JSON.stringify({ type: 'user', sessionId: 'prov-cl-2', cwd: realWorktreePath, message: { content: 'UG-VERIFY-toolcase' } }),
+          JSON.stringify({
+            type: 'assistant',
+            sessionId: 'prov-cl-2',
+            cwd: realWorktreePath,
+            effort: 'high',
+            message: {
+              id: 'm2',
+              model: 'glm-5.3-flash',
+              content: [{ type: 'tool_use', id: 'tu_1', name: 'Bash', input: { command: 'ls' } }],
+            },
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      const claudeToolHit = findBootstrappedSessionMetadata({
+        harness: 'claude',
+        worktreePath: realWorktreePath,
+        sessionId: 'orca-cl-2',
+        nonce: 'UG-VERIFY-toolcase',
+        preExistingFiles: preSnapClaude,
+        startedAtMs,
+        claudeProjectsDir: claudeDir,
+      });
+      assert.equal(claudeToolHit.found, true);
+      assert.equal(claudeToolHit.hasToolUse, true);
+
+      // --- 2. Codex ---
+      const codexDir = join(root, 'codex-sessions');
+      const codexDayDir = join(codexDir, '2026', '12', '26');
+      mkdirSync(codexDayDir, { recursive: true });
+      const preExistingCodex = join(codexDayDir, 'rollout-pre.jsonl');
+      writeFileSync(
+        preExistingCodex,
+        JSON.stringify({ type: 'session_meta', payload: { id: 'old-cx', cwd: realWorktreePath, model_provider: 'openai' } }) +
+          '\n' +
+          JSON.stringify({ type: 'response_item', payload: { type: 'message', content: nonce } }) +
+          '\n',
+        'utf8',
+      );
+      const preSnapCodex = snapshotHarnessTelemetryFiles({
+        harness: 'codex',
+        worktreePath: realWorktreePath,
+        codexSessionsDir: codexDir,
+      });
+      assert.equal(preSnapCodex.has(preExistingCodex), true);
+
+      const newCodexClean = join(codexDayDir, 'rollout-new-clean.jsonl');
+      writeFileSync(
+        newCodexClean,
+        [
+          JSON.stringify({ type: 'session_meta', payload: { id: 'prov-cx-1', cwd: realWorktreePath, model_provider: 'openai' } }),
+          JSON.stringify({ type: 'event_msg', payload: { type: 'thread_settings_applied', thread_settings: { model: 'gpt-5.3-codex', reasoning_effort: 'high' } } }),
+          JSON.stringify({ type: 'response_item', payload: { type: 'message', content: nonce } }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      const codexCleanHit = findBootstrappedSessionMetadata({
+        harness: 'codex',
+        worktreePath: realWorktreePath,
+        sessionId: 'orca-cx-1',
+        nonce,
+        preExistingFiles: preSnapCodex,
+        startedAtMs,
+        codexSessionsDir: codexDir,
+      });
+      assert.deepEqual(codexCleanHit, {
+        found: true,
+        providerSessionId: 'prov-cx-1',
+        model: 'gpt-5.3-codex',
+        effort: 'high',
+        providerHint: 'openai',
+        accountFingerprint: null,
+        hasToolUse: false,
+        source: 'runtime_telemetry',
+      });
+
+      // Codex file with custom_tool_call MUST report hasToolUse: true
+      const newCodexTool = join(codexDayDir, 'rollout-new-tool.jsonl');
+      writeFileSync(
+        newCodexTool,
+        [
+          JSON.stringify({ type: 'session_meta', payload: { id: 'prov-cx-2', cwd: realWorktreePath, model_provider: 'openai' } }),
+          JSON.stringify({ type: 'turn_context', payload: { model: 'gpt-5.3-codex', effort: 'high', cwd: realWorktreePath } }),
+          JSON.stringify({ type: 'response_item', payload: { type: 'message', content: 'UG-VERIFY-cxtool' } }),
+          JSON.stringify({ type: 'response_item', payload: { type: 'custom_tool_call', name: 'exec' } }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      const codexToolHit = findBootstrappedSessionMetadata({
+        harness: 'codex',
+        worktreePath: realWorktreePath,
+        sessionId: 'orca-cx-2',
+        nonce: 'UG-VERIFY-cxtool',
+        preExistingFiles: preSnapCodex,
+        startedAtMs,
+        codexSessionsDir: codexDir,
+      });
+      assert.equal(codexToolHit.found, true);
+      assert.equal(codexToolHit.hasToolUse, true);
+
+      // --- 3. Antigravity: falls back without fabricating effort ---
+      const agyDir = join(root, 'agy-sessions');
+      mkdirSync(agyDir, { recursive: true });
+      const agySid = 'agy-no-effort';
+      const agyHash = createHash('sha256').update(agySid).digest('hex').slice(0, 16);
+      writeFileSync(
+        join(agyDir, `${agyHash}.json`),
+        JSON.stringify({ model: 'gemini-pro', provider: 'antigravity', accountFingerprint: 'agy:acct1' }),
+        'utf8',
+      );
+      const agyHit = findBootstrappedSessionMetadata({
+        harness: 'antigravity',
+        worktreePath: realWorktreePath,
+        sessionId: agySid,
+        nonce,
+        preExistingFiles: new Set(),
+        startedAtMs,
+        antigravitySessionsDir: agyDir,
+      });
+      assert.deepEqual(agyHit, {
+        found: true,
+        providerSessionId: agySid,
+        model: 'gemini-pro',
+        effort: null,
+        providerHint: 'antigravity',
+        accountFingerprint: 'agy:acct1',
+        hasToolUse: false,
+        source: 'runtime_telemetry',
       });
     } finally {
       rmSync(root, { recursive: true, force: true });
