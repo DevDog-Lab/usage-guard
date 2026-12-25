@@ -147,7 +147,6 @@ export function buildCliInvocation(
         ok: true,
         command: 'agy',
         args: [
-          '--print',
           '--mode',
           'plan',
           '--sandbox',
@@ -157,6 +156,7 @@ export function buildCliInvocation(
           '--model',
           policy.model,
           ...(policy.effort ? ['--effort', policy.effort] : []),
+          '--print',
         ],
       };
     case 'claude':
@@ -593,10 +593,17 @@ export function createLightweightSemanticClassifier(
 
       let result: ExecRunnerResult;
       try {
+        // Antigravity CLI (`agy`) consumes the prompt as the value of `--print <prompt>`
+        // (placing another flag after `--print` causes `agy` to treat that flag as the prompt).
+        const runArgs =
+          config.policy.harness === 'antigravity'
+            ? [...invocation.args, stdinPrompt]
+            : invocation.args;
+        const runStdin = config.policy.harness === 'antigravity' ? '' : stdinPrompt;
         result = await execRunner({
           command: invocation.command,
-          args: invocation.args,
-          stdin: stdinPrompt,
+          args: runArgs,
+          stdin: runStdin,
           timeoutMs,
         });
       } catch (err) {

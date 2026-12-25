@@ -581,11 +581,15 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
       orcaSessionId:
         asStringOrNull(result['orcaSessionId']) ??
         asStringOrNull(session['orcaSessionId']) ??
-        asStringOrNull(outcome['orcaSessionId']),
+        asStringOrNull(outcome['orcaSessionId']) ??
+        asStringOrNull(outcome['sessionId']) ??
+        asStringOrNull(session['sessionId']) ??
+        asStringOrNull(result['sessionId']),
       terminalHandle:
         asStringOrNull(result['terminalHandle']) ??
         asStringOrNull(terminal['handle']) ??
-        asStringOrNull(outcome['terminalHandle']),
+        asStringOrNull(outcome['terminalHandle']) ??
+        asStringOrNull(outcome['handle']),
       operationId:
         asStringOrNull(result['operationId']) ??
         asStringOrNull(receipt['operationId']),

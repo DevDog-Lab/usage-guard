@@ -894,7 +894,6 @@ test('Finding 1-2: bounded redacted prompt, CLI invocation builders, strict JSON
   if (agy.ok) {
     assert.equal(agy.command, 'agy');
     assert.deepEqual(agy.args, [
-      '--print',
       '--mode',
       'plan',
       '--sandbox',
@@ -905,6 +904,7 @@ test('Finding 1-2: bounded redacted prompt, CLI invocation builders, strict JSON
       'gemini-helium',
       '--effort',
       'low',
+      '--print',
     ]);
     assert.equal(agy.args.includes('--dangerously-skip-permissions'), false);
   }
