@@ -1,13 +1,16 @@
 import assert from 'node:assert/strict';
 import { spawnSync } from 'node:child_process';
+import { createHash } from 'node:crypto';
 import {
   appendFileSync,
+  mkdirSync,
   mkdtempSync,
   readFileSync,
   renameSync,
   rmSync,
   statSync,
   unlinkSync,
+  utimesSync,
   writeFileSync,
 } from 'node:fs';
 import { tmpdir } from 'node:os';
@@ -20,6 +23,7 @@ import {
   parseCodexJsonlLines,
   readClaudeSessionContext,
   readCodexSessionContext,
+  readSessionMetadataForSessionId,
 } from '../src/adapters/context/telemetry.ts';
 import { AGENT_CAPABILITY_MATRIX } from '../src/adapters/usage/types.ts';
 import {
@@ -916,5 +920,262 @@ describe('H1 Telemetry Hardening (P1-9, P2-4)', () => {
     });
     assert.ok(agyObs);
     assert.equal(agyObs.compactionCount, null);
+  });
+});
+
+describe('Task R1: Multi-source harness metadata extraction', () => {
+  it('extracts Claude top-level effort & api-request-route provider and propagates effort into correlation', () => {
+    const res = parseClaudeJsonlLines(
+      [
+        JSON.stringify({
+          type: 'api-request-route',
+          sessionId: 'sess-c-1',
+          cwd: '/repo/alpha',
+          provider: 'customEndpoint',
+          timestamp: '2026-12-26T00:00:00Z',
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          sessionId: 'sess-c-1',
+          cwd: '/repo/alpha',
+          effort: 'high',
+          timestamp: '2026-12-26T00:00:01Z',
+          message: {
+            id: 'msg-c-1',
+            model: 'glm-5.4',
+            usage: { input_tokens: 1200, output_tokens: 100 },
+          },
+        }),
+      ],
+      { provider: 'unknown' },
+    );
+
+    assert.equal(res.state.model, 'glm-5.4');
+    assert.equal(res.state.effort, 'high');
+    assert.equal(res.state.routeProvider, 'customEndpoint');
+    assert.equal(res.observation.correlation.effort, 'high');
+
+    // Session ID rollover clears prior session effort & routeProvider unless present on the new line.
+    const rolled = parseClaudeJsonlLines(
+      [
+        JSON.stringify({
+          type: 'assistant',
+          sessionId: 'sess-c-2',
+          timestamp: '2026-12-26T00:01:00Z',
+          message: { id: 'msg-c-2', model: 'glm-5.4', usage: { input_tokens: 500, output_tokens: 50 } },
+        }),
+      ],
+      { provider: 'unknown' },
+      res.state,
+    );
+    assert.equal(rolled.state.effort, null);
+    assert.equal(rolled.state.routeProvider, null);
+    assert.equal(rolled.observation.correlation.effort, null);
+  });
+
+  it('extracts Codex session_meta.model_provider and event_msg thread_settings_applied fields', () => {
+    const res = parseCodexJsonlLines([
+      JSON.stringify({
+        type: 'session_meta',
+        timestamp: '2026-12-26T00:00:00Z',
+        payload: {
+          id: 'codex-sess-1',
+          cli_version: '0.45.0',
+          cwd: '/repo/beta',
+          model_provider: 'openai',
+        },
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: '2026-12-26T00:00:02Z',
+        payload: {
+          type: 'thread_settings_applied',
+          thread_settings: {
+            model: 'gpt-5.3-codex',
+            reasoning_effort: 'xhigh',
+            model_provider_id: 'openai-codex',
+            cwd: '/repo/beta-wt',
+          },
+        },
+      }),
+    ]);
+
+    assert.equal(res.state.sessionId, 'codex-sess-1');
+    assert.equal(res.state.model, 'gpt-5.3-codex');
+    assert.equal(res.state.effort, 'xhigh');
+    assert.equal(res.state.modelProvider, 'openai-codex');
+    assert.equal(res.state.cwd, '/repo/beta-wt');
+    assert.equal(res.observation.correlation.model, 'gpt-5.3-codex');
+    assert.equal(res.observation.correlation.effort, 'xhigh');
+  });
+
+  it('readSessionMetadataForSessionId reads targeted Claude/Codex/Antigravity files without scanning unrelated dirs', () => {
+    const root = mkdtempSync(join(tmpdir(), 'ug-r1-meta-'));
+    try {
+      // 1. Claude: ONLY <claudeProjectsDir>/<encoded-cwd>/<sessionId>.jsonl
+      const worktreePath = '/Volumes/Dev/my-app';
+      const encoded = worktreePath.replace(/[^a-zA-Z0-9]/g, '-');
+      const claudeDir = join(root, 'claude-projects');
+      const targetDir = join(claudeDir, encoded);
+      const unrelatedDir = join(claudeDir, '-other-project');
+      mkdirSync(targetDir, { recursive: true });
+      mkdirSync(unrelatedDir, { recursive: true });
+      writeFileSync(
+        join(targetDir, 'sess-claude-target.jsonl'),
+        [
+          JSON.stringify({
+            type: 'api-request-route',
+            sessionId: 'sess-claude-target',
+            cwd: worktreePath,
+            provider: 'customEndpoint',
+          }),
+          JSON.stringify({
+            type: 'assistant',
+            sessionId: 'sess-claude-target',
+            effort: 'medium',
+            message: { id: 'm1', model: 'glm-5.3-flash', usage: { input_tokens: 100 } },
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      // Put a decoy with same sessionId in an unrelated project directory.
+      writeFileSync(
+        join(unrelatedDir, 'sess-claude-other.jsonl'),
+        JSON.stringify({
+          type: 'assistant',
+          sessionId: 'sess-claude-other',
+          effort: 'low',
+          message: { id: 'm2', model: 'wrong-model', usage: { input_tokens: 10 } },
+        }) + '\n',
+        'utf8',
+      );
+
+      const claudeHit = readSessionMetadataForSessionId({
+        harness: 'claude',
+        worktreePath,
+        sessionId: 'sess-claude-target',
+        claudeProjectsDir: claudeDir,
+      });
+      assert.deepEqual(claudeHit, {
+        found: true,
+        model: 'glm-5.3-flash',
+        effort: 'medium',
+        providerHint: 'customEndpoint',
+        accountFingerprint: null,
+        source: 'runtime_telemetry',
+      });
+
+      const claudeMiss = readSessionMetadataForSessionId({
+        harness: 'claude',
+        worktreePath,
+        sessionId: 'sess-claude-other',
+        claudeProjectsDir: claudeDir,
+      });
+      assert.equal(claudeMiss.found, false);
+      assert.equal(claudeMiss.source, 'none');
+
+      // 2. Codex: newest matching session JSONL by session_meta.id or filename
+      const codexDir = join(root, 'codex-sessions');
+      const dayOld = join(codexDir, '2026', '12', '25');
+      const dayNew = join(codexDir, '2026', '12', '26');
+      mkdirSync(dayOld, { recursive: true });
+      mkdirSync(dayNew, { recursive: true });
+      const oldFile = join(dayOld, 'rollout-old.jsonl');
+      const newFile = join(dayNew, 'rollout-new.jsonl');
+      writeFileSync(
+        oldFile,
+        [
+          JSON.stringify({ type: 'session_meta', payload: { id: 'cx-match-1', model_provider: 'openai' } }),
+          JSON.stringify({
+            type: 'event_msg',
+            payload: { type: 'thread_settings_applied', thread_settings: { model: 'old-model', reasoning_effort: 'low' } },
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      writeFileSync(
+        newFile,
+        [
+          JSON.stringify({ type: 'session_meta', payload: { id: 'cx-match-1', model_provider: 'openai' } }),
+          JSON.stringify({
+            type: 'event_msg',
+            payload: {
+              type: 'thread_settings_applied',
+              thread_settings: {
+                model: 'gpt-5.3-codex',
+                reasoning_effort: 'high',
+                model_provider_id: 'openai-codex',
+              },
+            },
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      utimesSync(oldFile, new Date('2026-12-25T01:00:00Z'), new Date('2026-12-25T01:00:00Z'));
+      utimesSync(newFile, new Date('2026-12-26T01:00:00Z'), new Date('2026-12-26T01:00:00Z'));
+
+      const codexHit = readSessionMetadataForSessionId({
+        harness: 'codex',
+        worktreePath: null,
+        sessionId: 'cx-match-1',
+        codexSessionsDir: codexDir,
+      });
+      assert.deepEqual(codexHit, {
+        found: true,
+        model: 'gpt-5.3-codex',
+        effort: 'high',
+        providerHint: 'openai-codex',
+        accountFingerprint: null,
+        source: 'runtime_telemetry',
+      });
+
+      // 3. Antigravity: <antigravitySessionsDir>/<sha256Prefix16(sessionId)>.json
+      const agyDir = join(root, 'agy-sessions');
+      mkdirSync(agyDir, { recursive: true });
+      const agySid = 'agy-session-uuid-123';
+      const agyHash = createHash('sha256').update(agySid).digest('hex').slice(0, 16);
+      writeFileSync(
+        join(agyDir, `${agyHash}.json`),
+        JSON.stringify({
+          model: 'gemini-pro',
+          effort: 'high',
+          provider: 'antigravity',
+          accountFingerprint: 'agy:acct1',
+        }),
+        'utf8',
+      );
+      const agyHit = readSessionMetadataForSessionId({
+        harness: 'antigravity',
+        worktreePath: null,
+        sessionId: agySid,
+        antigravitySessionsDir: agyDir,
+      });
+      assert.deepEqual(agyHit, {
+        found: true,
+        model: 'gemini-pro',
+        effort: 'high',
+        providerHint: 'antigravity',
+        accountFingerprint: 'agy:acct1',
+        source: 'runtime_telemetry',
+      });
+
+      // Unsafe path-traversal sessionId rejected cleanly without throwing.
+      const unsafe = readSessionMetadataForSessionId({
+        harness: 'claude',
+        worktreePath,
+        sessionId: '../secret',
+        claudeProjectsDir: claudeDir,
+      });
+      assert.deepEqual(unsafe, {
+        found: false,
+        model: null,
+        effort: null,
+        providerHint: null,
+        accountFingerprint: null,
+        source: 'none',
+      });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
   });
 });

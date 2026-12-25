@@ -36,6 +36,7 @@ import type { DashboardSnapshot } from '../src/protocol.ts';
 import { MAX_ORCA_TOOLTIP_LENGTH } from '../src/ui/status-bar.ts';
 import {
   collectFencedOrRetiredSessionIds,
+  COORDINATOR_ROLLBACK_CONTINUE_PROMPT,
   createContextGuardRuntime,
   evaluateEfficacyComparison,
   extractWorkspacePathFromWorktreeId,
@@ -3375,5 +3376,370 @@ describe('G2 Operational Audit Integration (Items 1-4)', () => {
       hFail.audit.list().some((e) => e.reasonCodes.includes('boot_prompt_delivery_failed')),
       true,
     );
+  });
+});
+
+describe('Task R1: Telemetry-verified rotation & safe rollback continuity', () => {
+  const createR1Harness = (opts: {
+    projectDir: string;
+    claudeProjectsDir?: string;
+    showState: 'idle' | 'working' | '' | 'done';
+    showModel?: string | null;
+    showEffort?: string | null;
+    showEffortSource?: 'runtime' | 'receipt_admitted' | 'none';
+    showProvider?: string | null;
+    showAccount?: string | null;
+    launchOutcome?: (params: {
+      agent: string;
+      worktreeId: string;
+      model: string | null;
+      effort: string | null;
+      prompt: string;
+    }) => Promise<{
+      ok: boolean;
+      sessionId: string | null;
+      kind: string | null;
+      uncertain?: boolean;
+      error?: string;
+      model?: string | null;
+      effort?: string | null;
+      effortSource?: 'runtime' | 'receipt_admitted' | 'none';
+      worktreeId?: string | null;
+      agent?: string | null;
+      provider?: string | null;
+      accountFingerprint?: string | null;
+    }>;
+  }) => {
+    const handoff = writeTestHandoffFile(opts.projectDir, 'docs/HANDOFF.md');
+    const mem = new Map<string, unknown>();
+    const store = new PersistentGuardStore({
+      get: async (k) => mem.get(k),
+      set: async (k, v) => { mem.set(k, v); },
+    });
+    const audit = new AuditLogger();
+    const rotationEngine = new GenerationRotationEngine();
+    const wt = `wt::${opts.projectDir}`;
+    rotationEngine.registerCoordinatorBinding({
+      projectId: 'proj-r1',
+      worktreeId: wt,
+      runId: 'run_old',
+      coordinatorSessionId: 'sess_old',
+      coordinatorHandle: null,
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model: 'glm-5.3-flash',
+      effort: 'high',
+      effortSupport: 'supported',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: 1_800_000_000_000,
+    });
+    let state: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        autoResume: true,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            [opts.projectDir]: {
+              mode: 'active',
+              allowAutoRotation: true,
+              approvedMigration: false,
+            },
+          },
+        },
+      },
+      coordinatorGenerations: rotationEngine.exportState().coordinatorGenerations,
+      activeRotations: {},
+      retiredRunIds: [],
+      retiredSessionIds: [],
+    };
+    let clock = 1_800_000_000_000;
+    let sessionList: { ok: true; items: Array<{ orcaSessionId: string; state: string | null }> } = {
+      ok: true,
+      items: [{ orcaSessionId: 'sess_old', state: 'working' }],
+    };
+    const sentMessages: Array<{ sessionId: string; text: string; now?: boolean }> = [];
+    const launchPrompts: string[] = [];
+    const activated: string[] = [];
+
+    const runtime = createContextGuardRuntime({
+      getState: () => state,
+      setState: (next) => { state = next; },
+      persistState: async () => { await store.save(state); },
+      getAudit: () => audit,
+      rotationEngine,
+      getAllowedWorkspaceRoots: () => [opts.projectDir],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      isClaudeRoutedToZai: () => true,
+      verifyRotationCheckpoint: async () => ({
+        ok: true,
+        handoffPath: handoff.absPath,
+        handoffHash: handoff.sha256,
+        uncommittedStateVerified: true,
+        hasUncommittedConflicts: false,
+        reason: 'verified',
+      }),
+      ...(opts.claudeProjectsDir ? { claudeProjectsDir: opts.claudeProjectsDir } : {}),
+      listWorkersStrict: async () => ({ ok: true, items: [] }),
+      listSessionsStrict: async () => sessionList,
+      listRunTasksStrict: async () => ({ ok: true, items: [] }),
+      listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      showAgentSession: async (sessionId) => ({
+        ok: true,
+        session: {
+          orcaSessionId: sessionId,
+          agent: 'claude',
+          state: opts.showState,
+          worktreeId: wt,
+          repo: 'repo',
+          workspace: 'main',
+          title: null,
+          model: opts.showModel ?? null,
+          effort: opts.showEffort ?? null,
+          ...(opts.showEffortSource ? { effortSource: opts.showEffortSource } : {}),
+          provider: opts.showProvider ?? null,
+          accountFingerprint: opts.showAccount ?? null,
+        },
+      }),
+      createRun: async () => ({ ok: true, runId: 'run_new' }),
+      launchFreshAgent: async (params) => {
+        launchPrompts.push(params.prompt);
+        if (opts.launchOutcome) return opts.launchOutcome(params);
+        return {
+          ok: true,
+          sessionId: 'sess_new',
+          kind: 'launched',
+          worktreeId: params.worktreeId,
+          agent: params.agent,
+        };
+      },
+      sendAgentMessage: async (sessionId, text, options) => {
+        sentMessages.push({
+          sessionId,
+          text,
+          ...(options?.now !== undefined ? { now: options.now } : {}),
+        });
+        return { ok: true };
+      },
+      onGenerationActivated: (rec) => activated.push(`${rec.newRunId}:${rec.newSessionId}`),
+      buildDashboard: (ts) => ({
+        generatedAt: ts,
+        statusKind: 'normal',
+        health: {
+          healthy: true,
+          storageHealthy: true,
+          startedAt: ts,
+          lastTickAt: ts,
+          lastUsageReadAt: ts,
+          lastResetCheckAt: null,
+          lastResetCheckStatus: null,
+          lastResetCheckSummary: null,
+          nextResetCheckAt: null,
+          nextResetCheckProvider: null,
+          scheduledResetChecks: [],
+        },
+        config: state.config,
+        legacyConflict: {
+          active: false,
+          legacyStopActive: false,
+          legacyResumeActive: false,
+          launchAgentLoaded: false,
+          heartbeatAgeMs: null,
+          pendingLegacyHolds: [],
+          reason: 'inactive',
+        },
+        usage: [],
+        latches: [],
+        workers: [],
+        coordinators: [],
+        overrides: [],
+        manualPausedTargets: [],
+        nextTransitionAt: null,
+        supportMatrix: AGENT_CAPABILITY_MATRIX,
+        auditEntries: audit.list(),
+        lastError: null,
+        contextGuard: runtime.buildSummary(),
+      }),
+      nowFn: () => {
+        clock += 100;
+        return clock;
+      },
+    });
+
+    return {
+      runtime,
+      rotationEngine,
+      audit,
+      sentMessages,
+      launchPrompts,
+      activated,
+      setOldSessionState: (st: string) => {
+        sessionList = { ok: true, items: [{ orcaSessionId: 'sess_old', state: st }] };
+      },
+    };
+  };
+
+  it('safely rolls back on unverified post-launch settings when new session is dormant, keeps new fenced, and continues old coordinator', async () => {
+    const dir = createTempDir('ug-r1-rb-idle-');
+    const h = createR1Harness({ projectDir: dir, showState: '' });
+
+    // Tick 1: old coordinator is working -> sends --now retirement stop.
+    const r1 = await h.runtime.handleRequestRotation({ projectId: 'proj-r1', runId: 'run_old' });
+    assert.equal(r1.reason, 'retirement_stop_sent_awaiting_verification');
+    assert.equal(h.sentMessages.length, 1);
+    assert.equal(h.sentMessages[0]?.sessionId, 'sess_old');
+    assert.equal(h.sentMessages[0]?.now, true);
+
+    // Tick 2: old coordinator stopped -> launches dormant new session without model/effort ->
+    // post-launch fails closed, new session stays fenced, rotation rolls back, old receives continue prompt!
+    h.setOldSessionState('done');
+    await h.runtime.reconcileRotations(1_800_000_060_000);
+    const rotations = h.rotationEngine.listRotations();
+    assert.equal(rotations.length, 1);
+    const rec = rotations[0]!;
+    assert.equal(rec.phase, 'rolled_back');
+    assert.equal(rec.holdBothGenerations, false);
+    assert.equal(rec.oldGenerationFenced, false);
+    assert.equal(h.rotationEngine.getCoordinatorBinding('proj-r1', 'run_old')?.status, 'active');
+    assert.equal(h.rotationEngine.checkDispatchFence({ runId: 'run_old' }), null);
+    assert.equal(h.rotationEngine.checkDispatchFence({ sessionId: 'sess_old' }), null);
+    assert.deepEqual(h.rotationEngine.checkDispatchFence({ sessionId: 'sess_new' }), {
+      fenced: true,
+      reason: 'post_launch_settings_blocked',
+    });
+    assert.equal(collectFencedOrRetiredSessionIds(h.rotationEngine).has('sess_new'), true);
+    assert.equal(collectFencedOrRetiredSessionIds(h.rotationEngine).has('sess_old'), false);
+    assert.deepEqual(h.launchPrompts, ['']);
+    assert.equal(h.activated.length, 0);
+    assert.equal(h.sentMessages.length, 2);
+    assert.equal(h.sentMessages[1]?.sessionId, 'sess_old');
+    assert.equal(h.sentMessages[1]?.now, false);
+    assert.equal(h.sentMessages[1]?.text, COORDINATOR_ROLLBACK_CONTINUE_PROMPT);
+    assert.equal(
+      h.audit.list().some((e) => e.reasonCodes.includes('rotation_rolled_back_to_old_coordinator')),
+      true,
+    );
+  });
+
+  it('refuses rollback and holds both generations fail-closed when new session is working or launch is uncertain', async () => {
+    const dirW = createTempDir('ug-r1-rb-work-');
+    const hW = createR1Harness({ projectDir: dirW, showState: 'working' });
+    hW.setOldSessionState('done');
+    const rW = await hW.runtime.handleRequestRotation({ projectId: 'proj-r1', runId: 'run_old' });
+    assert.equal(rW.ok, false);
+    assert.equal(rW.rotation?.phase, 'blocked');
+    assert.equal(rW.rotation?.holdBothGenerations, true);
+    assert.equal(hW.rotationEngine.getCoordinatorBinding('proj-r1', 'run_old')?.status, 'fenced');
+    assert.equal(hW.sentMessages.length, 1);
+    assert.equal(hW.sentMessages[0]?.sessionId, 'sess_new');
+    assert.equal(hW.sentMessages[0]?.now, true);
+
+    const dirU = createTempDir('ug-r1-rb-unc-');
+    const hU = createR1Harness({
+      projectDir: dirU,
+      showState: 'idle',
+      launchOutcome: async () => ({
+        ok: false,
+        sessionId: null,
+        kind: null,
+        uncertain: true,
+        error: 'timeout',
+      }),
+    });
+    hU.setOldSessionState('done');
+    const rU = await hU.runtime.handleRequestRotation({ projectId: 'proj-r1', runId: 'run_old' });
+    assert.equal(rU.ok, false);
+    assert.equal(rU.rotation?.phase, 'blocked');
+    assert.equal(rU.rotation?.holdBothGenerations, true);
+    assert.equal(rU.rotation?.launchOutcomeUncertain, true);
+    assert.equal(hU.sentMessages.length, 0);
+  });
+
+  it('rolls back cleanly on definitive launch failure after retirement stop and sends continue prompt', async () => {
+    const dirF = createTempDir('ug-r1-rb-fail-');
+    const hF = createR1Harness({
+      projectDir: dirF,
+      showState: 'idle',
+      launchOutcome: async () => ({
+        ok: false,
+        sessionId: null,
+        kind: null,
+        uncertain: false,
+        error: 'spawn_failed',
+      }),
+    });
+    const r1 = await hF.runtime.handleRequestRotation({ projectId: 'proj-r1', runId: 'run_old' });
+    assert.equal(r1.reason, 'retirement_stop_sent_awaiting_verification');
+    hF.setOldSessionState('done');
+    await hF.runtime.reconcileRotations(1_800_000_060_000);
+    const rec = hF.rotationEngine.listRotations()[0]!;
+    assert.equal(rec.phase, 'rolled_back');
+    assert.equal(rec.holdBothGenerations, false);
+    assert.equal(hF.rotationEngine.getCoordinatorBinding('proj-r1', 'run_old')?.status, 'active');
+    assert.equal(hF.sentMessages.length, 2);
+    assert.equal(hF.sentMessages[1]?.sessionId, 'sess_old');
+    assert.equal(hF.sentMessages[1]?.text, COORDINATOR_ROLLBACK_CONTINUE_PROMPT);
+  });
+
+  it('completes full auto-rotation with verificationLevel=verified when targeted Claude telemetry confirms model & effort', async () => {
+    const dir = createTempDir('ug-r1-e2e-');
+    const claudeProjectsDir = join(dir, '.claude-projects');
+    const encoded = dir.replace(/[^a-zA-Z0-9]/g, '-');
+    const sessionDir = join(claudeProjectsDir, encoded);
+    mkdirSync(sessionDir, { recursive: true });
+    writeFileSync(
+      join(sessionDir, 'sess_new.jsonl'),
+      [
+        JSON.stringify({
+          type: 'api-request-route',
+          sessionId: 'sess_new',
+          cwd: dir,
+          provider: 'customEndpoint',
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          sessionId: 'sess_new',
+          cwd: dir,
+          effort: 'high',
+          message: { id: 'msg_1', model: 'glm-5.3-flash', usage: { input_tokens: 200 } },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const h = createR1Harness({
+      projectDir: dir,
+      claudeProjectsDir,
+      showState: 'idle',
+      showModel: null,
+      showEffort: null,
+      showAccount: 'default',
+    });
+    h.setOldSessionState('done');
+    const res = await h.runtime.handleRequestRotation({ projectId: 'proj-r1', runId: 'run_old' });
+    assert.equal(res.ok, true);
+    assert.equal(res.rotation?.phase, 'committed');
+    assert.equal(res.rotation?.postLaunchVerification?.ok, true);
+    assert.equal(res.rotation?.postLaunchVerification?.verificationLevel, 'verified');
+    assert.equal(h.rotationEngine.isRunRetired('run_old'), true);
+    assert.equal(h.rotationEngine.isSessionRetired('sess_old'), true);
+    assert.deepEqual(h.launchPrompts, ['']);
+    assert.equal(h.sentMessages.length, 1);
+    assert.equal(h.sentMessages[0]?.sessionId, 'sess_new');
+    assert.equal(h.sentMessages[0]?.now, false);
+    assert.match(h.sentMessages[0]?.text ?? '', /run_new/);
   });
 });

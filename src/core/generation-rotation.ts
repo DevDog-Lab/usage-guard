@@ -275,6 +275,7 @@ export interface GenerationRotationRecord {
   readonly priorPhaseBeforeBlock: RotationPhase | null;
   readonly blockReason: string | null;
   readonly holdReason: string | null;
+  readonly rollbackReason?: string | null;
   readonly holdBothGenerations: boolean;
   readonly launchOperationId: string;
   readonly fenceRequestId: string;
@@ -879,7 +880,12 @@ export class GenerationRotationEngine {
         }
         const record = value as unknown as GenerationRotationRecord;
         this.rotations.set(rotationId, record);
-        if (record.phase === 'committed' && record.oldRunId) {
+        if (
+          (record.phase === 'new_active' ||
+            record.phase === 'cleanup_pending' ||
+            record.phase === 'committed') &&
+          record.oldRunId
+        ) {
           this.retiredRunIds.add(record.oldRunId);
           if (typeof record.oldSessionId === 'string' && record.oldSessionId.trim()) {
             this.retiredSessionIds.add(record.oldSessionId.trim());
@@ -1712,16 +1718,9 @@ export class GenerationRotationEngine {
     };
     this.rotations.set(updated.rotationId, updated);
 
-    if (cooperativeFenceVerified) {
-      // Permanent retirement fence: once the cooperative stop is verified, the old Run AND the old
-      // coordinator session are retired immediately (they stay fenced even after commit / rollback).
-      if (record.oldRunId) {
-        this.retiredRunIds.add(record.oldRunId);
-      }
-      if (record.oldSessionId) {
-        this.retiredSessionIds.add(record.oldSessionId);
-      }
-    }
+    // Keep oldRunId / oldSessionId reversibly fenced via the active rotation record while in
+    // `old_fenced` / `launch_pending`; only permanently retire them when `activateNewGeneration`
+    // confirms verification and enters `new_active`.
     this.updateCoordinatorBindingStatus(record.projectId, record.oldRunId, 'fenced', input.now);
 
     return { ok: true, record: updated, reason: 'old_fenced' };
@@ -2005,12 +2004,22 @@ export class GenerationRotationEngine {
     }
 
     if (input.launchResult.kind === 'failed') {
-      return this.rollbackRotation({
+      const rolled = this.rollbackRotation({
         rotationId: record.rotationId,
         generation: input.generation,
         reason: `candidate_launch_failed:${input.launchResult.error}`,
         now: input.now,
       });
+      if (rolled.ok && rolled.record) {
+        const cleared: GenerationRotationRecord = {
+          ...rolled.record,
+          launchOutcomeUncertain: false,
+          launchState: 'none',
+        };
+        this.rotations.set(cleared.rotationId, cleared);
+        return { ...rolled, record: cleared };
+      }
+      return rolled;
     }
 
     // Native Chat requires BOTH an authorized fence (operator confirmation, or the Option B
@@ -2095,6 +2104,13 @@ export class GenerationRotationEngine {
       updatedAt: input.now,
     };
     this.rotations.set(updated.rotationId, updated);
+    // Permanently retire the old generation ONLY once the new generation is verified and activated.
+    if (record.oldRunId) {
+      this.retiredRunIds.add(record.oldRunId);
+    }
+    if (record.oldSessionId) {
+      this.retiredSessionIds.add(record.oldSessionId);
+    }
 
     if (record.candidate) {
       this.registerCoordinatorBinding({
@@ -2308,6 +2324,70 @@ export class GenerationRotationEngine {
       this.updateCoordinatorBindingStatus(record.projectId, record.oldRunId, 'fenced', input.now);
     }
 
+    return { ok: true, record: updated, reason: 'rolled_back' };
+  }
+
+  /**
+   * Safely rolls back a failed or post-launch-unverified rotation to the old coordinator when
+   * (and ONLY when) launch outcome is definitive, the new session is confirmed inactive, and the
+   * old generation has not been permanently retired. Keeps `fencedMismatchedSessionIds` intact so
+   * any failed/mismatched new session stays permanently fenced.
+   */
+  rollbackFailedLaunchToOldCoordinator(input: {
+    readonly rotationId: string;
+    readonly generation: number;
+    readonly reason: string;
+    readonly newSessionConfirmedInactive: boolean;
+    readonly now: number;
+  }): RotationTransitionResult {
+    const fresh = this.checkFreshness(input.rotationId, input.generation);
+    if (!fresh.ok) {
+      return { ok: false, record: fresh.record, reason: fresh.reason };
+    }
+    const record = fresh.record;
+
+    if (record.phase === 'committed') {
+      return { ok: false, record, reason: 'cannot_rollback_committed' };
+    }
+    if (record.phase === 'rolled_back' && !record.holdBothGenerations) {
+      return { ok: true, record, reason: 'idempotent_replay', idempotentReplay: true };
+    }
+    if (record.launchOutcomeUncertain === true) {
+      return { ok: false, record, reason: 'launch_outcome_uncertain_fenced' };
+    }
+    if (!input.newSessionConfirmedInactive) {
+      return { ok: false, record, reason: 'new_session_not_confirmed_inactive' };
+    }
+    if (this.retiredRunIds.has(record.oldRunId)) {
+      return { ok: false, record, reason: 'old_generation_already_retired' };
+    }
+
+    const isAllowedPhase =
+      record.phase === 'blocked' ||
+      record.phase === 'old_fenced' ||
+      (record.phase === 'rolled_back' && record.holdBothGenerations);
+    if (!isAllowedPhase) {
+      return { ok: false, record, reason: `invalid_phase:${record.phase}` };
+    }
+
+    const updated: GenerationRotationRecord = {
+      ...record,
+      phase: 'rolled_back',
+      holdBothGenerations: false,
+      oldGenerationFenced: false,
+      holdReason: null,
+      rollbackReason: input.reason,
+      events: appendEvent(
+        record,
+        'rolled_back',
+        'rotation_rolled_back_to_old_coordinator',
+        `Safely rolled back to old coordinator ${record.oldRunId}: ${input.reason}`,
+        input.now,
+      ),
+      updatedAt: input.now,
+    };
+    this.rotations.set(updated.rotationId, updated);
+    this.updateCoordinatorBindingStatus(record.projectId, record.oldRunId, 'active', input.now);
     return { ok: true, record: updated, reason: 'rolled_back' };
   }
 

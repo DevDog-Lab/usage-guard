@@ -37,6 +37,7 @@ import {
   listAntigravitySessionContexts,
   readClaudeSessionContext,
   readCodexSessionContext,
+  readSessionMetadataForSessionId,
   type ClaudeSessionAccumulator,
   type CodexSessionAccumulator,
   type IncrementalJsonlCursor,
@@ -444,6 +445,9 @@ function safeErrorText(value: unknown, fallback: string): string {
 export function buildRotationLaunchOperationId(rotationId: string): string {
   return `rot_launch_${rotationId}`;
 }
+
+export const COORDINATOR_ROLLBACK_CONTINUE_PROMPT =
+  'Usage Guard: 新司令塔の起動または設定照合を完了できなかったため、世代交代を安全にロールバックしました（新セッションは隔離済みです）。現在の Run のまま作業を継続してください。';
 
 /**
  * Builds the concise, secret-free boot prompt for a successor coordinator. Only allow-listed,
@@ -1609,6 +1613,8 @@ export interface ContextGuardRuntimeDeps {
   readonly isClaudeRoutedToZai?: () => boolean;
   /** Optional latest usage snapshots for authoritative account fingerprint lookup. */
   readonly getLatestUsageSnapshots?: () => readonly UsageSnapshot[];
+  /** Optional targeted runtime telemetry lookup for post-launch settings verification. */
+  readonly readSessionMetadataForSessionId?: typeof readSessionMetadataForSessionId;
   readonly createRun?: (objective: string) => Promise<{
     readonly ok: boolean;
     readonly runId: string | null;
@@ -3285,7 +3291,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         auditRotation(
           rotationId,
           ['cooperative_old_generation_fenced', `state=${state}`],
-          `Verified old coordinator is stopped (state=${state}); old Run and session retired`,
+          `Verified old coordinator is stopped (state=${state}); old Run and session reversibly fenced pending activation`,
           false,
         );
       }
@@ -3628,9 +3634,12 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     }
 
     // 6) Phase B: Verify ALL 6 dimensions (harness, provider, accountFingerprint, model, effort, worktreeId).
+    const lookupSessionMetadata =
+      deps.readSessionMetadataForSessionId ?? readSessionMetadataForSessionId;
     const launchResult = classifyLaunchOutcome(raw, newRunId);
     let postLaunchVerification: ReturnType<typeof verifyLaunchedSessionSettings> | null = null;
     let shownState: string | null = null;
+    let shownOk = false;
     if (launchResult.kind === 'launched') {
       const rawEffort = raw.effort?.trim() ? raw.effort.trim() : null;
       const rawEffortSource = raw.effortSource;
@@ -3645,6 +3654,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         try {
           const shown = await deps.showAgentSession(launchResult.newSessionId);
           if (shown.ok) {
+            shownOk = true;
             shownState = shown.session.state ?? null;
             shownModel = shown.session.model ?? null;
             shownEffort = shown.session.effort?.trim() ? shown.session.effort.trim() : null;
@@ -3655,25 +3665,66 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
             shownAccountFingerprint = shown.session.accountFingerprint ?? null;
           }
         } catch {
-          // Proceed strictly with receipt-only fields; missing required fields fail closed below.
+          // Proceed strictly with receipt-only / telemetry fields; missing required fields fail closed below.
         }
       }
 
-      const observedModel = shownModel ?? raw.model ?? null;
       const observedWorktreeId = shownWorktreeId ?? raw.worktreeId ?? null;
       const observedHarness = shownHarness ?? raw.agent ?? null;
+      let telemetryModel: string | null = null;
+      let telemetryEffort: string | null = null;
+      let telemetryProviderHint: string | null = null;
+      let telemetryAccountFingerprint: string | null = null;
+      if (launchResult.newSessionId && observedHarness && observedHarness.trim().toLowerCase() !== 'unknown') {
+        try {
+          const meta = lookupSessionMetadata({
+            harness: observedHarness,
+            worktreePath: extractWorkspacePathFromWorktreeId(observedWorktreeId ?? candidate.worktreeId),
+            sessionId: launchResult.newSessionId,
+            ...(deps.claudeProjectsDir ? { claudeProjectsDir: deps.claudeProjectsDir } : {}),
+            ...(deps.codexSessionsDir ? { codexSessionsDir: deps.codexSessionsDir } : {}),
+            ...(deps.antigravitySessionsDir
+              ? { antigravitySessionsDir: deps.antigravitySessionsDir }
+              : {}),
+          });
+          if (meta.found && meta.source === 'runtime_telemetry') {
+            telemetryModel = meta.model?.trim() ? meta.model.trim() : null;
+            telemetryEffort = meta.effort?.trim() ? meta.effort.trim() : null;
+            telemetryProviderHint = meta.providerHint?.trim() ? meta.providerHint.trim() : null;
+            telemetryAccountFingerprint = meta.accountFingerprint?.trim()
+              ? meta.accountFingerprint.trim()
+              : null;
+          }
+        } catch {
+          // Zero-inference fail-closed: leave telemetry fields null.
+        }
+      }
+
+      const observedModel = telemetryModel ?? shownModel ?? raw.model ?? null;
       const observedEffort =
-        shownEffort && shownEffortSource === 'runtime'
+        telemetryEffort ??
+        (shownEffort && shownEffortSource === 'runtime'
           ? shownEffort
           : rawEffort && rawEffortSource === 'runtime'
             ? rawEffort
-            : shownEffort ?? rawEffort;
+            : shownEffort ?? rawEffort);
+
+      const normObservedHarness = (observedHarness ?? '').trim().toLowerCase();
+      const usableTelemetryProviderHint =
+        telemetryProviderHint &&
+        normObservedHarness !== '' &&
+        normObservedHarness !== 'unknown' &&
+        telemetryProviderHint !== 'customEndpoint' &&
+        !(normObservedHarness === 'codex' && telemetryProviderHint.toLowerCase() === 'openai')
+          ? telemetryProviderHint
+          : null;
 
       const resolvedIdentity = resolveObservedLaunchIdentity({
         observedHarness,
         observedModel,
-        observedProvider: shownProvider ?? raw.provider ?? null,
-        observedAccountFingerprint: shownAccountFingerprint ?? raw.accountFingerprint ?? null,
+        observedProvider: shownProvider ?? raw.provider ?? usableTelemetryProviderHint,
+        observedAccountFingerprint:
+          telemetryAccountFingerprint ?? shownAccountFingerprint ?? raw.accountFingerprint ?? null,
         newSessionId: launchResult.newSessionId,
         newHandle: launchResult.newHandle,
         observedIdentities: deps.getState().observedIdentities,
@@ -3685,6 +3736,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       if (candidate.effortSupport === 'unsupported_fixed') {
         effortVerificationStatus = 'verified';
       } else if (
+        telemetryEffort ||
         (shownEffort && shownEffortSource === 'runtime') ||
         (rawEffort && rawEffortSource === 'runtime')
       ) {
@@ -3723,7 +3775,70 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     syncEngineToState();
     await deps.persistState(nowFn());
 
-    // 7) Phase C-Fail: NEVER send boot prompt; fence mismatched/unverified session; send --now hold if working.
+    /** Helper: safely rolls back to the old coordinator when launch failed definitively or
+     *  post-launch verification failed AND the new session is confirmed inactive. */
+    const maybeRollbackToOldCoordinator = async (
+      failureReason: string,
+      newSessionConfirmedInactive: boolean,
+    ): Promise<RotationTransitionResult | null> => {
+      if (activated.record?.launchOutcomeUncertain === true || !newSessionConfirmedInactive) {
+        return null;
+      }
+      const rolled = deps.rotationEngine.rollbackFailedLaunchToOldCoordinator({
+        rotationId,
+        generation: record.fromGeneration,
+        reason: failureReason,
+        newSessionConfirmedInactive: true,
+        now: nowFn(),
+      });
+      if (!rolled.ok || !rolled.record) {
+        return null;
+      }
+      syncEngineToState();
+      await deps.persistState(nowFn());
+
+      let continueOutcome = 'no_stop_sent';
+      const hadRetirementStop = (record.retirementStopAttempts ?? 0) > 0;
+      const oldSessionId = record.oldSessionId?.trim() ?? '';
+      const gateAfterRollback = evaluateSharedSafetyGate(rotationSafetyGateFor(rolled.record));
+      if (hadRetirementStop && oldSessionId && gateAfterRollback.allowed && deps.sendAgentMessage) {
+        const releaseContExemptions: Array<() => void> = [];
+        try {
+          if (deps.registerControlTransaction) {
+            releaseContExemptions.push(
+              deps.registerControlTransaction({
+                kind: 'continue',
+                terminalId: oldSessionId,
+                expectedPayload: COORDINATOR_ROLLBACK_CONTINUE_PROMPT,
+                ttlMs: SELF_EXEMPTION_TTL_MS,
+              }),
+            );
+          }
+          const contRes = await deps.sendAgentMessage(
+            oldSessionId,
+            COORDINATOR_ROLLBACK_CONTINUE_PROMPT,
+            { now: false },
+          );
+          continueOutcome = contRes.ok
+            ? `continue_sent:${oldSessionId}`
+            : `continue_failed:${safeErrorText(contRes.error, 'agent_send_failed')}`;
+        } catch (err) {
+          continueOutcome = `continue_failed:${safeErrorText(err, 'agent_send_failed')}`;
+        } finally {
+          for (const release of releaseContExemptions) release();
+        }
+      }
+      auditRotation(
+        rotationId,
+        ['rotation_rolled_back_to_old_coordinator', failureReason, continueOutcome],
+        `Safely rolled back rotation to old coordinator ${record.oldRunId} (${failureReason}; ${continueOutcome})`,
+        true,
+      );
+      return { ...rolled, ok: false, reason: failureReason };
+    };
+
+    // 7) Phase C-Fail: NEVER send boot prompt; fence mismatched/unverified session; send --now hold if working;
+    //    safely roll back to old coordinator ONLY when launch is definitive and new session is confirmed inactive.
     if (postLaunchVerification && !postLaunchVerification.ok) {
       const blockReason =
         activated.record?.blockReason ??
@@ -3745,8 +3860,10 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         `Post-launch verification failed closed (${issueDetails.join('; ')}); boot prompt withheld and session fenced`,
         true,
       );
+      const normNewState = shownState !== null ? shownState.trim().toLowerCase() : null;
+      const isNewWorking = normNewState === 'working';
       if (
-        shownState?.trim().toLowerCase() === 'working' &&
+        isNewWorking &&
         launchResult.kind === 'launched' &&
         launchResult.newSessionId &&
         deps.sendAgentMessage
@@ -3780,6 +3897,17 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
             true,
           );
         }
+        return activated;
+      }
+
+      const newSessionConfirmedInactive =
+        launchResult.kind === 'launched' &&
+        (!launchResult.newSessionId ||
+          (shownOk &&
+            (normNewState === '' || isVerifiedNonWorkingSessionState(normNewState))));
+      if (newSessionConfirmedInactive) {
+        const rolled = await maybeRollbackToOldCoordinator(blockReason, true);
+        if (rolled) return rolled;
       }
       return activated;
     }
@@ -3865,16 +3993,22 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     }
 
     const failed = launchResult.kind === 'failed';
+    if (failed) {
+      const failReason = `candidate_launch_failed:${launchResult.error}`;
+      auditRotation(
+        rotationId,
+        ['launch_failed', activated.reason, raw.error ?? 'ok'],
+        `Successor launch failed definitively (${raw.error ?? 'ok'}); attempting safe rollback to old coordinator`,
+        true,
+      );
+      const rolled = await maybeRollbackToOldCoordinator(failReason, true);
+      if (rolled) return rolled;
+      return activated;
+    }
     auditRotation(
       rotationId,
-      [
-        failed ? 'launch_failed' : 'launch_outcome_uncertain',
-        activated.reason,
-        raw.error ?? 'ok',
-      ],
-      failed
-        ? `Successor launch failed definitively (${raw.error ?? 'ok'}); old generation stays fenced: ${activated.reason}`
-        : `Successor launch outcome uncertain (${raw.error ?? 'ok'}); workspace fenced, no relaunch: ${activated.reason}`,
+      ['launch_outcome_uncertain', activated.reason, raw.error ?? 'ok'],
+      `Successor launch outcome uncertain (${raw.error ?? 'ok'}); workspace fenced, no relaunch: ${activated.reason}`,
       true,
     );
     return activated;
@@ -5373,6 +5507,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       }
       return res;
     },
+    readSessionMetadataForSessionId,
     getAvailableModels: () => ({ ...availableModelsCache }),
     getDiscoveredProjects: () => buildDiscoveredProjects(),
     getRunObjective: (runId) => orchBridge.getRunObjective(runId),

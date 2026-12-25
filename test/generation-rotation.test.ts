@@ -1493,6 +1493,30 @@ describe('Option B Cooperative Auto-Rotation & Store v2 retiredSessionIds', () =
     });
     assert.equal(fenced.ok, true);
     assert.equal(fenced.record?.phase, 'old_fenced');
+    // Reversible pre-commit fence: oldRunId / oldSessionId are fenced via the active rotation,
+    // NOT permanently retired until activateNewGeneration confirms verification and enters new_active.
+    assert.equal(engine.isRunRetired('run_gen1'), false);
+    assert.equal(engine.isSessionRetired('sess_coord_1'), false);
+    assert.equal(engine.checkDispatchFence({ runId: 'run_gen1' })?.fenced, true);
+    assert.equal(engine.checkDispatchFence({ sessionId: 'sess_coord_1' })?.fenced, true);
+    assert.equal(engine.checkDispatchFence({ terminalId: 'sess_coord_1' })?.fenced, true);
+
+    const activated = engine.activateNewGeneration({
+      rotationId: 'rot_coop_ok',
+      generation: 1,
+      launchOperationId: 'op_coop_ok',
+      safetyGate: allowedSafetyGate(),
+      launchResult: {
+        kind: 'launched',
+        newRunId: 'run_gen2',
+        newSessionId: 'sess_coord_2',
+        newHandle: null,
+      },
+      verifiedLaunchReceipt: true,
+      now: 1_500,
+    });
+    assert.equal(activated.ok, true);
+    assert.equal(activated.record?.phase, 'new_active');
     assert.equal(engine.isRunRetired('run_gen1'), true);
     assert.equal(engine.isSessionRetired('sess_coord_1'), true);
 
@@ -1648,6 +1672,173 @@ describe('Option B Cooperative Auto-Rotation & Store v2 retiredSessionIds', () =
       assert.equal(bad.state.config.dryRun, true);
       assert.equal(bad.state.config.autoResume, false);
     }
+  });
+});
+
+describe('Task R1: Reversible pre-commit fence & safe rollback continuity', () => {
+  const prepareAtOldFenced = (engine: GenerationRotationEngine, rotationId: string, opId: string) => {
+    engine.registerCoordinatorBinding(makeBinding({ surface: 'chat', coordinatorHandle: null }));
+    engine.requestRotation({
+      rotationId,
+      projectId: 'proj-alpha',
+      worktreeId: 'repo::/wt/alpha',
+      role: 'coordinator',
+      oldRunId: 'run_gen1',
+      oldSessionId: 'sess_coord_1',
+      oldHandle: null,
+      fromGeneration: 1,
+      launchOperationId: opId,
+      fenceRequestId: `fence_${rotationId}`,
+      safetyGate: allowedSafetyGate(),
+      now: 1_000,
+    });
+    engine.startDrain({ rotationId, generation: 1, safetyGate: allowedSafetyGate(), now: 1_100 });
+    engine.evaluateDrain({
+      rotationId,
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      workerListResult: { ok: true, items: [] },
+      sessionListResult: { ok: true, items: [] },
+      taskListResult: { ok: true, items: [] },
+      gateListResult: { ok: true, items: [] },
+      now: 1_200,
+    });
+    engine.prepareCandidate({
+      rotationId,
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      candidate: makeCandidate({ surface: 'chat', safeRetirementFenceCapability: 'cooperative_now_fence' }),
+      now: 1_300,
+    });
+    const fenced = engine.fenceOldGeneration({
+      rotationId,
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      fenceVerified: true,
+      oldSessionState: 'done',
+      now: 1_400,
+    });
+    assert.equal(fenced.ok, true);
+    assert.equal(engine.isRunRetired('run_gen1'), false);
+    assert.equal(engine.isSessionRetired('sess_coord_1'), false);
+    assert.equal(engine.checkDispatchFence({ runId: 'run_gen1' })?.fenced, true);
+  };
+
+  it('rolls back post-launch verification failure safely while keeping newSessionId permanently fenced', () => {
+    const engine = new GenerationRotationEngine();
+    prepareAtOldFenced(engine, 'rot_rb_plv', 'op_rb_plv');
+
+    const activated = engine.activateNewGeneration({
+      rotationId: 'rot_rb_plv',
+      generation: 1,
+      launchOperationId: 'op_rb_plv',
+      safetyGate: allowedSafetyGate(),
+      launchResult: { kind: 'launched', newRunId: 'run_gen2', newSessionId: 'sess_bad_2', newHandle: 'term_bad_2' },
+      postLaunchVerification: {
+        ok: false,
+        mismatches: [],
+        missingRequiredFields: ['missing_model', 'missing_effort_or_unverified'],
+        verificationLevel: 'unverified',
+        checkedFields: ['sessionId', 'worktreeId', 'harness', 'provider', 'model', 'effort'],
+      },
+      now: 1_500,
+    });
+    assert.equal(activated.ok, false);
+    assert.equal(activated.reason, 'post_launch_settings_unverified');
+    assert.equal(engine.isRunRetired('run_gen1'), false);
+    assert.equal(engine.isSessionRetired('sess_coord_1'), false);
+
+    // Refused when new session is NOT confirmed inactive!
+    const refused = engine.rollbackFailedLaunchToOldCoordinator({
+      rotationId: 'rot_rb_plv',
+      generation: 1,
+      reason: 'post_launch_settings_unverified',
+      newSessionConfirmedInactive: false,
+      now: 1_550,
+    });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.reason, 'new_session_not_confirmed_inactive');
+    assert.equal(refused.record?.phase, 'blocked');
+    assert.equal(refused.record?.holdBothGenerations, true);
+
+    // Accepted when new session IS confirmed inactive: old coordinator restored, new stays fenced!
+    const rolled = engine.rollbackFailedLaunchToOldCoordinator({
+      rotationId: 'rot_rb_plv',
+      generation: 1,
+      reason: 'post_launch_settings_unverified',
+      newSessionConfirmedInactive: true,
+      now: 1_600,
+    });
+    assert.equal(rolled.ok, true);
+    assert.equal(rolled.record?.phase, 'rolled_back');
+    assert.equal(rolled.record?.holdBothGenerations, false);
+    assert.equal(rolled.record?.oldGenerationFenced, false);
+    assert.equal(rolled.record?.rollbackReason, 'post_launch_settings_unverified');
+    assert.equal(engine.getCoordinatorBinding('proj-alpha', 'run_gen1')?.status, 'active');
+    assert.equal(engine.checkDispatchFence({ runId: 'run_gen1' }), null);
+    assert.equal(engine.checkDispatchFence({ sessionId: 'sess_coord_1' }), null);
+    assert.deepEqual(engine.checkDispatchFence({ sessionId: 'sess_bad_2' }), {
+      fenced: true,
+      reason: 'post_launch_settings_blocked',
+    });
+
+    // Export -> hydrate preserves fencedMismatchedSessionIds and keeps old unfenced.
+    const restored = new GenerationRotationEngine(engine.exportState());
+    assert.equal(restored.checkDispatchFence({ runId: 'run_gen1' }), null);
+    assert.deepEqual(restored.checkDispatchFence({ sessionId: 'sess_bad_2' }), {
+      fenced: true,
+      reason: 'post_launch_settings_blocked',
+    });
+  });
+
+  it('refuses rollback on uncertain launch and supports rollback on definitive launch failure', () => {
+    const engUnc = new GenerationRotationEngine();
+    prepareAtOldFenced(engUnc, 'rot_rb_unc', 'op_rb_unc');
+    engUnc.markLaunchPending('rot_rb_unc', 'op_rb_unc', 1_450);
+    engUnc.activateNewGeneration({
+      rotationId: 'rot_rb_unc',
+      generation: 1,
+      launchOperationId: 'op_rb_unc',
+      safetyGate: allowedSafetyGate(),
+      launchResult: { kind: 'uncertain', error: 'timeout' },
+      now: 1_500,
+    });
+    const refusedUnc = engUnc.rollbackFailedLaunchToOldCoordinator({
+      rotationId: 'rot_rb_unc',
+      generation: 1,
+      reason: 'attempt_rollback',
+      newSessionConfirmedInactive: true,
+      now: 1_600,
+    });
+    assert.equal(refusedUnc.ok, false);
+    assert.equal(refusedUnc.reason, 'launch_outcome_uncertain_fenced');
+    assert.equal(refusedUnc.record?.holdBothGenerations, true);
+    assert.equal(engUnc.checkDispatchFence({ runId: 'run_gen1' })?.fenced, true);
+
+    const engFail = new GenerationRotationEngine();
+    prepareAtOldFenced(engFail, 'rot_rb_fail', 'op_rb_fail');
+    engFail.markLaunchPending('rot_rb_fail', 'op_rb_fail', 1_450);
+    const failedAct = engFail.activateNewGeneration({
+      rotationId: 'rot_rb_fail',
+      generation: 1,
+      launchOperationId: 'op_rb_fail',
+      safetyGate: allowedSafetyGate(),
+      launchResult: { kind: 'failed', error: 'spawn_enoent' },
+      now: 1_500,
+    });
+    assert.equal(failedAct.record?.launchOutcomeUncertain, false);
+    const rolledFail = engFail.rollbackFailedLaunchToOldCoordinator({
+      rotationId: 'rot_rb_fail',
+      generation: 1,
+      reason: 'candidate_launch_failed:spawn_enoent',
+      newSessionConfirmedInactive: true,
+      now: 1_600,
+    });
+    assert.equal(rolledFail.ok, true);
+    assert.equal(rolledFail.record?.phase, 'rolled_back');
+    assert.equal(rolledFail.record?.holdBothGenerations, false);
+    assert.equal(engFail.getCoordinatorBinding('proj-alpha', 'run_gen1')?.status, 'active');
+    assert.equal(engFail.checkDispatchFence({ runId: 'run_gen1' }), null);
   });
 });
 
@@ -2337,5 +2528,172 @@ if (args[0] === 'agent' && args[1] === 'show') {
       assert.equal(bad.state.config.dryRun, true);
       assert.equal(bad.state.config.autoResume, false);
     }
+  });
+});
+
+describe('Task R1: Reversible pre-commit fence & safe rollback continuity', () => {
+  const prepareAtOldFenced = (engine: GenerationRotationEngine, rotationId: string, opId: string) => {
+    engine.registerCoordinatorBinding(makeBinding({ surface: 'chat', coordinatorHandle: null }));
+    engine.requestRotation({
+      rotationId,
+      projectId: 'proj-alpha',
+      worktreeId: 'repo::/wt/alpha',
+      role: 'coordinator',
+      oldRunId: 'run_gen1',
+      oldSessionId: 'sess_coord_1',
+      oldHandle: null,
+      fromGeneration: 1,
+      launchOperationId: opId,
+      fenceRequestId: `fence_${rotationId}`,
+      safetyGate: allowedSafetyGate(),
+      now: 1_000,
+    });
+    engine.startDrain({ rotationId, generation: 1, safetyGate: allowedSafetyGate(), now: 1_100 });
+    engine.evaluateDrain({
+      rotationId,
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      workerListResult: { ok: true, items: [] },
+      sessionListResult: { ok: true, items: [] },
+      taskListResult: { ok: true, items: [] },
+      gateListResult: { ok: true, items: [] },
+      now: 1_200,
+    });
+    engine.prepareCandidate({
+      rotationId,
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      candidate: makeCandidate({ surface: 'chat', safeRetirementFenceCapability: 'cooperative_now_fence' }),
+      now: 1_300,
+    });
+    const fenced = engine.fenceOldGeneration({
+      rotationId,
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      fenceVerified: true,
+      oldSessionState: 'done',
+      now: 1_400,
+    });
+    assert.equal(fenced.ok, true);
+    assert.equal(engine.isRunRetired('run_gen1'), false);
+    assert.equal(engine.isSessionRetired('sess_coord_1'), false);
+    assert.equal(engine.checkDispatchFence({ runId: 'run_gen1' })?.fenced, true);
+  };
+
+  it('rolls back post-launch verification failure safely while keeping newSessionId permanently fenced', () => {
+    const engine = new GenerationRotationEngine();
+    prepareAtOldFenced(engine, 'rot_rb_plv', 'op_rb_plv');
+
+    const activated = engine.activateNewGeneration({
+      rotationId: 'rot_rb_plv',
+      generation: 1,
+      launchOperationId: 'op_rb_plv',
+      safetyGate: allowedSafetyGate(),
+      launchResult: { kind: 'launched', newRunId: 'run_gen2', newSessionId: 'sess_bad_2', newHandle: 'term_bad_2' },
+      postLaunchVerification: {
+        ok: false,
+        mismatches: [],
+        missingRequiredFields: ['missing_model', 'missing_effort_or_unverified'],
+        verificationLevel: 'unverified',
+        checkedFields: ['sessionId', 'worktreeId', 'harness', 'provider', 'model', 'effort'],
+      },
+      now: 1_500,
+    });
+    assert.equal(activated.ok, false);
+    assert.equal(activated.reason, 'post_launch_settings_unverified');
+    assert.equal(engine.isRunRetired('run_gen1'), false);
+    assert.equal(engine.isSessionRetired('sess_coord_1'), false);
+
+    // Refused when new session is NOT confirmed inactive!
+    const refused = engine.rollbackFailedLaunchToOldCoordinator({
+      rotationId: 'rot_rb_plv',
+      generation: 1,
+      reason: 'post_launch_settings_unverified',
+      newSessionConfirmedInactive: false,
+      now: 1_550,
+    });
+    assert.equal(refused.ok, false);
+    assert.equal(refused.reason, 'new_session_not_confirmed_inactive');
+    assert.equal(refused.record?.phase, 'blocked');
+    assert.equal(refused.record?.holdBothGenerations, true);
+
+    // Accepted when new session IS confirmed inactive: old coordinator restored, new stays fenced!
+    const rolled = engine.rollbackFailedLaunchToOldCoordinator({
+      rotationId: 'rot_rb_plv',
+      generation: 1,
+      reason: 'post_launch_settings_unverified',
+      newSessionConfirmedInactive: true,
+      now: 1_600,
+    });
+    assert.equal(rolled.ok, true);
+    assert.equal(rolled.record?.phase, 'rolled_back');
+    assert.equal(rolled.record?.holdBothGenerations, false);
+    assert.equal(rolled.record?.oldGenerationFenced, false);
+    assert.equal(rolled.record?.rollbackReason, 'post_launch_settings_unverified');
+    assert.equal(engine.getCoordinatorBinding('proj-alpha', 'run_gen1')?.status, 'active');
+    assert.equal(engine.checkDispatchFence({ runId: 'run_gen1' }), null);
+    assert.equal(engine.checkDispatchFence({ sessionId: 'sess_coord_1' }), null);
+    assert.deepEqual(engine.checkDispatchFence({ sessionId: 'sess_bad_2' }), {
+      fenced: true,
+      reason: 'post_launch_settings_blocked',
+    });
+
+    // Export -> hydrate preserves fencedMismatchedSessionIds and keeps old unfenced.
+    const restored = new GenerationRotationEngine(engine.exportState());
+    assert.equal(restored.checkDispatchFence({ runId: 'run_gen1' }), null);
+    assert.deepEqual(restored.checkDispatchFence({ sessionId: 'sess_bad_2' }), {
+      fenced: true,
+      reason: 'post_launch_settings_blocked',
+    });
+  });
+
+  it('refuses rollback on uncertain launch and supports rollback on definitive launch failure', () => {
+    const engUnc = new GenerationRotationEngine();
+    prepareAtOldFenced(engUnc, 'rot_rb_unc', 'op_rb_unc');
+    engUnc.markLaunchPending('rot_rb_unc', 'op_rb_unc', 1_450);
+    engUnc.activateNewGeneration({
+      rotationId: 'rot_rb_unc',
+      generation: 1,
+      launchOperationId: 'op_rb_unc',
+      safetyGate: allowedSafetyGate(),
+      launchResult: { kind: 'uncertain', error: 'timeout' },
+      now: 1_500,
+    });
+    const refusedUnc = engUnc.rollbackFailedLaunchToOldCoordinator({
+      rotationId: 'rot_rb_unc',
+      generation: 1,
+      reason: 'attempt_rollback',
+      newSessionConfirmedInactive: true,
+      now: 1_600,
+    });
+    assert.equal(refusedUnc.ok, false);
+    assert.equal(refusedUnc.reason, 'launch_outcome_uncertain_fenced');
+    assert.equal(refusedUnc.record?.holdBothGenerations, true);
+    assert.equal(engUnc.checkDispatchFence({ runId: 'run_gen1' })?.fenced, true);
+
+    const engFail = new GenerationRotationEngine();
+    prepareAtOldFenced(engFail, 'rot_rb_fail', 'op_rb_fail');
+    engFail.markLaunchPending('rot_rb_fail', 'op_rb_fail', 1_450);
+    const failedAct = engFail.activateNewGeneration({
+      rotationId: 'rot_rb_fail',
+      generation: 1,
+      launchOperationId: 'op_rb_fail',
+      safetyGate: allowedSafetyGate(),
+      launchResult: { kind: 'failed', error: 'spawn_enoent' },
+      now: 1_500,
+    });
+    assert.equal(failedAct.record?.launchOutcomeUncertain, false);
+    const rolledFail = engFail.rollbackFailedLaunchToOldCoordinator({
+      rotationId: 'rot_rb_fail',
+      generation: 1,
+      reason: 'candidate_launch_failed:spawn_enoent',
+      newSessionConfirmedInactive: true,
+      now: 1_600,
+    });
+    assert.equal(rolledFail.ok, true);
+    assert.equal(rolledFail.record?.phase, 'rolled_back');
+    assert.equal(rolledFail.record?.holdBothGenerations, false);
+    assert.equal(engFail.getCoordinatorBinding('proj-alpha', 'run_gen1')?.status, 'active');
+    assert.equal(engFail.checkDispatchFence({ runId: 'run_gen1' }), null);
   });
 });

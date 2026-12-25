@@ -441,6 +441,8 @@ export interface ClaudeParseOptions {
 export interface ClaudeSessionAccumulator {
   readonly sessionId: string | null;
   readonly model: string | null;
+  readonly effort: string | null;
+  readonly routeProvider: string | null;
   readonly cwd: string | null;
   readonly cliVersion: string | null;
   readonly currentContextTokens: number | null;
@@ -463,6 +465,8 @@ export function createClaudeSessionAccumulator(observedAt = 0): ClaudeSessionAcc
   return {
     sessionId: null,
     model: null,
+    effort: null,
+    routeProvider: null,
     cwd: null,
     cliVersion: null,
     currentContextTokens: null,
@@ -546,6 +550,7 @@ function buildClaudeObservation(
       sessionId: acc.sessionId,
       accountFingerprint: options.accountFingerprint ?? options.correlation?.accountFingerprint ?? null,
       model: acc.model,
+      effort: acc.effort,
     }),
   };
 }
@@ -562,6 +567,8 @@ export function parseClaudeJsonlLines(
   const base = priorState ?? createClaudeSessionAccumulator(options.observedAt ?? 0);
   let sessionId = base.sessionId;
   let model = base.model;
+  let effort = base.effort;
+  let routeProvider = base.routeProvider;
   let cwd = base.cwd;
   let cliVersion = base.cliVersion;
   let currentContextTokens = base.currentContextTokens;
@@ -615,6 +622,8 @@ export function parseClaudeJsonlLines(
       if (sessionId !== null && sessionId !== entrySessionId) {
         // Session ID rollover: reset current occupancy & cumulative counters safely.
         sessionId = entrySessionId;
+        effort = null;
+        routeProvider = null;
         currentContextTokens = null;
         lastCacheReadTokens = null;
         lastCacheWriteTokens = null;
@@ -646,7 +655,20 @@ export function parseClaudeJsonlLines(
       cwd = entryCwd;
     }
 
+    const entryEffort = toNonEmptyStringOrNull(entry['effort']);
+    if (entryEffort !== null) {
+      effort = entryEffort;
+    }
+
     const entryType = toNonEmptyStringOrNull(entry['type']);
+
+    if (entryType === 'api-request-route') {
+      const entryRouteProvider = toNonEmptyStringOrNull(entry['provider']);
+      if (entryRouteProvider !== null) {
+        routeProvider = entryRouteProvider;
+      }
+      continue;
+    }
 
     if (entryType === 'system') {
       const subtype = toNonEmptyStringOrNull(entry['subtype']);
@@ -823,6 +845,8 @@ export function parseClaudeJsonlLines(
   const state: ClaudeSessionAccumulator = {
     sessionId,
     model,
+    effort,
+    routeProvider,
     cwd,
     cliVersion,
     currentContextTokens,
@@ -926,6 +950,7 @@ export interface CodexSessionAccumulator {
   readonly sessionId: string | null;
   readonly model: string | null;
   readonly effort: string | null;
+  readonly modelProvider: string | null;
   readonly cwd: string | null;
   readonly cliVersion: string | null;
   readonly currentContextTokens: number | null;
@@ -950,6 +975,7 @@ export function createCodexSessionAccumulator(observedAt = 0): CodexSessionAccum
     sessionId: null,
     model: null,
     effort: null,
+    modelProvider: null,
     cwd: null,
     cliVersion: null,
     currentContextTokens: null,
@@ -1054,6 +1080,7 @@ export function parseCodexJsonlLines(
   let sessionId = base.sessionId;
   let model = base.model;
   let effort = base.effort;
+  let modelProvider = base.modelProvider;
   let cwd = base.cwd;
   let cliVersion = base.cliVersion;
   let currentContextTokens = base.currentContextTokens;
@@ -1125,6 +1152,8 @@ export function parseCodexJsonlLines(
       }
       const metaVersion = toNonEmptyStringOrNull(payload['cli_version'] ?? payload['version']);
       if (metaVersion !== null) cliVersion = metaVersion;
+      const metaProvider = toNonEmptyStringOrNull(payload['model_provider']);
+      if (metaProvider !== null) modelProvider = metaProvider;
       const metaCwd = toNonEmptyStringOrNull(payload['cwd']);
       if (metaCwd !== null) {
         if (cwd !== null && cwd !== metaCwd) invalidationSet.add('cwd_changed');
@@ -1151,6 +1180,29 @@ export function parseCodexJsonlLines(
 
     if (entryType === 'event_msg') {
       const payloadType = toNonEmptyStringOrNull(payload['type']);
+
+      if (payloadType === 'thread_settings_applied') {
+        const ts = isRecord(payload['thread_settings']) ? payload['thread_settings'] : null;
+        if (ts) {
+          const tsModel = toNonEmptyStringOrNull(ts['model']);
+          if (tsModel !== null) {
+            if (model !== null && model !== tsModel) invalidationSet.add('model_changed');
+            model = tsModel;
+          }
+          const tsEffort = toNonEmptyStringOrNull(ts['reasoning_effort'] ?? ts['effort']);
+          if (tsEffort !== null) effort = tsEffort;
+          const tsProvider = toNonEmptyStringOrNull(
+            ts['model_provider_id'] ?? ts['model_provider'],
+          );
+          if (tsProvider !== null) modelProvider = tsProvider;
+          const tsCwd = toNonEmptyStringOrNull(ts['cwd']);
+          if (tsCwd !== null) {
+            if (cwd !== null && cwd !== tsCwd) invalidationSet.add('cwd_changed');
+            cwd = tsCwd;
+          }
+        }
+        continue;
+      }
 
       if (payloadType === 'context_compacted') {
         if (
@@ -1302,6 +1354,7 @@ export function parseCodexJsonlLines(
     sessionId,
     model,
     effort,
+    modelProvider,
     cwd,
     cliVersion,
     currentContextTokens,
@@ -1500,4 +1553,251 @@ export function listAntigravitySessionContexts(
     }
   }
   return results;
+}
+
+// ============================================================================
+// Targeted Single-Session Runtime Metadata Lookup (Zero-Inference)
+// ============================================================================
+
+export interface SessionMetadataLookupParams {
+  readonly harness: string;
+  readonly worktreePath: string | null;
+  readonly sessionId: string;
+  readonly claudeProjectsDir?: string;
+  readonly codexSessionsDir?: string;
+  readonly antigravitySessionsDir?: string;
+}
+
+export interface SessionMetadataLookupResult {
+  readonly found: boolean;
+  readonly model: string | null;
+  readonly effort: string | null;
+  readonly providerHint: string | null;
+  readonly accountFingerprint: string | null;
+  readonly source: 'runtime_telemetry' | 'none';
+}
+
+const EMPTY_SESSION_METADATA: SessionMetadataLookupResult = {
+  found: false,
+  model: null,
+  effort: null,
+  providerHint: null,
+  accountFingerprint: null,
+  source: 'none',
+};
+
+const MAX_CODEX_SCAN_DEPTH = 4;
+const MAX_CODEX_SCAN_FILES = 200;
+const MAX_CODEX_HEAD_BYTES = 16 * 1024;
+
+function isSafeLookupSessionId(sessionId: string): boolean {
+  const trimmed = sessionId.trim();
+  return (
+    trimmed.length > 0 &&
+    !trimmed.includes('/') &&
+    !trimmed.includes('\\') &&
+    !trimmed.includes('..') &&
+    !trimmed.includes('\0')
+  );
+}
+
+function encodeClaudeProjectDir(workspacePath: string): string {
+  return workspacePath.replace(/[^a-zA-Z0-9]/g, '-');
+}
+
+function sha256Prefix16(value: string): string {
+  return createHash('sha256').update(value).digest('hex').slice(0, 16);
+}
+
+function readCodexSessionMetaHead(filePath: string): {
+  readonly sessionId: string | null;
+  readonly modelProvider: string | null;
+} {
+  let fd: number | null = null;
+  try {
+    fd = openSync(filePath, 'r');
+    const buf = Buffer.allocUnsafe(MAX_CODEX_HEAD_BYTES);
+    const bytesRead = readSync(fd, buf, 0, MAX_CODEX_HEAD_BYTES, 0);
+    if (bytesRead <= 0) return { sessionId: null, modelProvider: null };
+    const text = buf.subarray(0, bytesRead).toString('utf8');
+    const lines = text.split('\n');
+    for (const line of lines.slice(0, 5)) {
+      const trimmed = line.trim();
+      if (!trimmed) continue;
+      let parsed: unknown;
+      try {
+        parsed = JSON.parse(trimmed);
+      } catch {
+        continue;
+      }
+      if (!isRecord(parsed)) continue;
+      if (parsed['type'] !== 'session_meta') continue;
+      const payload = isRecord(parsed['payload']) ? parsed['payload'] : null;
+      if (!payload) continue;
+      return {
+        sessionId: toNonEmptyStringOrNull(payload['id']),
+        modelProvider: toNonEmptyStringOrNull(payload['model_provider']),
+      };
+    }
+  } catch {
+    // Ignore unreadable head
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
+  return { sessionId: null, modelProvider: null };
+}
+
+function findNewestMatchingCodexSessionFile(
+  codexRoot: string,
+  targetSessionId: string,
+): { readonly path: string; readonly headModelProvider: string | null } | null {
+  if (!existsSync(codexRoot)) return null;
+
+  let inspectedFiles = 0;
+  let bestPath: string | null = null;
+  let bestMtimeMs = -Infinity;
+  let bestHeadModelProvider: string | null = null;
+
+  const visitDir = (dirPath: string, depth: number): void => {
+    if (depth > MAX_CODEX_SCAN_DEPTH || inspectedFiles >= MAX_CODEX_SCAN_FILES) return;
+    let names: string[];
+    try {
+      names = readdirSync(dirPath).sort().reverse();
+    } catch {
+      return;
+    }
+
+    const subdirs: string[] = [];
+    for (const name of names) {
+      if (inspectedFiles >= MAX_CODEX_SCAN_FILES) break;
+      if (name.startsWith('.')) continue;
+      const fullPath = join(dirPath, name);
+      let stat: ReturnType<typeof statSync>;
+      try {
+        stat = statSync(fullPath);
+      } catch {
+        continue;
+      }
+      if (stat.isDirectory()) {
+        if (depth < MAX_CODEX_SCAN_DEPTH) subdirs.push(fullPath);
+        continue;
+      }
+      if (!stat.isFile() || !name.endsWith('.jsonl')) continue;
+      inspectedFiles += 1;
+
+      const nameMatches = name.includes(targetSessionId);
+      const head = readCodexSessionMetaHead(fullPath);
+      const metaIdMatches = head.sessionId === targetSessionId;
+      if (!metaIdMatches && !(nameMatches && head.sessionId === null)) {
+        continue;
+      }
+
+      if (bestPath === null || stat.mtimeMs > bestMtimeMs) {
+        bestPath = fullPath;
+        bestMtimeMs = stat.mtimeMs;
+        bestHeadModelProvider = head.modelProvider;
+      }
+    }
+
+    for (const sub of subdirs) {
+      if (inspectedFiles >= MAX_CODEX_SCAN_FILES) break;
+      visitDir(sub, depth + 1);
+    }
+  };
+
+  visitDir(codexRoot, 0);
+  return bestPath !== null ? { path: bestPath, headModelProvider: bestHeadModelProvider } : null;
+}
+
+/**
+ * Bounded, zero-inference metadata lookup for a single sessionId from sanctioned harness
+ * telemetry files. Never scans unrelated workspaces, never fabricates missing fields, never throws.
+ */
+export function readSessionMetadataForSessionId(
+  params: SessionMetadataLookupParams,
+): SessionMetadataLookupResult {
+  const sessionId = typeof params.sessionId === 'string' ? params.sessionId.trim() : '';
+  const harness = typeof params.harness === 'string' ? params.harness.trim().toLowerCase() : '';
+  if (!harness || !isSafeLookupSessionId(sessionId)) {
+    return EMPTY_SESSION_METADATA;
+  }
+
+  try {
+    if (harness === 'claude') {
+      const worktreePath =
+        typeof params.worktreePath === 'string' ? params.worktreePath.trim() : '';
+      if (!worktreePath) return EMPTY_SESSION_METADATA;
+      const claudeRoot = params.claudeProjectsDir ?? join(homedir(), '.claude', 'projects');
+      const filePath = join(claudeRoot, encodeClaudeProjectDir(worktreePath), `${sessionId}.jsonl`);
+      if (!existsSync(filePath)) return EMPTY_SESSION_METADATA;
+      const res = readClaudeSessionContext(filePath, { provider: 'unknown' });
+      const model = res.state.model;
+      const effort = res.state.effort;
+      const providerHint = res.state.routeProvider;
+      const hasAny = model !== null || effort !== null || providerHint !== null;
+      return {
+        found: true,
+        model,
+        effort,
+        providerHint,
+        accountFingerprint: null,
+        source: hasAny ? 'runtime_telemetry' : 'none',
+      };
+    }
+
+    if (harness === 'codex') {
+      const codexRoot = params.codexSessionsDir ?? join(homedir(), '.codex', 'sessions');
+      const matched = findNewestMatchingCodexSessionFile(codexRoot, sessionId);
+      if (!matched) return EMPTY_SESSION_METADATA;
+      const res = readCodexSessionContext(matched.path, {});
+      const model = res.state.model;
+      const effort = res.state.effort;
+      const providerHint = res.state.modelProvider ?? matched.headModelProvider;
+      const hasAny = model !== null || effort !== null || providerHint !== null;
+      return {
+        found: true,
+        model,
+        effort,
+        providerHint,
+        accountFingerprint: null,
+        source: hasAny ? 'runtime_telemetry' : 'none',
+      };
+    }
+
+    if (harness === 'antigravity') {
+      const agyRoot = params.antigravitySessionsDir ?? getDefaultAntigravitySessionsDir();
+      const filePath = join(agyRoot, `${sha256Prefix16(sessionId)}.json`);
+      if (!existsSync(filePath)) return EMPTY_SESSION_METADATA;
+      const content = readFileSync(filePath, 'utf8');
+      const parsed: unknown = JSON.parse(content);
+      if (!isRecord(parsed)) return EMPTY_SESSION_METADATA;
+      const model = toNonEmptyStringOrNull(parsed['model']);
+      const effort = toNonEmptyStringOrNull(parsed['effort']);
+      const providerHint = toNonEmptyStringOrNull(parsed['provider']);
+      const accountFingerprint = toNonEmptyStringOrNull(parsed['accountFingerprint']);
+      const hasAny =
+        model !== null ||
+        effort !== null ||
+        providerHint !== null ||
+        accountFingerprint !== null;
+      return {
+        found: true,
+        model,
+        effort,
+        providerHint,
+        accountFingerprint,
+        source: hasAny ? 'runtime_telemetry' : 'none',
+      };
+    }
+  } catch {
+    return EMPTY_SESSION_METADATA;
+  }
+
+  return EMPTY_SESSION_METADATA;
 }
