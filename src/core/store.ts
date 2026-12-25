@@ -2,6 +2,7 @@ import type { AuditEntry } from './audit.ts';
 import type { SemanticClassifierConfig } from '../adapters/context/semantic-classifier.ts';
 import type { TrackedOrchestrationWorker } from '../adapters/execution/orchestration.ts';
 import type { TrackedStandaloneChat } from './standalone-chat.ts';
+import type { HandoffState } from './handoff-guard.ts';
 import {
   createDefaultHealthMonitorState,
   type PersistedHealthMonitorState,
@@ -121,6 +122,8 @@ export interface PersistedGuardState {
   readonly activeRotations?: Record<string, GenerationRotationRecord>;
   /** Non-secret project migration state records (REQ-03). */
   readonly projectMigrations?: Record<string, PersistedProjectMigrationRecord>;
+  /** Persistent per-project structured handoff states for deterministic continuity. */
+  readonly projectHandoffStates?: Record<string, HandoffState>;
   /** Permanently retired Run IDs that remain fenced after rotation commit. */
   readonly retiredRunIds?: readonly string[];
   /** Permanently retired old coordinator session IDs (anti-dual-execution fence; backward compatible). */
@@ -203,6 +206,7 @@ export function createDefaultPersistedState(): PersistedGuardState {
     coordinatorGenerations: {},
     activeRotations: {},
     projectMigrations: {},
+    projectHandoffStates: {},
     retiredRunIds: [],
     retiredSessionIds: [],
   };
@@ -240,7 +244,10 @@ function isValidSemanticClassifierConfig(value: unknown): value is SemanticClass
   ) {
     return false;
   }
-  if (typeof policy['effort'] !== 'string' || !VALID_CLASSIFIER_EFFORTS.has(policy['effort'])) {
+  if (
+    policy['effort'] !== null &&
+    (typeof policy['effort'] !== 'string' || !VALID_CLASSIFIER_EFFORTS.has(policy['effort']))
+  ) {
     return false;
   }
   if (value['approvedProviders'] !== undefined) {
@@ -445,6 +452,86 @@ function isValidProjectMigrationRecord(value: unknown): boolean {
   );
 }
 
+function isValidHandoffState(value: unknown): value is HandoffState {
+  if (!isPlainObject(value)) return false;
+  if (typeof value['goal'] !== 'string') return false;
+  if (typeof value['currentPosition'] !== 'string') return false;
+  if (typeof value['uncommittedState'] !== 'string') return false;
+  if (typeof value['resumeInstructions'] !== 'string') return false;
+  const requiredObjectArrays = [
+    'completedItems',
+    'inProgressItems',
+    'todoItems',
+    'nextPriorityTasks',
+    'decisionsWithRationale',
+    'changedFilesAndRefs',
+  ] as const;
+  for (const field of requiredObjectArrays) {
+    const arr = value[field];
+    if (!Array.isArray(arr) || !arr.every((item) => isPlainObject(item))) {
+      return false;
+    }
+  }
+  const requiredStringArrays = [
+    'dependenciesAndBlockers',
+    'userConstraintsAndProhibitions',
+  ] as const;
+  for (const field of requiredStringArrays) {
+    const arr = value[field];
+    if (!Array.isArray(arr) || !arr.every((item) => typeof item === 'string')) {
+      return false;
+    }
+  }
+  if (value['verificationStatus'] !== undefined) {
+    const vs = value['verificationStatus'];
+    if (
+      !isPlainObject(vs) ||
+      !Array.isArray(vs['passedTests']) ||
+      !vs['passedTests'].every((item) => typeof item === 'string') ||
+      !Array.isArray(vs['remainingChecks']) ||
+      !vs['remainingChecks'].every((item) => typeof item === 'string')
+    ) {
+      return false;
+    }
+  }
+  if (value['archivePath'] !== undefined && typeof value['archivePath'] !== 'string') {
+    return false;
+  }
+  if (
+    value['ingestedDispatchIds'] !== undefined &&
+    (!Array.isArray(value['ingestedDispatchIds']) ||
+      !value['ingestedDispatchIds'].every((item) => typeof item === 'string'))
+  ) {
+    return false;
+  }
+  if (
+    value['ingestedTaskIds'] !== undefined &&
+    (!Array.isArray(value['ingestedTaskIds']) ||
+      !value['ingestedTaskIds'].every((item) => typeof item === 'string'))
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function hydrateProjectHandoffStates(raw: unknown): Record<string, HandoffState> {
+  const out: Record<string, HandoffState> = {};
+  if (!isRecord(raw)) return out;
+  for (const [key, value] of Object.entries(raw)) {
+    if (!isValidHandoffState(value)) continue;
+    out[key] = {
+      ...value,
+      verificationStatus: isPlainObject(value.verificationStatus)
+        ? {
+            passedTests: [...value.verificationStatus.passedTests],
+            remainingChecks: [...value.verificationStatus.remainingChecks],
+          }
+        : { passedTests: [], remainingChecks: [] },
+    };
+  }
+  return out;
+}
+
 function validateV2Shape(raw: Record<string, unknown>): boolean {
   if (raw['schemaVersion'] !== 2) return true;
 
@@ -502,6 +589,13 @@ function validateV2Shape(raw: Record<string, unknown>): boolean {
     if (!isPlainObject(raw['projectMigrations'])) return false;
     for (const v of Object.values(raw['projectMigrations'])) {
       if (!isValidProjectMigrationRecord(v)) return false;
+    }
+  }
+
+  if (raw['projectHandoffStates'] !== undefined) {
+    if (!isPlainObject(raw['projectHandoffStates'])) return false;
+    for (const v of Object.values(raw['projectHandoffStates'])) {
+      if (!isValidHandoffState(v)) return false;
     }
   }
 
@@ -639,6 +733,7 @@ export function hydratePersistedState(raw: unknown): PersistedGuardState {
       ? (raw['activeRotations'] as Record<string, GenerationRotationRecord>)
       : {},
     projectMigrations: hydrateProjectMigrations(raw['projectMigrations']),
+    projectHandoffStates: hydrateProjectHandoffStates(raw['projectHandoffStates']),
     retiredRunIds: Array.isArray(raw['retiredRunIds'])
       ? raw['retiredRunIds'].filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
       : [],

@@ -65,12 +65,37 @@ export interface AgentLaunchParams {
   readonly focus?: boolean;
 }
 
+export interface AgentModelDescriptor {
+  readonly id: string;
+  readonly resolvedModel: string | null;
+  readonly label: string;
+  readonly isDefault: boolean;
+  readonly efforts: readonly string[];
+  readonly effortsKnown: boolean;
+}
+
+export interface AgentSessionShowInfo {
+  readonly orcaSessionId: string;
+  readonly agent: string | null;
+  readonly state: string | null;
+  readonly worktreeId: string | null;
+  readonly repo: string | null;
+  readonly workspace: string | null;
+  readonly title: string | null;
+  readonly model: string | null;
+  readonly effort: string | null;
+}
+
 export interface AgentLaunchReceipt {
   readonly kind: string | null;
   readonly orcaSessionId: string | null;
   readonly terminalHandle: string | null;
   readonly operationId: string | null;
   readonly detail: string | null;
+  readonly model?: string | null;
+  readonly effort?: string | null;
+  readonly worktreeId?: string | null;
+  readonly agent?: string | null;
 }
 
 export interface WorkerReleaseReceipt {
@@ -125,6 +150,65 @@ export function extractCoordinatorSessionIdsFromInbox(payload: unknown): readonl
 
 export function extractCoordinatorSessionIdFromInbox(payload: unknown): string | null {
   return extractCoordinatorSessionIdsFromInbox(payload)[0] ?? null;
+}
+
+/**
+ * Parses `orca agent models --environment local --agent <agent> --json` without fabricating models.
+ * Preserves the distinction between `efforts: []` + `effortsKnown: true` (model has no configurable
+ * efforts) and `effortsKnown: false` (backend did not report effort support).
+ */
+export function parseAgentModelsResponse(
+  raw: unknown,
+  agent: string,
+): readonly AgentModelDescriptor[] {
+  if (!isRecord(raw)) return [];
+  const result = isRecord(raw['result']) ? raw['result'] : raw;
+  const reportedAgent = asStringOrNull(result['agent']);
+  const requestedAgent = agent.trim();
+  if (
+    reportedAgent &&
+    requestedAgent &&
+    reportedAgent.toLowerCase() !== requestedAgent.toLowerCase()
+  ) {
+    return [];
+  }
+  const rawModels = Array.isArray(result['models']) ? result['models'] : [];
+  const models: AgentModelDescriptor[] = [];
+
+  for (const item of rawModels) {
+    if (!isRecord(item)) continue;
+    const id = asStringOrNull(item['id']);
+    if (!id) continue;
+
+    const rawEfforts = Array.isArray(item['efforts']) ? item['efforts'] : null;
+    const efforts: string[] = [];
+    if (rawEfforts) {
+      for (const entry of rawEfforts) {
+        if (typeof entry === 'string' && entry.trim()) {
+          efforts.push(entry.trim());
+        } else if (isRecord(entry)) {
+          const value = asStringOrNull(entry['value']);
+          if (value) efforts.push(value);
+        }
+      }
+    }
+
+    const effortsKnown =
+      typeof item['effortsKnown'] === 'boolean'
+        ? item['effortsKnown']
+        : rawEfforts !== null;
+
+    models.push({
+      id,
+      resolvedModel: asStringOrNull(item['resolvedModel']),
+      label: asStringOrNull(item['label']) ?? id,
+      isDefault: item['isDefault'] === true,
+      efforts,
+      effortsKnown,
+    });
+  }
+
+  return models;
 }
 
 /**
@@ -314,13 +398,100 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
     return res.ok ? res.sessions : new Map();
   }
 
+  async listAgentModels(agent: string): Promise<
+    | { readonly ok: true; readonly models: readonly AgentModelDescriptor[] }
+    | { readonly ok: false; readonly error: string }
+  > {
+    const trimmed = agent.trim();
+    if (!trimmed) {
+      return { ok: false, error: 'missing_agent' };
+    }
+    try {
+      const result = await this.runJson([
+        'agent',
+        'models',
+        '--environment',
+        'local',
+        '--agent',
+        trimmed,
+        '--json',
+      ]);
+      if (!Array.isArray(result['models'])) {
+        return { ok: false, error: 'malformed_response_shape' };
+      }
+      return { ok: true, models: parseAgentModelsResponse(result, trimmed) };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'agent_models_failed',
+      };
+    }
+  }
+
+  async showAgentSession(orcaSessionId: string): Promise<
+    | { readonly ok: true; readonly session: AgentSessionShowInfo }
+    | { readonly ok: false; readonly error: string }
+  > {
+    const trimmed = orcaSessionId.trim();
+    if (!trimmed) {
+      return { ok: false, error: 'missing_session_id' };
+    }
+    const idArg = trimmed.startsWith('orca_session_id:')
+      ? trimmed
+      : `orca_session_id:${trimmed}`;
+    const rawId = trimmed.startsWith('orca_session_id:')
+      ? trimmed.slice('orca_session_id:'.length).trim()
+      : trimmed;
+    try {
+      const result = await this.runJson([
+        'agent',
+        'show',
+        '--environment',
+        'local',
+        idArg,
+        '--json',
+      ]);
+      const places = Array.isArray(result['places']) ? result['places'] : null;
+      const firstPlace = places && places.length > 0 && isRecord(places[0]) ? places[0] : {};
+      const resolvedId =
+        asStringOrNull(firstPlace['orcaSessionId']) ?? asStringOrNull(result['orcaSessionId']);
+      if (!resolvedId && (!places || places.length === 0)) {
+        return { ok: false, error: 'malformed_response_shape' };
+      }
+      return {
+        ok: true,
+        session: {
+          orcaSessionId: resolvedId ?? rawId,
+          agent: asStringOrNull(firstPlace['agent']) ?? asStringOrNull(result['agent']),
+          state: asStringOrNull(firstPlace['state']) ?? asStringOrNull(result['state']),
+          worktreeId:
+            asStringOrNull(firstPlace['worktreeId']) ?? asStringOrNull(result['worktreeId']),
+          repo: asStringOrNull(firstPlace['repo']) ?? asStringOrNull(result['repo']),
+          workspace:
+            asStringOrNull(firstPlace['workspace']) ?? asStringOrNull(result['workspace']),
+          title: asStringOrNull(firstPlace['title']) ?? asStringOrNull(result['title']),
+          model: asStringOrNull(firstPlace['model']) ?? asStringOrNull(result['model']),
+          effort: asStringOrNull(firstPlace['effort']) ?? asStringOrNull(result['effort']),
+        },
+      };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'agent_show_failed',
+      };
+    }
+  }
+
   async launchFreshAgent(params: AgentLaunchParams): Promise<AgentLaunchReceipt> {
     const args = buildAgentLaunchArgs(params);
     const result = await this.runJson(args);
     const outcome = isRecord(result['outcome']) ? result['outcome'] : {};
     const receipt = isRecord(result['receipt']) ? result['receipt'] : {};
+    const receiptEffective = isRecord(receipt['effective']) ? receipt['effective'] : {};
     const session = isRecord(result['session']) ? result['session'] : {};
     const terminal = isRecord(result['terminal']) ? result['terminal'] : {};
+    const launch = isRecord(result['launch']) ? result['launch'] : {};
+    const launchEffective = isRecord(launch['effective']) ? launch['effective'] : {};
     return {
       kind: asStringOrNull(outcome['kind']) ?? asStringOrNull(result['kind']),
       orcaSessionId:
@@ -335,6 +506,31 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
         asStringOrNull(result['operationId']) ??
         asStringOrNull(receipt['operationId']),
       detail: asStringOrNull(receipt['detail']),
+      model:
+        asStringOrNull(receiptEffective['model']) ??
+        asStringOrNull(launchEffective['model']) ??
+        asStringOrNull(receipt['model']) ??
+        asStringOrNull(session['model']) ??
+        asStringOrNull(outcome['model']) ??
+        asStringOrNull(result['model']),
+      effort:
+        asStringOrNull(receiptEffective['effort']) ??
+        asStringOrNull(launchEffective['effort']) ??
+        asStringOrNull(receipt['effort']) ??
+        asStringOrNull(session['effort']) ??
+        asStringOrNull(outcome['effort']) ??
+        asStringOrNull(result['effort']),
+      worktreeId:
+        asStringOrNull(session['worktreeId']) ??
+        asStringOrNull(outcome['worktreeId']) ??
+        asStringOrNull(receipt['worktreeId']) ??
+        asStringOrNull(terminal['worktreeId']) ??
+        asStringOrNull(result['worktreeId']),
+      agent:
+        asStringOrNull(session['agent']) ??
+        asStringOrNull(outcome['agent']) ??
+        asStringOrNull(receipt['agent']) ??
+        asStringOrNull(result['agent']),
     };
   }
 

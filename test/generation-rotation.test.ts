@@ -11,6 +11,7 @@ import {
   buildTaskListArgs,
   buildWorkerReleaseArgs,
   OrcaOrchestrationCliBridge,
+  parseAgentModelsResponse,
   parseOrchestrationGateList,
   parseOrchestrationTaskList,
 } from '../src/adapters/execution/orchestration-cli.ts';
@@ -25,6 +26,8 @@ import {
   isVerifiedNonWorkingSessionState,
   makeCoordinatorBindingKey,
   SAFETY_GATE_PRECEDENCE,
+  validateCandidateIntegrity,
+  verifyLaunchedSessionSettings,
   type CoordinatorGenerationBinding,
   type RotationCandidateSpec,
   type SharedSafetyGateInput,
@@ -1622,6 +1625,454 @@ describe('Option B Cooperative Auto-Rotation & Store v2 retiredSessionIds', () =
       mem.set(STORAGE_KEYS.state, badPayload);
       const bad = await store.loadWithStatus();
       assert.equal(bad.healthy, false, `Expected corrupt retiredSessionIds rejected: ${JSON.stringify(badPayload)}`);
+      assert.equal(bad.error, 'storage_schema_mismatch_or_corrupt');
+      assert.equal(bad.state.config.dryRun, true);
+      assert.equal(bad.state.config.autoResume, false);
+    }
+  });
+});
+
+describe('G1: Candidate Inheritance Gate, Post-Launch Verification, Dynamic Models/Session CLI & Handoff Store v2', () => {
+  it('enforces strict candidate inheritance gate (explicit model, effort vs unsupported_fixed, non-unknown harness/provider)', () => {
+    const base = makeCandidate();
+    assert.equal(validateCandidateIntegrity(base), null);
+    assert.match(
+      validateCandidateIntegrity({ ...base, harness: 'unknown' }) ?? '',
+      /^missing_harness$/,
+    );
+    assert.match(
+      validateCandidateIntegrity({ ...base, provider: 'unknown' }) ?? '',
+      /^missing_provider$/,
+    );
+    assert.equal(validateCandidateIntegrity({ ...base, model: null }), 'missing_model');
+    assert.equal(validateCandidateIntegrity({ ...base, model: '   ' }), 'missing_model');
+    assert.equal(
+      validateCandidateIntegrity({ ...base, effort: null, effortSupport: 'unknown' }),
+      'missing_effort_or_unverified',
+    );
+    assert.equal(
+      validateCandidateIntegrity({ ...base, effort: null, effortSupport: 'supported' }),
+      'missing_effort_or_unverified',
+    );
+    assert.equal(
+      validateCandidateIntegrity({ ...base, effort: null }),
+      'missing_effort_or_unverified',
+    );
+    assert.equal(
+      validateCandidateIntegrity({ ...base, effort: 'high', effortSupport: 'unsupported_fixed' }),
+      'effort_unsupported_by_model',
+    );
+    // Accepted ONLY when effort is null AND effortSupport is explicitly unsupported_fixed.
+    assert.equal(
+      validateCandidateIntegrity({ ...base, effort: null, effortSupport: 'unsupported_fixed' }),
+      null,
+    );
+
+    // Prepare candidate through engine also fails closed on missing_model & accepts unsupported_fixed.
+    const engine = new GenerationRotationEngine();
+    engine.registerCoordinatorBinding(makeBinding());
+    engine.requestRotation({
+      rotationId: 'rot_gate_fail',
+      projectId: 'proj-alpha',
+      worktreeId: 'repo::/wt/alpha',
+      role: 'coordinator',
+      oldRunId: 'run_gen1',
+      oldSessionId: 'sess_coord_1',
+      oldHandle: 'term_coord_1',
+      fromGeneration: 1,
+      launchOperationId: 'op_gf',
+      fenceRequestId: 'fence_gf',
+      safetyGate: allowedSafetyGate(),
+      now: 100,
+    });
+    engine.startDrain({ rotationId: 'rot_gate_fail', generation: 1, safetyGate: allowedSafetyGate(), now: 110 });
+    engine.evaluateDrain({
+      rotationId: 'rot_gate_fail',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      workerListResult: { ok: true, items: [] },
+      sessionListResult: { ok: true, items: [] },
+      taskListResult: { ok: true, items: [] },
+      gateListResult: { ok: true, items: [] },
+      now: 120,
+    });
+    const rejected = engine.prepareCandidate({
+      rotationId: 'rot_gate_fail',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      candidate: makeCandidate({ model: null }),
+      now: 130,
+    });
+    assert.equal(rejected.ok, false);
+    assert.equal(rejected.record?.phase, 'blocked');
+    assert.equal(rejected.reason, 'candidate_integrity_check_failed:missing_model');
+  });
+
+  it('verifies launched session settings honestly and fails closed on post_launch_settings_mismatch', () => {
+    const candidate = makeCandidate({
+      model: 'claude-sonnet-4',
+      effort: 'high',
+      effortSupport: 'supported',
+      projectName: 'Alpha Project',
+      workspaceName: 'main',
+    });
+
+    const verified = verifyLaunchedSessionSettings(candidate, {
+      sessionId: 'sess_new',
+      worktreeId: 'repo::/wt/alpha',
+      harness: 'claude',
+      model: 'claude-sonnet-4',
+      effort: 'high',
+      effortVerificationStatus: 'verified',
+    });
+    assert.equal(verified.ok, true);
+    assert.deepEqual(verified.mismatches, []);
+    assert.equal(verified.verificationLevel, 'verified');
+
+    // Never falsely claim 'verified' when effort was unobserved for an effort-bearing model.
+    const unobservedEffort = verifyLaunchedSessionSettings(candidate, {
+      sessionId: 'sess_new',
+      worktreeId: 'repo::/wt/alpha',
+      harness: 'claude',
+      model: 'claude-sonnet-4',
+      effort: null,
+      effortVerificationStatus: 'verified',
+    });
+    assert.equal(unobservedEffort.ok, true);
+    assert.equal(unobservedEffort.verificationLevel, 'unverified');
+
+    // Preserve admitted_only honestly.
+    const admittedOnly = verifyLaunchedSessionSettings(candidate, {
+      sessionId: 'sess_new',
+      worktreeId: 'repo::/wt/alpha',
+      harness: 'claude',
+      model: 'claude-sonnet-4',
+      effort: 'high',
+      effortVerificationStatus: 'admitted_only',
+    });
+    assert.equal(admittedOnly.ok, true);
+    assert.equal(admittedOnly.verificationLevel, 'admitted_only');
+
+    // Fixed-effort model passes with effort=null and reports verified.
+    const fixedVerified = verifyLaunchedSessionSettings(
+      makeCandidate({ model: 'fixed-model', effort: null, effortSupport: 'unsupported_fixed' }),
+      {
+        sessionId: 'sess_fixed',
+        worktreeId: 'repo::/wt/alpha',
+        harness: 'claude',
+        model: 'fixed-model',
+        effort: null,
+      },
+    );
+    assert.equal(fixedVerified.ok, true);
+    assert.equal(fixedVerified.verificationLevel, 'verified');
+
+    // Mismatches on sessionId, worktreeId, harness, model, effort all fail closed.
+    const mismatched = verifyLaunchedSessionSettings(candidate, {
+      sessionId: '',
+      worktreeId: 'repo::/wt/wrong',
+      harness: 'codex',
+      model: 'wrong-model',
+      effort: 'low',
+    });
+    assert.equal(mismatched.ok, false);
+    assert.ok(mismatched.mismatches.includes('missing_session_id'));
+    assert.ok(mismatched.mismatches.some((m) => m.startsWith('worktree_mismatch:')));
+    assert.ok(mismatched.mismatches.some((m) => m.startsWith('harness_mismatch:')));
+    assert.ok(mismatched.mismatches.some((m) => m.startsWith('model_mismatch:')));
+    assert.ok(mismatched.mismatches.some((m) => m.startsWith('effort_mismatch:')));
+
+    // activateNewGeneration fails closed on postLaunchVerification.ok === false.
+    const engine = new GenerationRotationEngine();
+    engine.registerCoordinatorBinding(makeBinding());
+    engine.requestRotation({
+      rotationId: 'rot_plv',
+      projectId: 'proj-alpha',
+      worktreeId: 'repo::/wt/alpha',
+      role: 'coordinator',
+      oldRunId: 'run_gen1',
+      oldSessionId: 'sess_coord_1',
+      oldHandle: 'term_coord_1',
+      fromGeneration: 1,
+      launchOperationId: 'op_plv',
+      fenceRequestId: 'fence_plv',
+      safetyGate: allowedSafetyGate(),
+      now: 100,
+    });
+    engine.startDrain({ rotationId: 'rot_plv', generation: 1, safetyGate: allowedSafetyGate(), now: 110 });
+    engine.evaluateDrain({
+      rotationId: 'rot_plv',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      workerListResult: { ok: true, items: [] },
+      sessionListResult: { ok: true, items: [] },
+      taskListResult: { ok: true, items: [] },
+      gateListResult: { ok: true, items: [] },
+      now: 120,
+    });
+    engine.prepareCandidate({
+      rotationId: 'rot_plv',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      candidate,
+      now: 130,
+    });
+    engine.fenceOldGeneration({
+      rotationId: 'rot_plv',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      fenceVerified: true,
+      now: 140,
+    });
+    const blockedAct = engine.activateNewGeneration({
+      rotationId: 'rot_plv',
+      generation: 1,
+      launchOperationId: 'op_plv',
+      safetyGate: allowedSafetyGate(),
+      launchResult: { kind: 'launched', newRunId: 'run_gen2', newSessionId: 'sess_2', newHandle: 'term_2' },
+      postLaunchVerification: mismatched,
+      now: 150,
+    });
+    assert.equal(blockedAct.ok, false);
+    assert.equal(blockedAct.reason, 'post_launch_settings_mismatch');
+    assert.equal(blockedAct.record?.phase, 'blocked');
+    assert.equal(blockedAct.record?.blockReason, 'post_launch_settings_mismatch');
+    assert.equal(blockedAct.record?.holdBothGenerations, true);
+    assert.deepEqual(blockedAct.record?.postLaunchVerification, mismatched);
+
+    // resumeFromSafetyHold MUST NOT clear post_launch_settings_mismatch.
+    const noBypass = engine.resumeFromSafetyHold({
+      rotationId: 'rot_plv',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      now: 160,
+    });
+    assert.equal(noBypass.ok, false);
+    assert.equal(noBypass.reason, 'post_launch_settings_mismatch');
+  });
+
+  it('parses agent models distinguishing effortsKnown true vs false and wraps agent models/show/launch receipt fields', async () => {
+    const parsed = parseAgentModelsResponse(
+      {
+        result: {
+          agent: 'antigravity',
+          models: [
+            {
+              id: 'gemini-helium',
+              resolvedModel: 'gemini-helium-resolved',
+              label: 'Gemini Helium',
+              isDefault: true,
+              efforts: [{ value: 'low', label: 'Low' }, 'high'],
+            },
+            {
+              id: 'fixed-known-model',
+              label: 'Fixed Known',
+              isDefault: false,
+              efforts: [],
+              effortsKnown: true,
+            },
+            {
+              id: 'unknown-effort-model',
+              label: 'Unknown Effort',
+              isDefault: false,
+              efforts: [],
+              effortsKnown: false,
+            },
+          ],
+        },
+      },
+      'antigravity',
+    );
+    assert.equal(parsed.length, 3);
+    assert.deepEqual(parsed[0], {
+      id: 'gemini-helium',
+      resolvedModel: 'gemini-helium-resolved',
+      label: 'Gemini Helium',
+      isDefault: true,
+      efforts: ['low', 'high'],
+      effortsKnown: true,
+    });
+    assert.deepEqual(parsed[1]?.efforts, []);
+    assert.equal(parsed[1]?.effortsKnown, true);
+    assert.deepEqual(parsed[2]?.efforts, []);
+    assert.equal(parsed[2]?.effortsKnown, false);
+
+    // Mismatched agent returns empty array (never cross-contaminates models).
+    assert.deepEqual(
+      parseAgentModelsResponse({ result: { agent: 'codex', models: [{ id: 'gpt-6' }] } }, 'claude'),
+      [],
+    );
+
+    const dir = mkdtempSync(join(tmpdir(), 'usage-guard-g1-cli-'));
+    try {
+      const mockBin = join(dir, 'mock-orca.mjs');
+      writeFileSync(
+        mockBin,
+        `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === 'agent' && args[1] === 'models') {
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    result: {
+      agent: 'claude',
+      models: [
+        { id: 'glm-5.4', resolvedModel: 'glm-5.4', label: 'GLM 5.4', isDefault: true, efforts: [{ value: 'high', label: 'High' }] }
+      ]
+    }
+  }));
+} else if (args[0] === 'agent' && args[1] === 'show') {
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    result: {
+      orcaSessionId: 'sess_123',
+      places: [{
+        orcaSessionId: 'sess_123',
+        agent: 'claude',
+        state: 'idle',
+        worktreeId: 'repo::/wt/main',
+        repo: 'usage-guard',
+        workspace: 'main',
+        title: 'Test Thread',
+        model: 'glm-5.4',
+        effort: 'high'
+      }]
+    }
+  }));
+} else if (args[0] === 'agent' && args[1] === 'launch') {
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    result: {
+      orcaSessionId: 'sess_launched',
+      operationId: 'op_l1',
+      outcome: { kind: 'launched' },
+      receipt: { detail: 'ok', effective: { model: 'glm-5.4', effort: 'high' } },
+      session: { worktreeId: 'repo::/wt/main', agent: 'claude' }
+    }
+  }));
+} else {
+  process.exit(1);
+}
+`,
+      );
+      chmodSync(mockBin, 0o755);
+      const bridge = new OrcaOrchestrationCliBridge({ orcaBin: mockBin, timeoutMs: 5_000 });
+
+      const modelsRes = await bridge.listAgentModels('claude');
+      assert.equal(modelsRes.ok, true);
+      if (modelsRes.ok) {
+        assert.equal(modelsRes.models[0]?.id, 'glm-5.4');
+      }
+
+      const showRes = await bridge.showAgentSession('sess_123');
+      assert.equal(showRes.ok, true);
+      if (showRes.ok) {
+        assert.deepEqual(showRes.session, {
+          orcaSessionId: 'sess_123',
+          agent: 'claude',
+          state: 'idle',
+          worktreeId: 'repo::/wt/main',
+          repo: 'usage-guard',
+          workspace: 'main',
+          title: 'Test Thread',
+          model: 'glm-5.4',
+          effort: 'high',
+        });
+      }
+
+      const launchRes = await bridge.launchFreshAgent({
+        agent: 'claude',
+        worktreeId: 'repo::/wt/main',
+        model: 'glm-5.4',
+        effort: 'high',
+      });
+      assert.equal(launchRes.orcaSessionId, 'sess_launched');
+      assert.equal(launchRes.model, 'glm-5.4');
+      assert.equal(launchRes.effort, 'high');
+      assert.equal(launchRes.worktreeId, 'repo::/wt/main');
+      assert.equal(launchRes.agent, 'claude');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('round-trips projectHandoffStates & nullable classifier effort in v2 store and fails closed on corruption', async () => {
+    const mem = new Map<string, unknown>();
+    const backend: StorageBackend = {
+      async get(key) {
+        return mem.get(key) ?? null;
+      },
+      async set(key, value) {
+        mem.set(key, JSON.parse(JSON.stringify(value)));
+      },
+    };
+    const store = new PersistentGuardStore(backend);
+
+    const validHandoff = {
+      goal: 'Keep continuity',
+      currentPosition: 'In verification',
+      completedItems: [{ id: 'T1', title: 'Done', status: 'completed' as const }],
+      inProgressItems: [],
+      todoItems: [],
+      nextPriorityTasks: [],
+      dependenciesAndBlockers: ['none'],
+      decisionsWithRationale: [{ decision: 'd1', rationale: 'r1' }],
+      userConstraintsAndProhibitions: ['No secrets'],
+      changedFilesAndRefs: [{ title: 'store.ts', path: 'src/core/store.ts' }],
+      verificationStatus: { passedTests: ['typecheck'], remainingChecks: [] },
+      uncommittedState: 'clean',
+      resumeInstructions: 'Continue from T2',
+    };
+
+    const defaults = createDefaultPersistedState();
+    await store.save({
+      ...defaults,
+      config: {
+        ...defaults.config,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {},
+          semanticClassifier: {
+            enabled: false,
+            policy: {
+              harness: 'antigravity',
+              provider: 'google',
+              model: 'gemini-pro-orchestrator-neon',
+              effort: null,
+            },
+          },
+        },
+      },
+      projectHandoffStates: { 'proj-alpha': validHandoff },
+    });
+
+    const loaded = await store.loadWithStatus();
+    assert.equal(loaded.healthy, true);
+    assert.equal(loaded.state.projectHandoffStates?.['proj-alpha']?.goal, 'Keep continuity');
+    assert.equal(loaded.state.config.contextGuard?.semanticClassifier?.policy.effort, null);
+
+    // Corrupt projectHandoffStates & invalid classifier effort MUST fail closed!
+    for (const badPayload of [
+      { schemaVersion: 2, projectHandoffStates: [] },
+      { schemaVersion: 2, projectHandoffStates: { p: null } },
+      { schemaVersion: 2, projectHandoffStates: { p: { ...validHandoff, goal: 123 } } },
+      { schemaVersion: 2, projectHandoffStates: { p: { ...validHandoff, completedItems: 'bad' } } },
+      { schemaVersion: 2, projectHandoffStates: { p: { ...validHandoff, dependenciesAndBlockers: [99] } } },
+      {
+        schemaVersion: 2,
+        config: {
+          contextGuard: {
+            semanticClassifier: {
+              enabled: false,
+              policy: { harness: 'claude', provider: 'zai-glm', model: 'glm-5.3-flash' },
+            },
+          },
+        },
+      },
+    ]) {
+      mem.set(STORAGE_KEYS.state, badPayload);
+      const bad = await store.loadWithStatus();
+      assert.equal(bad.healthy, false, `Expected corrupt payload rejected: ${JSON.stringify(badPayload)}`);
       assert.equal(bad.error, 'storage_schema_mismatch_or_corrupt');
       assert.equal(bad.state.config.dryRun, true);
       assert.equal(bad.state.config.autoResume, false);

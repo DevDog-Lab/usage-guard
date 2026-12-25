@@ -80,6 +80,25 @@ const overrideReasonAtom = atom<string>('');
 // Context Guard form atoms
 const ctxProjectPathAtom = atom<string>('');
 const ctxBudgetDraftAtom = atom<string>('');
+const ctxScEnabledAtom = atom<boolean | null>(null);
+const ctxScHarnessAtom = atom<string | null>(null);
+const ctxScProviderAtom = atom<string | null>(null);
+const ctxScModelAtom = atom<string | null>(null);
+const ctxScEffortAtom = atom<string | null>(null);
+const ctxScMaxCallsAtom = atom<string | null>(null);
+const ctxProjScDraftsAtom = atom<
+  Record<
+    string,
+    {
+      readonly mode: 'inherit' | 'enabled' | 'disabled';
+      readonly harness?: string;
+      readonly provider?: string;
+      readonly model?: string;
+      readonly effort?: string;
+      readonly maxCalls?: string;
+    }
+  >
+>({});
 
 const UI_TEXT = {
   en: {
@@ -285,6 +304,21 @@ const UI_TEXT = {
       fenced: 'Fenced',
       retired: 'Retired',
     },
+    ctxSemanticCard: 'Semantic Document Classification',
+    ctxSemanticEnabled: 'Enable Semantic AI',
+    ctxSemanticModeLabel: 'Semantic AI',
+    ctxSemanticInherit: 'Inherit Global',
+    ctxSemanticOverrideOn: 'Enabled (Override)',
+    ctxSemanticOverrideOff: 'Disabled (Override)',
+    ctxSemanticHarness: 'Harness',
+    ctxSemanticProvider: 'Provider',
+    ctxSemanticModel: 'Model',
+    ctxSemanticCustomModel: 'Custom Model ID',
+    ctxSemanticEffort: 'Effort',
+    ctxSemanticEffortFixed: 'Fixed / Not Supported',
+    ctxSemanticMaxCalls: 'Max AI Calls per Run (1-50)',
+    ctxSemanticSave: 'Save Semantic AI',
+    ctxEffortFixedShort: 'fixed',
   },
   ja: {
     title: 'Usage Guard',
@@ -489,6 +523,21 @@ const UI_TEXT = {
       fenced: '隔離済み',
       retired: '退役済み',
     },
+    ctxSemanticCard: '意味的文書分類（オプトインAI）',
+    ctxSemanticEnabled: '意味分類AIを有効化',
+    ctxSemanticModeLabel: '意味分類AI',
+    ctxSemanticInherit: '全体設定を継承',
+    ctxSemanticOverrideOn: '有効（個別設定）',
+    ctxSemanticOverrideOff: '無効（個別設定）',
+    ctxSemanticHarness: 'ハーネス',
+    ctxSemanticProvider: 'プロバイダー',
+    ctxSemanticModel: 'モデル',
+    ctxSemanticCustomModel: 'カスタムモデルID',
+    ctxSemanticEffort: '推論強度',
+    ctxSemanticEffortFixed: '固定 / 非対応',
+    ctxSemanticMaxCalls: '最大AI呼出数 / 回 (1-50)',
+    ctxSemanticSave: '意味分類設定を保存',
+    ctxEffortFixedShort: '固定',
   },
 } as const;
 
@@ -1810,13 +1859,121 @@ export default function UsageGuardPanel() {
               { value: 'active', label: L.ctxModeActive },
               { value: 'paused', label: L.ctxModePaused },
             ];
+            const harnessOptions = [
+              { value: 'claude', label: 'Claude Code' },
+              { value: 'antigravity', label: 'Antigravity' },
+              { value: 'codex', label: 'Codex' },
+            ];
+            const defaultProviderForHarness = (h: string): string => {
+              if (h === 'antigravity') return 'google';
+              if (h === 'codex') return 'openai';
+              return 'zai-glm';
+            };
+            const availableModels = cg?.availableModels ?? {};
+            const buildModelSelectOptions = (harness: string, currentModel: string) => {
+              const list = availableModels[harness] ?? [];
+              const opts = list.map((m) => ({
+                value: m.id,
+                label: m.label !== m.id ? `${m.label} (${m.id})` : m.id,
+              }));
+              if (currentModel && !opts.some((o) => o.value === currentModel)) {
+                opts.unshift({ value: currentModel, label: currentModel });
+              }
+              if (opts.length === 0) {
+                opts.push({ value: currentModel || 'glm-5.3-flash', label: currentModel || 'glm-5.3-flash' });
+              }
+              return opts;
+            };
+            const findModelDescriptor = (harness: string, modelId: string) => {
+              const list = availableModels[harness] ?? [];
+              const target = modelId.trim().toLowerCase();
+              return (
+                list.find(
+                  (m) =>
+                    m.id.trim().toLowerCase() === target ||
+                    (m.resolvedModel !== null && m.resolvedModel.trim().toLowerCase() === target),
+                ) ?? null
+              );
+            };
+            const resolveEffortUi = (harness: string, modelId: string) => {
+              const desc = findModelDescriptor(harness, modelId);
+              if (desc && desc.effortsKnown && desc.efforts.length === 0) {
+                return { kind: 'fixed' as const, efforts: [] as readonly string[] };
+              }
+              if (desc && desc.efforts.length > 0) {
+                return { kind: 'supported' as const, efforts: desc.efforts };
+              }
+              return { kind: 'unknown' as const, efforts: ['low', 'medium', 'high'] as const };
+            };
+
+            const scGlobalCfg = cgCfg.semanticClassifier;
+            const scEnabled = read(ctxScEnabledAtom) ?? scGlobalCfg?.enabled ?? false;
+            const scHarness = read(ctxScHarnessAtom) ?? scGlobalCfg?.policy.harness ?? 'claude';
+            const scProvider =
+              read(ctxScProviderAtom) ??
+              scGlobalCfg?.policy.provider ??
+              defaultProviderForHarness(scHarness);
+            const scModel =
+              read(ctxScModelAtom) ??
+              scGlobalCfg?.policy.model ??
+              availableModels[scHarness]?.[0]?.id ??
+              'glm-5.3-flash';
+            const scEffortUi = resolveEffortUi(scHarness, scModel);
+            const rawScEffort =
+              read(ctxScEffortAtom) ?? scGlobalCfg?.policy.effort ?? (scEffortUi.efforts[0] ?? 'low');
+            const scEffortValue =
+              scEffortUi.kind === 'fixed'
+                ? null
+                : scEffortUi.efforts.includes(rawScEffort)
+                  ? rawScEffort
+                  : (scEffortUi.efforts[0] ?? 'low');
+            const scMaxCallsDraft =
+              read(ctxScMaxCallsAtom) ?? String(scGlobalCfg?.maxCallsPerRun ?? 5);
+
+            const projScDrafts = read(ctxProjScDraftsAtom);
+            const discoveredByKey = new Map(
+              (cg?.discoveredProjects ?? []).map((p) => [p.projectKey, p]),
+            );
             const migByRoot = new Map((cg?.migrations ?? []).map((m) => [m.projectRoot, m]));
+            const bindingMetaByKey = new Map<
+              string,
+              { projectName: string | null; workspaceName: string | null }
+            >();
+            for (const b of cg?.coordinatorBindings ?? []) {
+              if (b.status === 'retired') continue;
+              if (!bindingMetaByKey.has(b.projectId)) {
+                bindingMetaByKey.set(b.projectId, {
+                  projectName: b.projectName ?? null,
+                  workspaceName: b.workspaceName ?? null,
+                });
+              }
+            }
             const allProjectKeys = Array.from(
               new Set([
+                ...(cg?.discoveredProjects ?? []).map((p) => p.projectKey),
                 ...Object.keys(cgCfg.projectOverrides),
                 ...(cg?.migrations ?? []).map((m) => m.projectRoot),
+                ...(cg?.coordinatorBindings ?? [])
+                  .filter((b) => b.status !== 'retired')
+                  .map((b) => b.projectId),
               ]),
             ).sort();
+            const formatProjectDisplayLabel = (
+              projKey: string,
+              projName?: string | null,
+              wsName?: string | null,
+            ): string => {
+              const disc = discoveredByKey.get(projKey);
+              const meta = bindingMetaByKey.get(projKey);
+              const base =
+                projName?.trim() ||
+                disc?.displayName ||
+                meta?.projectName ||
+                projKey.split('/').filter(Boolean).pop() ||
+                projKey;
+              const ws = wsName?.trim() || disc?.workspaceName || meta?.workspaceName || null;
+              return ws && ws !== base ? `${base} (${ws})` : base;
+            };
             const activeRotByProjectRun = new Map<
               string,
               NonNullable<DashboardSnapshot['contextGuard']>['rotations'][number]
@@ -1873,6 +2030,91 @@ export default function UsageGuardPanel() {
                         {L.ctxSaveBudget}
                       </Button>
                     </Row>
+                  </Stack>
+                </Card>
+
+                <Card title={L.ctxSemanticCard}>
+                  <Stack gap="sm">
+                    <Switch
+                      label={L.ctxSemanticEnabled}
+                      checked={scEnabled}
+                      disabled={busy}
+                      onChange={(checked) => set(ctxScEnabledAtom, checked)}
+                    />
+                    <Select
+                      label={L.ctxSemanticHarness}
+                      value={scHarness}
+                      options={harnessOptions}
+                      onChange={(val) => {
+                        set(ctxScHarnessAtom, val);
+                        set(ctxScProviderAtom, defaultProviderForHarness(val));
+                        const firstModel = availableModels[val]?.[0]?.id ?? '';
+                        if (firstModel) set(ctxScModelAtom, firstModel);
+                      }}
+                    />
+                    <Input
+                      label={L.ctxSemanticProvider}
+                      value={scProvider}
+                      disabled={busy}
+                      onChange={(val) => set(ctxScProviderAtom, val)}
+                    />
+                    <Select
+                      label={L.ctxSemanticModel}
+                      value={scModel}
+                      options={buildModelSelectOptions(scHarness, scModel)}
+                      onChange={(val) => set(ctxScModelAtom, val)}
+                    />
+                    <Input
+                      label={L.ctxSemanticCustomModel}
+                      value={scModel}
+                      disabled={busy}
+                      onChange={(val) => set(ctxScModelAtom, val)}
+                    />
+                    {scEffortUi.kind === 'fixed' ? (
+                      <Row justify="between" align="center" wrap>
+                        <Text size="xs" muted>{L.ctxSemanticEffort}</Text>
+                        <Badge tone="neutral">{L.ctxSemanticEffortFixed}</Badge>
+                      </Row>
+                    ) : (
+                      <Select
+                        label={L.ctxSemanticEffort}
+                        value={scEffortValue ?? 'low'}
+                        options={scEffortUi.efforts.map((e) => ({ value: e, label: e }))}
+                        onChange={(val) => set(ctxScEffortAtom, val)}
+                      />
+                    )}
+                    <Input
+                      label={L.ctxSemanticMaxCalls}
+                      value={scMaxCallsDraft}
+                      disabled={busy}
+                      onChange={(val) => set(ctxScMaxCallsAtom, val)}
+                    />
+                    <Button
+                      size="sm"
+                      variant="outline"
+                      disabled={busy || !scModel.trim() || !scProvider.trim()}
+                      onPress={() => {
+                        const maxCalls = Math.max(
+                          1,
+                          Math.min(50, Math.round(Number(scMaxCallsDraft) || 5)),
+                        );
+                        set(ctxScMaxCallsAtom, String(maxCalls));
+                        void callWorker('context.setConfig', {
+                          semanticClassifier: {
+                            enabled: scEnabled,
+                            policy: {
+                              harness: scHarness,
+                              provider: scProvider.trim(),
+                              model: scModel.trim(),
+                              effort: scEffortUi.kind === 'fixed' ? null : (scEffortValue ?? 'low'),
+                            },
+                            maxCallsPerRun: maxCalls,
+                          },
+                        });
+                      }}
+                    >
+                      {L.ctxSemanticSave}
+                    </Button>
                   </Stack>
                 </Card>
 
@@ -1941,7 +2183,7 @@ export default function UsageGuardPanel() {
                               : status === 'dry_run_ready'
                                 ? 'accent'
                                 : 'neutral';
-                        const labelName = projKey.split('/').filter(Boolean).pop() ?? projKey;
+                        const labelName = formatProjectDisplayLabel(projKey);
                         const projMode = ov?.mode ?? cgCfg.defaultMode;
                         const canApply =
                           Boolean(mig) &&
@@ -1949,6 +2191,61 @@ export default function UsageGuardPanel() {
                           projMode === 'active' &&
                           ov?.approvedMigration === true &&
                           !snap.config.dryRun;
+
+                        const existingProjSc = ov?.semanticClassifier;
+                        const pDraft = projScDrafts[projKey];
+                        const pScMode: 'inherit' | 'enabled' | 'disabled' =
+                          pDraft?.mode ??
+                          (existingProjSc === undefined
+                            ? 'inherit'
+                            : existingProjSc.enabled
+                              ? 'enabled'
+                              : 'disabled');
+                        const pHarness =
+                          pDraft?.harness ?? existingProjSc?.policy.harness ?? scHarness;
+                        const pProvider =
+                          pDraft?.provider ??
+                          existingProjSc?.policy.provider ??
+                          defaultProviderForHarness(pHarness);
+                        const pModel =
+                          pDraft?.model ?? existingProjSc?.policy.model ?? scModel;
+                        const pEffortUi = resolveEffortUi(pHarness, pModel);
+                        const pEffortRaw =
+                          pDraft?.effort ??
+                          existingProjSc?.policy.effort ??
+                          (pEffortUi.efforts[0] ?? 'low');
+                        const pEffortValue =
+                          pEffortUi.kind === 'fixed'
+                            ? null
+                            : pEffortUi.efforts.includes(pEffortRaw)
+                              ? pEffortRaw
+                              : (pEffortUi.efforts[0] ?? 'low');
+                        const pMaxCalls =
+                          pDraft?.maxCalls ?? String(existingProjSc?.maxCallsPerRun ?? 5);
+
+                        const setProjDraft = (
+                          patch: Partial<{
+                            mode: 'inherit' | 'enabled' | 'disabled';
+                            harness: string;
+                            provider: string;
+                            model: string;
+                            effort: string;
+                            maxCalls: string;
+                          }>,
+                        ) => {
+                          set(ctxProjScDraftsAtom, {
+                            ...read(ctxProjScDraftsAtom),
+                            [projKey]: {
+                              mode: pScMode,
+                              harness: pHarness,
+                              provider: pProvider,
+                              model: pModel,
+                              effort: pEffortRaw,
+                              maxCalls: pMaxCalls,
+                              ...patch,
+                            },
+                          });
+                        };
 
                         return (
                           <Box key={projKey} border radius="sm" padding="sm">
@@ -1991,6 +2288,112 @@ export default function UsageGuardPanel() {
                                   })
                                 }
                               />
+                              <Separator />
+                              <Select
+                                label={L.ctxSemanticModeLabel}
+                                value={pScMode}
+                                options={[
+                                  { value: 'inherit', label: L.ctxSemanticInherit },
+                                  { value: 'enabled', label: L.ctxSemanticOverrideOn },
+                                  { value: 'disabled', label: L.ctxSemanticOverrideOff },
+                                ]}
+                                onChange={(val) => {
+                                  const nextMode = val as 'inherit' | 'enabled' | 'disabled';
+                                  setProjDraft({ mode: nextMode });
+                                  if (nextMode === 'inherit') {
+                                    void callWorker('context.setConfig', {
+                                      projectId: projKey,
+                                      semanticClassifier: null,
+                                    });
+                                  } else if (nextMode === 'disabled') {
+                                    void callWorker('context.setConfig', {
+                                      projectId: projKey,
+                                      semanticClassifier: {
+                                        enabled: false,
+                                        policy: {
+                                          harness: pHarness,
+                                          provider: pProvider.trim(),
+                                          model: pModel.trim(),
+                                          effort:
+                                            pEffortUi.kind === 'fixed'
+                                              ? null
+                                              : (pEffortValue ?? 'low'),
+                                        },
+                                        maxCallsPerRun: Math.max(
+                                          1,
+                                          Math.min(50, Math.round(Number(pMaxCalls) || 5)),
+                                        ),
+                                      },
+                                    });
+                                  }
+                                }}
+                              />
+                              {pScMode === 'enabled' ? (
+                                <Stack gap="xs">
+                                  <Select
+                                    label={L.ctxSemanticModel}
+                                    value={pModel}
+                                    options={buildModelSelectOptions(pHarness, pModel)}
+                                    onChange={(val) => setProjDraft({ model: val })}
+                                  />
+                                  {pEffortUi.kind === 'fixed' ? (
+                                    <Row justify="between" align="center" wrap>
+                                      <Text size="xs" muted>{L.ctxSemanticEffort}</Text>
+                                      <Badge tone="neutral">{L.ctxSemanticEffortFixed}</Badge>
+                                    </Row>
+                                  ) : (
+                                    <Select
+                                      label={L.ctxSemanticEffort}
+                                      value={pEffortValue ?? 'low'}
+                                      options={pEffortUi.efforts.map((e) => ({
+                                        value: e,
+                                        label: e,
+                                      }))}
+                                      onChange={(val) => setProjDraft({ effort: val })}
+                                    />
+                                  )}
+                                  <Row gap="xs" align="end">
+                                    <Box grow>
+                                      <Input
+                                        label={L.ctxSemanticMaxCalls}
+                                        value={pMaxCalls}
+                                        disabled={busy}
+                                        onChange={(val) => setProjDraft({ maxCalls: val })}
+                                      />
+                                    </Box>
+                                    <Button
+                                      size="xs"
+                                      variant="outline"
+                                      disabled={busy || !pModel.trim()}
+                                      onPress={() => {
+                                        const maxCalls = Math.max(
+                                          1,
+                                          Math.min(50, Math.round(Number(pMaxCalls) || 5)),
+                                        );
+                                        setProjDraft({ maxCalls: String(maxCalls) });
+                                        void callWorker('context.setConfig', {
+                                          projectId: projKey,
+                                          semanticClassifier: {
+                                            enabled: true,
+                                            policy: {
+                                              harness: pHarness,
+                                              provider: pProvider.trim(),
+                                              model: pModel.trim(),
+                                              effort:
+                                                pEffortUi.kind === 'fixed'
+                                                  ? null
+                                                  : (pEffortValue ?? 'low'),
+                                            },
+                                            maxCallsPerRun: maxCalls,
+                                          },
+                                        });
+                                      }}
+                                    >
+                                      {L.ctxSaveBudget}
+                                    </Button>
+                                  </Row>
+                                </Stack>
+                              ) : null}
                               {mig ? (
                                 <Row justify="between" align="center" wrap>
                                   <Text size="xs" muted>
@@ -2066,6 +2469,11 @@ export default function UsageGuardPanel() {
                           ? obsBySession.get(b.coordinatorSessionId) ?? null
                           : null;
                         const coordView = snap.coordinators.find((c) => c.runId === b.runId);
+                        const displayLabel = formatProjectDisplayLabel(
+                          b.projectId,
+                          b.projectName,
+                          b.workspaceName,
+                        );
                         const occText =
                           obs?.occupancyRatio !== null && obs?.occupancyRatio !== undefined
                             ? `${Math.round(obs.occupancyRatio * 100)}%`
@@ -2084,7 +2492,7 @@ export default function UsageGuardPanel() {
                             <Stack gap="xs">
                               <Row justify="between" align="center" wrap>
                                 <Text weight="semibold" size="xs">
-                                  {b.projectId}
+                                  {displayLabel}
                                 </Text>
                                 <Row gap="xs" align="center">
                                   <Badge tone="neutral">{`Gen ${b.generation}`}</Badge>
@@ -2104,6 +2512,11 @@ export default function UsageGuardPanel() {
                               <Text size="xs" muted>
                                 {formatProviderName(b.provider, lang)}
                                 {b.model ? ` · ${b.model}` : ''}
+                                {b.effortSupport === 'unsupported_fixed'
+                                  ? ` (${L.ctxEffortFixedShort})`
+                                  : b.effort
+                                    ? ` (${b.effort})`
+                                    : ''}
                                 {` · ${coordView?.activeWorkerCount ?? 0} ${L.workerCountLabel}`}
                               </Text>
                               <Row justify="between" align="center" wrap>

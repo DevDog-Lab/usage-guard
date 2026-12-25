@@ -1,5 +1,5 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -39,6 +39,10 @@ import {
   createContextGuardRuntime,
   evaluateEfficacyComparison,
   extractWorkspacePathFromWorktreeId,
+  resolveCanonicalProjectKey,
+  resolveEffortSupportForModel,
+  resolveProjectOverride,
+  GENERATED_ARCHIVE_MARKER,
   reconcileActiveRotationsWithSafetyGate,
   sanitizeRotationReason,
   validateAllowedProjectRoot,
@@ -544,7 +548,8 @@ describe('W3 Worker & Context Guard integration', () => {
       provider: 'zai-glm',
       accountFingerprint: 'default',
       model: 'glm-4.7',
-      effort: null,
+      effort: 'high',
+      effortSupport: 'supported',
       surface: 'chat',
       generation: 1,
       status: 'active',
@@ -1839,6 +1844,10 @@ describe('F2 Runtime Wiring Integration (Findings 1-2, 1-3, 1-4, 1-5)', () => {
         dryRun: false,
       }),
       listWorkersStrict: async () => ({ ok: true, items: workers }),
+      listSessionsStrict: async () => ({
+        ok: true,
+        items: [{ orcaSessionId: 'sess_h1', state: 'done', worktreeId: `wt::${projectDir}` }],
+      }),
       listRunTasksStrict: async () => ({ ok: true, items: [] }),
       listRunGatesStrict: async () => ({ ok: true, items: [] }),
       buildDashboard: (ts) => ({
@@ -2354,5 +2363,866 @@ describe('F2 Runtime Wiring Integration (Findings 1-2, 1-3, 1-4, 1-5)', () => {
     assert.equal(rOk.rotation?.candidate?.hasUncommittedConflicts, false);
     assert.equal(rOk.rotation?.candidate?.handoffHash?.startsWith('pending:'), false);
     assert.ok(handoffInfo.sha256.length === 64);
+  });
+});
+
+describe('G2 Operational Audit Integration (Items 1-4)', () => {
+  it('Item 1: unified canonical project key & resolveProjectOverride prevent same-name worktree bleed across migration, handoff, and rotation', async () => {
+    const parentA = createTempDir('ug-g2-i1-a-');
+    const parentB = createTempDir('ug-g2-i1-b-');
+    const subA = join(parentA, 'app');
+    const subB = join(parentB, 'app');
+    mkdirSync(subA, { recursive: true });
+    mkdirSync(subB, { recursive: true });
+    writeFileSync(join(subA, 'AGENTS.md'), '# Repo A\n- Never delete user files.\n', 'utf8');
+    writeFileSync(join(subB, 'AGENTS.md'), '# Repo B\n- Separate repo.\n', 'utf8');
+
+    const keyA = resolveCanonicalProjectKey({ worktreeId: `wt::${subA}`, projectId: 'app' }, [subA, subB]);
+    const keyB = resolveCanonicalProjectKey({ worktreeId: `wt::${subB}`, projectId: 'app' }, [subA, subB]);
+    assert.notEqual(keyA, keyB);
+    assert.equal(keyA.endsWith('/app'), true);
+    assert.equal(keyB.endsWith('/app'), true);
+
+    let state: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+      },
+    };
+    const mem = createMemoryStorage();
+    const store = new PersistentGuardStore(mem.backend);
+    const audit = new AuditLogger({ nowFn: () => 1_800_000_000_000 });
+    const rotationEngine = new GenerationRotationEngine();
+    rotationEngine.registerCoordinatorBinding({
+      projectId: keyA,
+      projectName: 'app',
+      workspaceName: 'main',
+      worktreeId: `wt::${subA}`,
+      runId: 'run_a',
+      coordinatorSessionId: 'sess_a',
+      coordinatorHandle: null,
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model: 'glm-5.4',
+      effort: 'high',
+      effortSupport: 'supported',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: 1_800_000_000_000,
+    });
+    rotationEngine.registerCoordinatorBinding({
+      projectId: keyB,
+      projectName: 'app',
+      workspaceName: 'feature',
+      worktreeId: `wt::${subB}`,
+      runId: 'run_b',
+      coordinatorSessionId: 'sess_b',
+      coordinatorHandle: null,
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model: 'glm-5.4',
+      effort: 'high',
+      effortSupport: 'supported',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: 1_800_000_000_000,
+    });
+
+    const runtime = createContextGuardRuntime({
+      getState: () => state,
+      setState: (n) => { state = n; },
+      persistState: async () => { await store.save(state); },
+      getAudit: () => audit,
+      rotationEngine,
+      getAllowedWorkspaceRoots: () => [subA, subB],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      listWorkersStrict: async () => ({ ok: true, items: [] }),
+      listSessionsStrict: async () => ({
+        ok: true,
+        items: [
+          { orcaSessionId: 'sess_a', state: 'done', worktreeId: `wt::${subA}` },
+          { orcaSessionId: 'sess_b', state: 'done', worktreeId: `wt::${subB}` },
+        ],
+      }),
+      listRunTasksStrict: async () => ({ ok: true, items: [] }),
+      listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      sendAgentMessage: async () => ({ ok: true }),
+      launchFreshAgent: async () => ({ ok: true, sessionId: 'sess_a_2', kind: 'launched' }),
+      buildDashboard: (ts) => ({
+        generatedAt: ts,
+        statusKind: 'normal',
+        health: {
+          healthy: true,
+          storageHealthy: true,
+          startedAt: ts,
+          lastTickAt: ts,
+          lastUsageReadAt: ts,
+          lastResetCheckAt: null,
+          lastResetCheckStatus: null,
+          lastResetCheckSummary: null,
+          nextResetCheckAt: null,
+          nextResetCheckProvider: null,
+          scheduledResetChecks: [],
+        },
+        config: state.config,
+        legacyConflict: {
+          active: false,
+          legacyStopActive: false,
+          legacyResumeActive: false,
+          launchAgentLoaded: false,
+          heartbeatAgeMs: null,
+          pendingLegacyHolds: [],
+          reason: 'inactive',
+        },
+        usage: [],
+        latches: [],
+        workers: [],
+        coordinators: [],
+        overrides: [],
+        manualPausedTargets: [],
+        nextTransitionAt: null,
+        supportMatrix: AGENT_CAPABILITY_MATRIX,
+        auditEntries: audit.list(),
+        lastError: null,
+        contextGuard: runtime.buildSummary(),
+      }),
+      nowFn: () => 1_800_000_000_000,
+    });
+
+    // Opt in ONLY Repo A via canonical path
+    await runtime.handleSetConfig({
+      projectId: subA,
+      mode: 'active',
+      approvedMigration: true,
+      allowAutoRotation: true,
+    });
+
+    const cgCfg = state.config.contextGuard!;
+    assert.ok(resolveProjectOverride(cgCfg, { projectRoot: subA }) !== null);
+    assert.ok(resolveProjectOverride(cgCfg, { worktreeId: `wt::${subA}` }) !== null);
+    assert.equal(resolveProjectOverride(cgCfg, { projectRoot: subB }), null);
+    assert.equal(resolveProjectOverride(cgCfg, { worktreeId: `wt::${subB}`, projectId: 'app' }), null);
+
+    // Handoff sync migrates ONLY Repo A, never Repo B
+    await runtime.reconcileProjectHandoffs(1_800_000_000_000);
+    assert.ok(state.projectMigrations?.[keyA]?.status === 'migrated');
+    assert.equal(state.projectMigrations?.[keyB], undefined);
+
+    // Rotation blocked for Repo B (not opted in), succeeds for Repo A
+    const rotB = await runtime.handleRequestRotation({ projectId: keyB, runId: 'run_b' });
+    assert.equal(rotB.ok, false);
+    assert.match(rotB.reason, /project_opt_in_not_active/);
+
+    const rotA = await runtime.handleRequestRotation({ projectId: keyA, runId: 'run_a' });
+    assert.equal(rotA.ok, true);
+    assert.equal(rotA.rotation?.phase, 'committed');
+  });
+
+  it('Item 2: blocks before retirement on missing model/effort, allows unsupported_fixed, and fails closed on post_launch_settings_mismatch', async () => {
+    const dirBase = createTempDir('ug-g2-i2-');
+    writeTestHandoffFile(dirBase);
+
+    const makeI2Harness = (opts: {
+      model: string | null;
+      effort: string | null;
+      effortSupport?: 'supported' | 'unsupported_fixed' | 'unknown';
+      modelsCatalog?: ReadonlyArray<{
+        id: string;
+        resolvedModel: string | null;
+        label: string;
+        isDefault: boolean;
+        efforts: readonly string[];
+        effortsKnown: boolean;
+      }>;
+      showSession?: { model: string | null; effort: string | null; worktreeId: string | null; agent: string | null };
+      launchReceipt?: { model?: string | null; effort?: string | null; worktreeId?: string | null; agent?: string | null };
+    }) => {
+      let state: PersistedGuardState = {
+        ...createDefaultPersistedState(),
+        config: {
+          ...createDefaultPersistedState().config,
+          dryRun: false,
+          contextGuard: {
+            defaultMode: 'observe_only',
+            softHandoffTokenBudget: 8_000,
+            projectOverrides: {
+              [dirBase]: { mode: 'active', approvedMigration: true, allowAutoRotation: true },
+            },
+          },
+        },
+      };
+      const engine = new GenerationRotationEngine();
+      engine.registerCoordinatorBinding({
+        projectId: dirBase,
+        worktreeId: `wt::${dirBase}`,
+        runId: 'run_i2',
+        coordinatorSessionId: 'sess_old_i2',
+        coordinatorHandle: null,
+        harness: 'claude',
+        provider: 'zai-glm',
+        accountFingerprint: 'acct_1',
+        model: opts.model,
+        effort: opts.effort,
+        ...(opts.effortSupport !== undefined ? { effortSupport: opts.effortSupport } : {}),
+        surface: 'chat',
+        generation: 1,
+        status: 'active',
+        updatedAt: 1_800_000_000_000,
+      });
+      const sent: string[] = [];
+      const launches: Array<{ model: string | null; effort: string | null }> = [];
+      const activated: string[] = [];
+      const audit = new AuditLogger({ nowFn: () => 1_800_000_000_000 });
+      const runtime = createContextGuardRuntime({
+        getState: () => state,
+        setState: (n) => { state = n; },
+        persistState: async () => {},
+        getAudit: () => audit,
+        rotationEngine: engine,
+        getAllowedWorkspaceRoots: () => [dirBase],
+        getSafetyFlagsForProject: () => ({
+          manualPaused: false,
+          legacyConflictActive: false,
+          quotaLatched: false,
+          scheduleStopped: false,
+          staleSafetyActive: false,
+          dryRun: false,
+        }),
+        listWorkersStrict: async () => ({ ok: true, items: [] }),
+        listSessionsStrict: async () => ({
+          ok: true,
+          items: [{ orcaSessionId: 'sess_old_i2', state: 'working', worktreeId: `wt::${dirBase}` }],
+        }),
+        listRunTasksStrict: async () => ({ ok: true, items: [] }),
+        listRunGatesStrict: async () => ({ ok: true, items: [] }),
+        ...(opts.modelsCatalog
+          ? { listAgentModels: async () => ({ ok: true, items: opts.modelsCatalog! }) }
+          : {}),
+        ...(opts.showSession
+          ? {
+              showAgentSession: async (sid) =>
+                sid === 'sess_new_i2'
+                  ? {
+                      ok: true,
+                      session: {
+                        orcaSessionId: sid,
+                        agent: opts.showSession!.agent,
+                        state: 'working',
+                        worktreeId: opts.showSession!.worktreeId,
+                        repo: 'app',
+                        workspace: 'main',
+                        title: null,
+                        model: opts.showSession!.model,
+                        effort: opts.showSession!.effort,
+                      },
+                    }
+                  : { ok: false, error: 'not_found' },
+            }
+          : {}),
+        sendAgentMessage: async (sid) => {
+          sent.push(sid);
+          return { ok: true };
+        },
+        launchFreshAgent: async (params) => {
+          launches.push({ model: params.model, effort: params.effort });
+          return {
+            ok: true,
+            sessionId: 'sess_new_i2',
+            kind: 'launched',
+            ...(opts.launchReceipt ?? {}),
+          };
+        },
+        onGenerationActivated: (rec) => {
+          activated.push(rec.newSessionId ?? '');
+        },
+        buildDashboard: (ts) => ({
+          generatedAt: ts,
+          statusKind: 'normal',
+          health: {
+            healthy: true,
+            storageHealthy: true,
+            startedAt: ts,
+            lastTickAt: ts,
+            lastUsageReadAt: ts,
+            lastResetCheckAt: null,
+            lastResetCheckStatus: null,
+            lastResetCheckSummary: null,
+            nextResetCheckAt: null,
+            nextResetCheckProvider: null,
+            scheduledResetChecks: [],
+          },
+          config: state.config,
+          legacyConflict: {
+            active: false,
+            legacyStopActive: false,
+            legacyResumeActive: false,
+            launchAgentLoaded: false,
+            heartbeatAgeMs: null,
+            pendingLegacyHolds: [],
+            reason: 'inactive',
+          },
+          usage: [],
+          latches: [],
+          workers: [],
+          coordinators: [],
+          overrides: [],
+          manualPausedTargets: [],
+          nextTransitionAt: null,
+          supportMatrix: AGENT_CAPABILITY_MATRIX,
+          auditEntries: audit.list(),
+          lastError: null,
+          contextGuard: runtime.buildSummary(),
+        }),
+        nowFn: () => 1_800_000_000_000,
+      });
+      return { runtime, engine, sent, launches, activated, audit };
+    };
+
+    // resolveEffortSupportForModel strictness
+    assert.equal(
+      resolveEffortSupportForModel(
+        [{ id: 'm-fixed', resolvedModel: null, label: 'Fixed', isDefault: false, efforts: [], effortsKnown: true }],
+        'm-fixed',
+      ),
+      'unsupported_fixed',
+    );
+    assert.equal(
+      resolveEffortSupportForModel(
+        [{ id: 'm-unk', resolvedModel: null, label: 'Unknown', isDefault: false, efforts: [], effortsKnown: false }],
+        'm-unk',
+      ),
+      'unknown',
+    );
+
+    // 2a: Missing model blocks BEFORE sending --now or fencing old coordinator
+    const hNoModel = makeI2Harness({ model: null, effort: 'high' });
+    const rNoModel = await hNoModel.runtime.handleRequestRotation({ projectId: dirBase, runId: 'run_i2' });
+    assert.equal(rNoModel.ok, false);
+    assert.equal(rNoModel.reason, 'candidate_integrity_check_failed:missing_model');
+    assert.equal(hNoModel.sent.length, 0);
+    assert.equal(hNoModel.launches.length, 0);
+    assert.equal(hNoModel.engine.isRunRetired('run_i2'), false);
+
+    // 2b: Missing effort with effortSupport='unknown' blocks BEFORE sending --now or fencing old coordinator
+    const hNoEffort = makeI2Harness({ model: 'glm-5.4', effort: null, effortSupport: 'unknown' });
+    const rNoEffort = await hNoEffort.runtime.handleRequestRotation({ projectId: dirBase, runId: 'run_i2' });
+    assert.equal(rNoEffort.ok, false);
+    assert.equal(rNoEffort.reason, 'candidate_integrity_check_failed:missing_effort_or_unverified');
+    assert.equal(hNoEffort.sent.length, 0);
+    assert.equal(hNoEffort.launches.length, 0);
+    assert.equal(hNoEffort.engine.isRunRetired('run_i2'), false);
+
+    // 2c: Missing effort with dynamic effortsKnown=true & efforts=[] (unsupported_fixed) succeeds with effort=null!
+    const hFixed = makeI2Harness({
+      model: 'fixed-model',
+      effort: null,
+      modelsCatalog: [
+        { id: 'fixed-model', resolvedModel: null, label: 'Fixed Model', isDefault: false, efforts: [], effortsKnown: true },
+      ],
+    });
+    const rFixed = await hFixed.runtime.handleRequestRotation({ projectId: dirBase, runId: 'run_i2' });
+    assert.equal(rFixed.ok, true);
+    assert.equal(rFixed.rotation?.phase, 'candidate_prepared');
+    assert.equal(rFixed.rotation?.candidate?.effortSupport, 'unsupported_fixed');
+    assert.equal(rFixed.rotation?.candidate?.effort, null);
+
+    // 2d: Post-launch verification mismatch fails closed and does NOT commit mismatched session
+    const dirMismatch = createTempDir('ug-g2-i2-mm-');
+    writeTestHandoffFile(dirMismatch);
+    const engineM = new GenerationRotationEngine();
+    engineM.registerCoordinatorBinding({
+      projectId: dirMismatch,
+      worktreeId: `wt::${dirMismatch}`,
+      runId: 'run_mm',
+      coordinatorSessionId: 'sess_old_mm',
+      coordinatorHandle: null,
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'acct_1',
+      model: 'glm-5.4',
+      effort: 'high',
+      effortSupport: 'supported',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: 1_800_000_000_000,
+    });
+    let stateM: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            [dirMismatch]: { mode: 'active', approvedMigration: true, allowAutoRotation: true },
+          },
+        },
+      },
+    };
+    const activatedM: string[] = [];
+    const auditM = new AuditLogger({ nowFn: () => 1_800_000_000_000 });
+    const rtMismatch = createContextGuardRuntime({
+      getState: () => stateM,
+      setState: (n) => { stateM = n; },
+      persistState: async () => {},
+      getAudit: () => auditM,
+      rotationEngine: engineM,
+      getAllowedWorkspaceRoots: () => [dirMismatch],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      listWorkersStrict: async () => ({ ok: true, items: [] }),
+      listSessionsStrict: async () => ({
+        ok: true,
+        items: [{ orcaSessionId: 'sess_old_mm', state: 'done', worktreeId: `wt::${dirMismatch}` }],
+      }),
+      listRunTasksStrict: async () => ({ ok: true, items: [] }),
+      listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      showAgentSession: async () => ({
+        ok: true,
+        session: {
+          orcaSessionId: 'sess_new_mm',
+          agent: 'claude',
+          state: 'working',
+          worktreeId: `wt::${dirMismatch}`,
+          repo: 'app',
+          workspace: 'main',
+          title: null,
+          model: 'wrong-default-model',
+          effort: 'low',
+        },
+      }),
+      sendAgentMessage: async () => ({ ok: true }),
+      launchFreshAgent: async () => ({
+        ok: true,
+        sessionId: 'sess_new_mm',
+        kind: 'launched',
+      }),
+      onGenerationActivated: (r) => activatedM.push(r.newSessionId ?? ''),
+      buildDashboard: (ts) => ({
+        generatedAt: ts,
+        statusKind: 'normal',
+        health: {
+          healthy: true,
+          storageHealthy: true,
+          startedAt: ts,
+          lastTickAt: ts,
+          lastUsageReadAt: ts,
+          lastResetCheckAt: null,
+          lastResetCheckStatus: null,
+          lastResetCheckSummary: null,
+          nextResetCheckAt: null,
+          nextResetCheckProvider: null,
+          scheduledResetChecks: [],
+        },
+        config: stateM.config,
+        legacyConflict: {
+          active: false,
+          legacyStopActive: false,
+          legacyResumeActive: false,
+          launchAgentLoaded: false,
+          heartbeatAgeMs: null,
+          pendingLegacyHolds: [],
+          reason: 'inactive',
+        },
+        usage: [],
+        latches: [],
+        workers: [],
+        coordinators: [],
+        overrides: [],
+        manualPausedTargets: [],
+        nextTransitionAt: null,
+        supportMatrix: AGENT_CAPABILITY_MATRIX,
+        auditEntries: auditM.list(),
+        lastError: null,
+        contextGuard: rtMismatch.buildSummary(),
+      }),
+      nowFn: () => 1_800_000_000_000,
+    });
+    const rMismatch = await rtMismatch.handleRequestRotation({ projectId: dirMismatch, runId: 'run_mm' });
+    assert.equal(rMismatch.ok, false);
+    assert.equal(rMismatch.reason, 'post_launch_settings_mismatch');
+    assert.equal(rMismatch.rotation?.phase, 'blocked');
+    assert.equal(rMismatch.rotation?.postLaunchVerification?.ok, false);
+    assert.equal(activatedM.length, 0);
+    assert.equal(auditM.list().some((e) => e.reasonCodes.includes('post_launch_settings_mismatch')), true);
+  });
+
+  it('Item 3: persists enriched handoff state across restart, preserves tasks/blockers/git on failure, protects unowned archive, and defers auto-migration while busy', async () => {
+    const projectDir = createTempDir('ug-g2-i3-');
+    mkdirSync(join(projectDir, 'docs', 'archive'), { recursive: true });
+    writeFileSync(join(projectDir, 'README.md'), '# Sample App\n\nBuild deterministic handoffs without AI.\n', 'utf8');
+    writeFileSync(
+      join(projectDir, 'AGENTS.md'),
+      '# Rules\n\n## Prohibitions\n- Never commit secrets to git.\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(projectDir, 'docs', 'DEV_STATUS.md'),
+      [
+        '# Status',
+        '',
+        '## Decisions',
+        '- Keep archive owned-only — Rationale: never clobber user files.',
+        '',
+        '## Verification',
+        '- [x] Unit tests passed for parser',
+        '- [ ] E2E check remaining',
+        '',
+        '## Changed Files',
+        '- Updated `src/worker.ts`',
+        '',
+      ].join('\n'),
+      'utf8',
+    );
+    // Unowned archive file MUST NOT be overwritten
+    const unownedArchive = '# User Hand-Crafted Archive\nKeep me intact.\n';
+    writeFileSync(join(projectDir, 'docs', 'archive', 'completed-tasks.md'), unownedArchive, 'utf8');
+    execFileSync('git', ['init', '-q'], { cwd: projectDir });
+
+    const mem = createMemoryStorage();
+    const store = new PersistentGuardStore(mem.backend);
+    let state: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            [projectDir]: { mode: 'active', approvedMigration: true, allowAutoRotation: false },
+          },
+        },
+      },
+    };
+    const engine = new GenerationRotationEngine();
+    engine.registerCoordinatorBinding({
+      projectId: projectDir,
+      worktreeId: `wt::${projectDir}`,
+      runId: 'run_p3',
+      coordinatorSessionId: 'sess_p3',
+      coordinatorHandle: null,
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model: 'glm-5.4',
+      effort: 'high',
+      effortSupport: 'supported',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: 1_800_000_000_000,
+    });
+
+    let sessionState = 'working';
+    let tasksOk = true;
+    let gatesOk = true;
+    let gitOk = true;
+    let workersList = Array.from({ length: 7 }, (_, i) => ({
+      dispatchId: `disp_p3_${i + 1}`,
+      runId: 'run_p3',
+      taskId: `task_p3_${i + 1}`,
+      worktreeId: `wt::${projectDir}`,
+      agent: 'codex',
+      model: 'gpt-6-luna',
+      activity: 'done',
+      outcome: 'succeeded',
+      liveness: 'exited',
+      hostKind: 'local',
+      role: 'worker',
+      owned: true,
+    }));
+    const audit = new AuditLogger({ nowFn: () => 1_800_000_000_000 });
+    const makeRt = (): ReturnType<typeof createContextGuardRuntime> => {
+      const rt = createContextGuardRuntime({
+        getState: () => state,
+        setState: (n) => { state = n; },
+        persistState: async () => {
+          state = { ...state, auditEntries: audit.list() };
+          await store.save(state);
+        },
+        getAudit: () => audit,
+        rotationEngine: engine,
+        getAllowedWorkspaceRoots: () => [projectDir],
+        getSafetyFlagsForProject: () => ({
+          manualPaused: false,
+          legacyConflictActive: false,
+          quotaLatched: false,
+          scheduleStopped: false,
+          staleSafetyActive: false,
+          dryRun: false,
+        }),
+        getRunObjective: async () => 'Ship verified continuous handoffs',
+        listWorkersStrict: async () => ({ ok: true, items: workersList }),
+        listSessionsStrict: async () => ({
+          ok: true,
+          items: [{ orcaSessionId: 'sess_p3', state: sessionState, worktreeId: `wt::${projectDir}` }],
+        }),
+        listRunTasksStrict: async () =>
+          tasksOk
+            ? {
+                ok: true,
+                items: [
+                  { id: 't_live', status: 'in_progress', title: 'Live task', dependsOn: [] },
+                  { id: 't_next', status: 'pending', title: 'Next task', dependsOn: [] },
+                ],
+              }
+            : { ok: false, error: 'task_list_timeout' },
+        listRunGatesStrict: async () =>
+          gatesOk
+            ? {
+                ok: true,
+                items: [{ id: 'g_open', taskId: 't_live', status: 'open', title: 'Need review' }],
+              }
+            : { ok: false, error: 'gate_list_timeout' },
+        inspectGitWorktreeState: async () =>
+          gitOk
+            ? {
+                ok: true,
+                isGitRepo: true,
+                headCommit: '1234abc',
+                statusPorcelain: '',
+                hasConflicts: false,
+                conflictPaths: [],
+                summary: 'HEAD: 1234abc; clean',
+              }
+            : {
+                ok: false,
+                isGitRepo: true,
+                headCommit: null,
+                statusPorcelain: '',
+                hasConflicts: false,
+                conflictPaths: [],
+                summary: 'git_status_failed',
+                error: 'timeout',
+              },
+        buildDashboard: (ts) => ({
+          generatedAt: ts,
+          statusKind: 'normal',
+          health: {
+            healthy: true,
+            storageHealthy: true,
+            startedAt: ts,
+            lastTickAt: ts,
+            lastUsageReadAt: ts,
+            lastResetCheckAt: null,
+            lastResetCheckStatus: null,
+            lastResetCheckSummary: null,
+            nextResetCheckAt: null,
+            nextResetCheckProvider: null,
+            scheduledResetChecks: [],
+          },
+          config: state.config,
+          legacyConflict: {
+            active: false,
+            legacyStopActive: false,
+            legacyResumeActive: false,
+            launchAgentLoaded: false,
+            heartbeatAgeMs: null,
+            pendingLegacyHolds: [],
+            reason: 'inactive',
+          },
+          usage: [],
+          latches: [],
+          workers: [],
+          coordinators: [],
+          overrides: [],
+          manualPausedTargets: [],
+          nextTransitionAt: null,
+          supportMatrix: AGENT_CAPABILITY_MATRIX,
+          auditEntries: audit.list(),
+          lastError: null,
+          contextGuard: rt.buildSummary(),
+        }),
+        nowFn: () => 1_800_000_000_000,
+      });
+      return rt;
+    };
+
+    const rt1 = makeRt();
+
+    // 1. Busy session defers unattended first-time auto-migration
+    await rt1.reconcileProjectHandoffs(1_800_000_000_000);
+    assert.equal(state.projectMigrations?.[projectDir], undefined);
+
+    // 2. Once idle, auto-migration & enriched handoff sync run deterministically
+    const realProjectDir = realpathSync(projectDir);
+    sessionState = 'done';
+    await rt1.reconcileProjectHandoffs(1_800_000_001_000);
+    const savedHandoff = state.projectHandoffStates?.[realProjectDir];
+    assert.ok(savedHandoff);
+    assert.equal(savedHandoff.goal, 'Ship verified continuous handoffs');
+    assert.ok(savedHandoff.decisionsWithRationale.some((d) => d.decision.includes('Keep archive owned-only')));
+    assert.ok(savedHandoff.userConstraintsAndProhibitions.some((c) => c.includes('Never commit secrets')));
+    assert.ok(savedHandoff.verificationStatus.passedTests.some((t) => t.includes('Unit tests passed')));
+    assert.ok(savedHandoff.verificationStatus.remainingChecks.some((t) => t.includes('E2E check remaining')));
+    assert.equal(savedHandoff.inProgressItems.length, 1);
+    assert.equal(savedHandoff.todoItems.length, 1);
+    assert.ok(savedHandoff.dependenciesAndBlockers.some((b) => b.includes('g_open')));
+    assert.equal(savedHandoff.uncommittedState, 'HEAD: 1234abc; clean');
+
+    // Unowned archive file untouched; owned fallback archive created with marker
+    assert.equal(readFileSync(join(projectDir, 'docs', 'archive', 'completed-tasks.md'), 'utf8'), unownedArchive);
+    const ownedFallback = join(projectDir, 'docs', 'archive', 'usage-guard-completed-tasks.md');
+    assert.equal(existsSync(ownedFallback), true);
+    assert.equal(readFileSync(ownedFallback, 'utf8').startsWith(GENERATED_ARCHIVE_MARKER), true);
+
+    // 3. Simulate restart + worker release + failing list/git calls -> all prior state preserved!
+    const reloaded = await store.loadWithStatus();
+    assert.equal(reloaded.healthy, true);
+    state = reloaded.state;
+    workersList = [];
+    tasksOk = false;
+    gatesOk = false;
+    gitOk = false;
+    const rt2 = makeRt();
+    await rt2.reconcileProjectHandoffs(1_800_000_002_000);
+    const afterFail = state.projectHandoffStates?.[realProjectDir];
+    assert.ok(afterFail);
+    assert.equal(afterFail.inProgressItems.length, 1);
+    assert.equal(afterFail.todoItems.length, 1);
+    assert.ok(afterFail.dependenciesAndBlockers.some((b) => b.includes('g_open')));
+    assert.equal(afterFail.uncommittedState, 'HEAD: 1234abc; clean');
+    assert.ok(afterFail.completedItems.some((c) => c.dispatchId === 'disp_p3_1'));
+  });
+
+  it('Item 4: handleSetConfig validates/persists/clears global & per-project semanticClassifier and buildSummary exposes availableModels & discoveredProjects', async () => {
+    const projectDir = createTempDir('ug-g2-i4-');
+    let state: PersistedGuardState = createDefaultPersistedState();
+    const mem = createMemoryStorage();
+    const store = new PersistentGuardStore(mem.backend);
+    const audit = new AuditLogger({ nowFn: () => 1_800_000_000_000 });
+    const engine = new GenerationRotationEngine();
+    const mockModels = {
+      claude: [
+        { id: 'glm-5.3-flash', resolvedModel: null, label: 'GLM 5.3 Flash', isDefault: true, efforts: ['low', 'high'], effortsKnown: true },
+        { id: 'fixed-mini', resolvedModel: null, label: 'Fixed Mini', isDefault: false, efforts: [], effortsKnown: true },
+      ],
+    };
+    const mockProjects = [
+      { projectKey: projectDir, displayName: 'demo-repo', workspaceName: 'main', worktreeId: `wt::${projectDir}` },
+    ];
+    const rt = createContextGuardRuntime({
+      getState: () => state,
+      setState: (n) => { state = n; },
+      persistState: async () => { await store.save(state); },
+      getAudit: () => audit,
+      rotationEngine: engine,
+      getAllowedWorkspaceRoots: () => [projectDir],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      getAvailableModels: () => mockModels,
+      getDiscoveredProjects: () => mockProjects,
+      buildDashboard: (ts) => ({
+        generatedAt: ts,
+        statusKind: 'normal',
+        health: {
+          healthy: true,
+          storageHealthy: true,
+          startedAt: ts,
+          lastTickAt: ts,
+          lastUsageReadAt: ts,
+          lastResetCheckAt: null,
+          lastResetCheckStatus: null,
+          lastResetCheckSummary: null,
+          nextResetCheckAt: null,
+          nextResetCheckProvider: null,
+          scheduledResetChecks: [],
+        },
+        config: state.config,
+        legacyConflict: {
+          active: false,
+          legacyStopActive: false,
+          legacyResumeActive: false,
+          launchAgentLoaded: false,
+          heartbeatAgeMs: null,
+          pendingLegacyHolds: [],
+          reason: 'inactive',
+        },
+        usage: [],
+        latches: [],
+        workers: [],
+        coordinators: [],
+        overrides: [],
+        manualPausedTargets: [],
+        nextTransitionAt: null,
+        supportMatrix: AGENT_CAPABILITY_MATRIX,
+        auditEntries: audit.list(),
+        lastError: null,
+        contextGuard: rt.buildSummary(),
+      }),
+      nowFn: () => 1_800_000_000_000,
+    });
+
+    // Global config with effort: null (unsupported model) & maxCallsPerRun: 12
+    const d1 = await rt.handleSetConfig({
+      semanticClassifier: {
+        enabled: true,
+        policy: { harness: 'claude', provider: 'zai-glm', model: 'fixed-mini', effort: null },
+        maxCallsPerRun: 12,
+      },
+    });
+    assert.equal(d1.contextGuard?.config.semanticClassifier?.enabled, true);
+    assert.equal(d1.contextGuard?.config.semanticClassifier?.policy.effort, null);
+    assert.equal(d1.contextGuard?.config.semanticClassifier?.maxCallsPerRun, 12);
+    assert.deepEqual(d1.contextGuard?.availableModels, mockModels);
+    assert.deepEqual(d1.contextGuard?.discoveredProjects, mockProjects);
+
+    // Invalid maxCallsPerRun rejected
+    await assert.rejects(() =>
+      rt.handleSetConfig({
+        semanticClassifier: {
+          enabled: true,
+          policy: { harness: 'claude', provider: 'zai-glm', model: 'glm-5.3-flash', effort: 'low' },
+          maxCallsPerRun: 99,
+        },
+      }),
+    );
+
+    // Per-project override set & cleared via null (canonicalized realpath key)
+    const realProjectDir = realpathSync(projectDir);
+    const d2 = await rt.handleSetConfig({
+      projectId: projectDir,
+      semanticClassifier: {
+        enabled: false,
+        policy: { harness: 'claude', provider: 'zai-glm', model: 'glm-5.3-flash', effort: 'low' },
+        maxCallsPerRun: 3,
+      },
+    });
+    assert.equal(d2.contextGuard?.config.projectOverrides[realProjectDir]?.semanticClassifier?.enabled, false);
+
+    const d3 = await rt.handleSetConfig({
+      projectId: projectDir,
+      semanticClassifier: null,
+    });
+    assert.equal(d3.contextGuard?.config.projectOverrides[realProjectDir]?.semanticClassifier, undefined);
+    // Global default preserved intact
+    assert.equal(d3.contextGuard?.config.semanticClassifier?.enabled, true);
   });
 });

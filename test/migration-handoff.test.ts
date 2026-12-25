@@ -26,6 +26,7 @@ import {
   buildBoundedClassifierPrompt,
   buildCliInvocation,
   createLightweightSemanticClassifier,
+  defaultExecRunner,
   parseClassifierVerdict,
 } from '../src/adapters/context/semantic-classifier.ts';
 import {
@@ -887,24 +888,83 @@ test('Finding 1-2: createLightweightSemanticClassifier enforces opt-in, dry-run,
 });
 
 test('Finding 1-2: bounded redacted prompt, CLI invocation builders, strict JSON parsing, and fail-closed fallbacks', () => {
-  // CLI invocations across all 3 harnesses (configurable model/effort)
+  // CLI invocations across all 3 harnesses enforce strict no-tools / read-only flags
   const agy = buildCliInvocation({ harness: 'antigravity', provider: 'google', model: 'gemini-helium', effort: 'low' });
   assert.equal(agy.ok, true);
   if (agy.ok) {
     assert.equal(agy.command, 'agy');
-    assert.deepEqual(agy.args, ['--print', '--output-format', 'json', '--model', 'gemini-helium', '--effort', 'low']);
+    assert.deepEqual(agy.args, [
+      '--print',
+      '--mode',
+      'plan',
+      '--sandbox',
+      '--disable-slash-commands',
+      '--output-format',
+      'json',
+      '--model',
+      'gemini-helium',
+      '--effort',
+      'low',
+    ]);
+    assert.equal(agy.args.includes('--dangerously-skip-permissions'), false);
+  }
+  const agyNoEffort = buildCliInvocation({ harness: 'antigravity', provider: 'google', model: 'gemini-pro-orchestrator-neon', effort: null });
+  assert.equal(agyNoEffort.ok, true);
+  if (agyNoEffort.ok) {
+    assert.equal(agyNoEffort.args.includes('--effort'), false);
+    assert.equal(agyNoEffort.args.includes('--sandbox'), true);
+    assert.equal(agyNoEffort.args.includes('--dangerously-skip-permissions'), false);
   }
   const claude = buildCliInvocation({ harness: 'claude', provider: 'zai-glm', model: 'glm-5.3-flash', effort: 'low' });
   assert.equal(claude.ok, true);
   if (claude.ok) {
     assert.equal(claude.command, 'claude');
-    assert.deepEqual(claude.args, ['-p', '--output-format', 'json', '--model', 'glm-5.3-flash', '--effort', 'low']);
+    assert.deepEqual(claude.args, [
+      '-p',
+      '--output-format',
+      'json',
+      '--permission-mode',
+      'plan',
+      '--disallowedTools',
+      'Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Agent',
+      '--model',
+      'glm-5.3-flash',
+      '--effort',
+      'low',
+    ]);
+    assert.equal(claude.args.includes('--dangerously-skip-permissions'), false);
+  }
+  const claudeNoEffort = buildCliInvocation({ harness: 'claude', provider: 'zai-glm', model: 'glm-5.3-flash', effort: null });
+  assert.equal(claudeNoEffort.ok, true);
+  if (claudeNoEffort.ok) {
+    assert.equal(claudeNoEffort.args.includes('--effort'), false);
+    assert.equal(claudeNoEffort.args.includes('--disallowedTools'), true);
   }
   const codex = buildCliInvocation({ harness: 'codex', provider: 'openai', model: 'gpt-6-luna', effort: 'low' });
   assert.equal(codex.ok, true);
   if (codex.ok) {
     assert.equal(codex.command, 'codex');
-    assert.equal(codex.args[0], 'exec');
+    assert.deepEqual(codex.args, [
+      'exec',
+      '--sandbox',
+      'read-only',
+      '--web-search',
+      'disabled',
+      '--model',
+      'gpt-6-luna',
+      '-c',
+      'model_reasoning_effort=low',
+      '--json',
+      '-',
+    ]);
+    assert.equal(codex.args.includes('--dangerously-bypass-approvals-and-sandbox'), false);
+  }
+  const codexNoEffort = buildCliInvocation({ harness: 'codex', provider: 'openai', model: 'gpt-6-luna', effort: null });
+  assert.equal(codexNoEffort.ok, true);
+  if (codexNoEffort.ok) {
+    assert.equal(codexNoEffort.args.includes('-c'), false);
+    assert.equal(codexNoEffort.args.includes('--sandbox'), true);
+    assert.equal(codexNoEffort.args.includes('read-only'), true);
   }
   // Reject unsafe model identifier
   const badModel = buildCliInvocation({ harness: 'claude', provider: 'zai-glm', model: 'glm; rm -rf /', effort: 'low' });
@@ -1094,4 +1154,19 @@ test('Finding 1-2: semantic verdicts (archive_stale, deduplicate_keep_a, needs_h
   } finally {
     await rm(base, { recursive: true, force: true });
   }
+});
+
+test('G1: defaultExecRunner isolates classifier cwd in an ephemeral temp directory and removes it afterwards', async () => {
+  const { stat } = await import('node:fs/promises');
+  const res = await defaultExecRunner({
+    command: process.execPath,
+    args: ['-e', 'process.stdout.write(process.cwd())'],
+    stdin: '',
+    timeoutMs: 5_000,
+  });
+  assert.equal(res.exitCode, 0);
+  const usedCwd = res.stdout.trim();
+  assert.notEqual(usedCwd, process.cwd());
+  assert.ok(usedCwd.includes('usage-guard-cls-'), `Expected isolated temp dir, got ${usedCwd}`);
+  await assert.rejects(() => stat(usedCwd));
 });

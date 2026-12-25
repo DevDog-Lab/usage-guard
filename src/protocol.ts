@@ -2,6 +2,7 @@
  * Shared Panel <-> Worker RPC protocol types for Usage Guard.
  * All payloads are plain JSON values (zero secrets).
  */
+import type { AgentModelDescriptor } from './adapters/execution/orchestration-cli.ts';
 import type { AgentCapabilityMatrixEntry } from './adapters/usage/types.ts';
 import type { AuditEntry } from './core/audit.ts';
 import type { ContextObservation } from './core/context-types.ts';
@@ -130,6 +131,13 @@ export interface ContextGuardEfficacyView {
   readonly monitoringAiCalls: 0;
 }
 
+export interface DiscoveredProjectView {
+  readonly projectKey: string;
+  readonly displayName: string;
+  readonly workspaceName: string | null;
+  readonly worktreeId: string | null;
+}
+
 export interface ContextGuardDashboardSummary {
   readonly config: ContextGuardConfig;
   readonly coordinatorBindings: readonly CoordinatorGenerationBinding[];
@@ -137,6 +145,8 @@ export interface ContextGuardDashboardSummary {
   readonly rotations: readonly GenerationRotationRecord[];
   readonly migrations: readonly ProjectMigrationSummaryView[];
   readonly efficacy: ContextGuardEfficacyView;
+  readonly availableModels?: Record<string, readonly AgentModelDescriptor[]>;
+  readonly discoveredProjects?: readonly DiscoveredProjectView[];
 }
 
 export interface DashboardSnapshot {

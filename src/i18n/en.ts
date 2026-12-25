@@ -44,6 +44,18 @@ export const EN_MESSAGES = {
   contextEfficacyNegativeRoi:
     'Optimization increased total estimated cost (negative ROI); auto-apply suppressed.',
   contextMonitoringZeroAiCalls: 'Monitoring AI calls: 0 (deterministic)',
+  contextSemanticAiTitle: 'Semantic Document Classification (Opt-In AI)',
+  contextSemanticAiEnabled: 'Enable Semantic AI',
+  contextSemanticAiInherit: 'Inherit Global',
+  contextSemanticAiDisabled: 'Disabled',
+  contextSemanticAiHarness: 'Harness',
+  contextSemanticAiProvider: 'Provider',
+  contextSemanticAiModel: 'Model',
+  contextSemanticAiEffort: 'Effort',
+  contextSemanticAiEffortFixed: 'Fixed / Not Supported',
+  contextSemanticAiMaxCalls: 'Max AI Calls per Run',
+  contextSemanticAiSave: 'Save Semantic AI',
+  contextSemanticAiCustomModel: 'Custom Model ID',
 } as const;
 
 export type I18nKey = keyof typeof EN_MESSAGES;

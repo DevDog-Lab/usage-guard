@@ -46,4 +46,16 @@ export const JA_MESSAGES: I18nCatalog = {
   contextEfficacyNegativeRoi:
     '最適化後の総コストが基準より増加したため（負のROI）、自動適用を抑止しました。',
   contextMonitoringZeroAiCalls: '監視AI呼び出し: 0回（決定論的）',
+  contextSemanticAiTitle: '意味的文書分類（オプトインAI）',
+  contextSemanticAiEnabled: '意味分類AIを有効化',
+  contextSemanticAiInherit: '全体設定を継承',
+  contextSemanticAiDisabled: '無効',
+  contextSemanticAiHarness: 'ハーネス',
+  contextSemanticAiProvider: 'プロバイダー',
+  contextSemanticAiModel: 'モデル',
+  contextSemanticAiEffort: '推論強度',
+  contextSemanticAiEffortFixed: '固定 / 非対応',
+  contextSemanticAiMaxCalls: '1回あたりの最大AI呼出数',
+  contextSemanticAiSave: '意味分類設定を保存',
+  contextSemanticAiCustomModel: 'カスタムモデルID',
 };

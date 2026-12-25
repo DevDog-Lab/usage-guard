@@ -14,6 +14,9 @@
  *   timeout, malformed JSON, unknown decision, or low confidence.
  */
 import { spawn } from 'node:child_process';
+import { mkdtempSync, rmSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
 import {
   redactBoundedExcerpt,
   type SemanticClassifier,
@@ -29,7 +32,7 @@ export interface SemanticClassifierModelPolicy {
   readonly harness: SemanticClassifierHarness;
   readonly provider: string;
   readonly model: string;
-  readonly effort: SemanticClassifierEffort;
+  readonly effort: SemanticClassifierEffort | null;
 }
 
 /**
@@ -135,7 +138,7 @@ export function buildCliInvocation(
   if (!policy.model || !SAFE_MODEL_TOKEN_RE.test(policy.model)) {
     return { ok: false, reason: 'invalid_model_identifier' };
   }
-  if (!['low', 'medium', 'high'].includes(policy.effort)) {
+  if (policy.effort !== null && !['low', 'medium', 'high'].includes(policy.effort)) {
     return { ok: false, reason: 'invalid_effort_value' };
   }
   switch (policy.harness) {
@@ -143,13 +146,35 @@ export function buildCliInvocation(
       return {
         ok: true,
         command: 'agy',
-        args: ['--print', '--output-format', 'json', '--model', policy.model, '--effort', policy.effort],
+        args: [
+          '--print',
+          '--mode',
+          'plan',
+          '--sandbox',
+          '--disable-slash-commands',
+          '--output-format',
+          'json',
+          '--model',
+          policy.model,
+          ...(policy.effort ? ['--effort', policy.effort] : []),
+        ],
       };
     case 'claude':
       return {
         ok: true,
         command: 'claude',
-        args: ['-p', '--output-format', 'json', '--model', policy.model, '--effort', policy.effort],
+        args: [
+          '-p',
+          '--output-format',
+          'json',
+          '--permission-mode',
+          'plan',
+          '--disallowedTools',
+          'Bash,Edit,Write,MultiEdit,NotebookEdit,WebFetch,WebSearch,Agent',
+          '--model',
+          policy.model,
+          ...(policy.effort ? ['--effort', policy.effort] : []),
+        ],
       };
     case 'codex':
       return {
@@ -157,10 +182,13 @@ export function buildCliInvocation(
         command: 'codex',
         args: [
           'exec',
+          '--sandbox',
+          'read-only',
+          '--web-search',
+          'disabled',
           '--model',
           policy.model,
-          '-c',
-          `model_reasoning_effort="${policy.effort}"`,
+          ...(policy.effort ? ['-c', 'model_reasoning_effort=' + policy.effort] : []),
           '--json',
           '-',
         ],
@@ -380,93 +408,103 @@ export function parseClassifierVerdict(
 
 /**
  * Default production one-shot CLI runner using `spawn` with `shell: false`, strict timeout,
- * and bounded stdout/stderr buffers.
+ * an isolated empty temp `cwd` (zero workspace edit surface), and bounded stdout/stderr buffers.
  */
 export async function defaultExecRunner(req: ExecRunnerRequest): Promise<ExecRunnerResult> {
-  return new Promise<ExecRunnerResult>((resolve) => {
-    let stdoutBytes = 0;
-    let stderrBytes = 0;
-    const stdoutChunks: Buffer[] = [];
-    const stderrChunks: Buffer[] = [];
-    let settled = false;
-    let timedOut = false;
+  const isolatedCwd = mkdtempSync(join(tmpdir(), 'usage-guard-cls-'));
+  try {
+    return await new Promise<ExecRunnerResult>((resolve) => {
+      let stdoutBytes = 0;
+      let stderrBytes = 0;
+      const stdoutChunks: Buffer[] = [];
+      const stderrChunks: Buffer[] = [];
+      let settled = false;
+      let timedOut = false;
 
-    const finish = (result: ExecRunnerResult): void => {
-      if (settled) return;
-      settled = true;
-      resolve(result);
-    };
+      const finish = (result: ExecRunnerResult): void => {
+        if (settled) return;
+        settled = true;
+        resolve(result);
+      };
 
-    let child;
+      let child;
+      try {
+        child = spawn(req.command, [...req.args], {
+          cwd: isolatedCwd,
+          stdio: ['pipe', 'pipe', 'pipe'],
+          shell: false,
+        });
+      } catch (err) {
+        finish({
+          exitCode: -1,
+          stdout: '',
+          stderr: err instanceof Error ? err.message : String(err),
+        });
+        return;
+      }
+
+      let killTimer: NodeJS.Timeout | undefined;
+      const timer = setTimeout(() => {
+        timedOut = true;
+        child.kill('SIGTERM');
+        killTimer = setTimeout(() => {
+          child.kill('SIGKILL');
+        }, 2_000);
+        killTimer.unref?.();
+      }, req.timeoutMs);
+      timer.unref?.();
+
+      const clearTimers = (): void => {
+        clearTimeout(timer);
+        if (killTimer) clearTimeout(killTimer);
+      };
+
+      child.stdout?.on('data', (chunk: Buffer) => {
+        if (stdoutBytes >= MAX_OUTPUT_BYTES) return;
+        const slice = chunk.subarray(0, MAX_OUTPUT_BYTES - stdoutBytes);
+        stdoutChunks.push(slice);
+        stdoutBytes += slice.byteLength;
+      });
+
+      child.stderr?.on('data', (chunk: Buffer) => {
+        if (stderrBytes >= MAX_OUTPUT_BYTES) return;
+        const slice = chunk.subarray(0, MAX_OUTPUT_BYTES - stderrBytes);
+        stderrChunks.push(slice);
+        stderrBytes += slice.byteLength;
+      });
+
+      child.on('error', (err) => {
+        clearTimers();
+        finish({
+          exitCode: -1,
+          stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+          stderr: err.message,
+          ...(timedOut ? { timedOut: true } : {}),
+        });
+      });
+
+      child.on('close', (code) => {
+        clearTimers();
+        finish({
+          exitCode: code,
+          stdout: Buffer.concat(stdoutChunks).toString('utf8'),
+          stderr: Buffer.concat(stderrChunks).toString('utf8'),
+          ...(timedOut ? { timedOut: true } : {}),
+        });
+      });
+
+      child.stdin?.on('error', () => {
+        // Ignore EPIPE if process exits early
+      });
+      child.stdin?.end(req.stdin, 'utf8');
+    });
+  } finally {
     try {
-      child = spawn(req.command, [...req.args], {
-        stdio: ['pipe', 'pipe', 'pipe'],
-        shell: false,
-      });
-    } catch (err) {
-      finish({
-        exitCode: -1,
-        stdout: '',
-        stderr: err instanceof Error ? err.message : String(err),
-      });
-      return;
+      rmSync(isolatedCwd, { recursive: true, force: true });
+    } catch {
+      // Best-effort cleanup of empty isolated temp directory
     }
-
-    let killTimer: NodeJS.Timeout | undefined;
-    const timer = setTimeout(() => {
-      timedOut = true;
-      child.kill('SIGTERM');
-      killTimer = setTimeout(() => {
-        child.kill('SIGKILL');
-      }, 2_000);
-      killTimer.unref?.();
-    }, req.timeoutMs);
-    timer.unref?.();
-
-    const clearTimers = (): void => {
-      clearTimeout(timer);
-      if (killTimer) clearTimeout(killTimer);
-    };
-
-    child.stdout?.on('data', (chunk: Buffer) => {
-      if (stdoutBytes >= MAX_OUTPUT_BYTES) return;
-      const slice = chunk.subarray(0, MAX_OUTPUT_BYTES - stdoutBytes);
-      stdoutChunks.push(slice);
-      stdoutBytes += slice.byteLength;
-    });
-
-    child.stderr?.on('data', (chunk: Buffer) => {
-      if (stderrBytes >= MAX_OUTPUT_BYTES) return;
-      const slice = chunk.subarray(0, MAX_OUTPUT_BYTES - stderrBytes);
-      stderrChunks.push(slice);
-      stderrBytes += slice.byteLength;
-    });
-
-    child.on('error', (err) => {
-      clearTimers();
-      finish({
-        exitCode: -1,
-        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-        stderr: err.message,
-        ...(timedOut ? { timedOut: true } : {}),
-      });
-    });
-
-    child.on('close', (code) => {
-      clearTimers();
-      finish({
-        exitCode: code,
-        stdout: Buffer.concat(stdoutChunks).toString('utf8'),
-        stderr: Buffer.concat(stderrChunks).toString('utf8'),
-        ...(timedOut ? { timedOut: true } : {}),
-      });
-    });
-
-    child.stdin?.on('error', () => {
-      // Ignore EPIPE if process exits early
-    });
-    child.stdin?.end(req.stdin, 'utf8');
-  });
+  }
 }
 
 export function createLightweightSemanticClassifier(
@@ -491,7 +529,7 @@ export function createLightweightSemanticClassifier(
   };
 
   return {
-    name: `lightweight:${config.policy.harness}:${config.policy.provider}:${config.policy.model}:${config.policy.effort}`,
+    name: `lightweight:${config.policy.harness}:${config.policy.provider}:${config.policy.model}:${config.policy.effort ?? 'fixed'}`,
 
     getCallsMade(): number {
       return callsMade;

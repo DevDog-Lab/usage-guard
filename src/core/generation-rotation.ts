@@ -15,8 +15,30 @@ import type { AgentSurface, PolicyEvaluation } from './types.ts';
 
 export type CoordinatorBindingStatus = 'active' | 'draining' | 'fenced' | 'retired';
 
+export type EffortSupportKind = 'supported' | 'unsupported_fixed' | 'unknown';
+
+export type EffortVerificationStatus = 'verified' | 'admitted_only' | 'unverified';
+
+export interface PostLaunchSettingsCheckInput {
+  readonly sessionId: string | null;
+  readonly worktreeId: string | null;
+  readonly harness: string | null;
+  readonly model: string | null;
+  readonly effort: string | null;
+  readonly effortVerificationStatus?: EffortVerificationStatus;
+}
+
+export interface PostLaunchSettingsCheckResult {
+  readonly ok: boolean;
+  readonly mismatches: readonly string[];
+  readonly verificationLevel: EffortVerificationStatus;
+  readonly checkedFields: readonly string[];
+}
+
 export interface CoordinatorGenerationBinding {
   readonly projectId: string;
+  readonly projectName?: string | null;
+  readonly workspaceName?: string | null;
   readonly worktreeId: string;
   readonly runId: string;
   readonly coordinatorSessionId: string | null;
@@ -26,6 +48,7 @@ export interface CoordinatorGenerationBinding {
   readonly accountFingerprint: string | null;
   readonly model: string | null;
   readonly effort: string | null;
+  readonly effortSupport?: EffortSupportKind;
   readonly surface: AgentSurface;
   readonly generation: number;
   readonly status: CoordinatorBindingStatus;
@@ -214,12 +237,15 @@ export interface RotationAuditEvent {
 
 export interface RotationCandidateSpec {
   readonly projectId: string;
+  readonly projectName?: string | null;
+  readonly workspaceName?: string | null;
   readonly worktreeId: string;
   readonly harness: string;
   readonly provider: string;
   readonly accountFingerprint: string | null;
   readonly model: string | null;
   readonly effort: string | null;
+  readonly effortSupport?: EffortSupportKind;
   readonly surface: AgentSurface;
   readonly handoffPath: string | null;
   readonly handoffHash: string | null;
@@ -271,6 +297,7 @@ export interface GenerationRotationRecord {
   readonly completedTaskIds: readonly string[];
   readonly carriedDependencies: Record<string, readonly string[]>;
   readonly candidate: RotationCandidateSpec | null;
+  readonly postLaunchVerification?: PostLaunchSettingsCheckResult | null;
   readonly events: readonly RotationAuditEvent[];
   readonly createdAt: number;
   readonly updatedAt: number;
@@ -420,6 +447,7 @@ export interface ActivateNewGenerationInput {
   readonly safetyGate: SharedSafetyGateInput;
   readonly launchResult: CandidateLaunchResult;
   readonly verifiedLaunchReceipt?: boolean;
+  readonly postLaunchVerification?: PostLaunchSettingsCheckResult | null;
   readonly now: number;
 }
 
@@ -599,17 +627,114 @@ function appendEvent(
   return [...record.events, event];
 }
 
-function validateCandidateIntegrity(candidate: RotationCandidateSpec): string | null {
+export function validateCandidateIntegrity(candidate: RotationCandidateSpec): string | null {
   if (!candidate.projectId.trim()) return 'missing_project_id';
   if (!candidate.worktreeId.trim()) return 'missing_worktree_id';
-  if (!candidate.harness.trim()) return 'missing_harness';
-  if (!candidate.provider.trim()) return 'missing_provider';
-  if (candidate.effort && !candidate.model) return 'effort_without_model';
+  const harness = candidate.harness.trim();
+  if (!harness || harness.toLowerCase() === 'unknown') return 'missing_harness';
+  const provider = candidate.provider.trim();
+  if (!provider || provider.toLowerCase() === 'unknown') return 'missing_provider';
+  const model = typeof candidate.model === 'string' ? candidate.model.trim() : '';
+  if (!model) return 'missing_model';
+  const effortSupport: EffortSupportKind = candidate.effortSupport ?? 'unknown';
+  const hasEffort =
+    typeof candidate.effort === 'string' && candidate.effort.trim().length > 0;
+  if (effortSupport === 'unsupported_fixed') {
+    if (candidate.effort !== null && candidate.effort !== undefined && hasEffort) {
+      return 'effort_unsupported_by_model';
+    }
+  } else if (!hasEffort) {
+    return 'missing_effort_or_unverified';
+  }
   if (!candidate.handoffPath || !candidate.handoffPath.trim()) return 'missing_handoff_path';
   if (!candidate.handoffHash || !candidate.handoffHash.trim()) return 'missing_handoff_hash';
   if (!candidate.uncommittedStateVerified) return 'uncommitted_state_unverified';
   if (candidate.hasUncommittedConflicts === true) return 'uncommitted_conflicts_present';
   return null;
+}
+
+/**
+ * Verifies observed launched session settings against the prepared candidate spec.
+ * Never claims `verified` when backend effort was not observed for an effort-bearing model.
+ */
+export function verifyLaunchedSessionSettings(
+  candidate: RotationCandidateSpec,
+  observed: PostLaunchSettingsCheckInput,
+): PostLaunchSettingsCheckResult {
+  const mismatches: string[] = [];
+  const checkedFields: string[] = ['sessionId'];
+
+  const observedSessionId =
+    typeof observed.sessionId === 'string' ? observed.sessionId.trim() : '';
+  if (!observedSessionId) {
+    mismatches.push('missing_session_id');
+  }
+
+  const observedWorktreeId =
+    typeof observed.worktreeId === 'string' ? observed.worktreeId.trim() : '';
+  if (observedWorktreeId) {
+    checkedFields.push('worktreeId');
+    if (observedWorktreeId !== candidate.worktreeId.trim()) {
+      mismatches.push(
+        `worktree_mismatch:expected=${candidate.worktreeId.trim()},observed=${observedWorktreeId}`,
+      );
+    }
+  }
+
+  const observedHarness =
+    typeof observed.harness === 'string' ? observed.harness.trim() : '';
+  if (observedHarness) {
+    checkedFields.push('harness');
+    if (observedHarness.toLowerCase() !== candidate.harness.trim().toLowerCase()) {
+      mismatches.push(
+        `harness_mismatch:expected=${candidate.harness.trim()},observed=${observedHarness}`,
+      );
+    }
+  }
+
+  const observedModel = typeof observed.model === 'string' ? observed.model.trim() : '';
+  if (observedModel) {
+    checkedFields.push('model');
+    const expectedModel = (candidate.model ?? '').trim();
+    if (observedModel !== expectedModel) {
+      mismatches.push(
+        `model_mismatch:expected=${expectedModel || 'none'},observed=${observedModel}`,
+      );
+    }
+  }
+
+  const effortSupport: EffortSupportKind = candidate.effortSupport ?? 'unknown';
+  const observedEffort =
+    typeof observed.effort === 'string' ? observed.effort.trim() : '';
+  if (effortSupport !== 'unsupported_fixed' && observedEffort) {
+    checkedFields.push('effort');
+    const expectedEffort = (candidate.effort ?? '').trim();
+    if (observedEffort.toLowerCase() !== expectedEffort.toLowerCase()) {
+      mismatches.push(
+        `effort_mismatch:expected=${expectedEffort || 'none'},observed=${observedEffort}`,
+      );
+    }
+  }
+
+  let verificationLevel: EffortVerificationStatus;
+  if (observed.effortVerificationStatus === 'unverified') {
+    verificationLevel = 'unverified';
+  } else if (observed.effortVerificationStatus === 'admitted_only') {
+    verificationLevel = 'admitted_only';
+  } else if (effortSupport === 'unsupported_fixed') {
+    verificationLevel = 'verified';
+  } else if (observedEffort) {
+    verificationLevel = 'verified';
+  } else {
+    verificationLevel = 'unverified';
+  }
+
+  return {
+    ok: mismatches.length === 0,
+    mismatches,
+    verificationLevel,
+    checkedFields,
+  };
 }
 
 // ---------------------------------------------------------------------------
@@ -1813,6 +1938,38 @@ export class GenerationRotationEngine {
       return { ok: false, record, reason: receiptError };
     }
 
+    // Fail closed if post-launch verification explicitly detected a settings mismatch.
+    if (input.postLaunchVerification && input.postLaunchVerification.ok === false) {
+      const mismatchSummary =
+        input.postLaunchVerification.mismatches.join('; ') || 'post_launch_settings_mismatch';
+      const blocked: GenerationRotationRecord = {
+        ...record,
+        phase: 'blocked',
+        priorPhaseBeforeBlock: 'old_fenced',
+        newRunId: input.launchResult.newRunId,
+        newSessionId: input.launchResult.newSessionId,
+        newHandle: input.launchResult.newHandle,
+        launchAttempted: true,
+        launchOutcomeUncertain: false,
+        launchState: 'verified',
+        blockReason: 'post_launch_settings_mismatch',
+        holdReason: mismatchSummary,
+        holdBothGenerations: true,
+        postLaunchVerification: input.postLaunchVerification,
+        events: appendEvent(
+          record,
+          'blocked',
+          'post_launch_settings_mismatch',
+          mismatchSummary,
+          input.now,
+          record.toGeneration,
+        ),
+        updatedAt: input.now,
+      };
+      this.rotations.set(blocked.rotationId, blocked);
+      return { ok: false, record: blocked, reason: 'post_launch_settings_mismatch' };
+    }
+
     const updated: GenerationRotationRecord = {
       ...record,
       phase: 'new_active',
@@ -1822,6 +1979,9 @@ export class GenerationRotationEngine {
       launchAttempted: true,
       launchOutcomeUncertain: false,
       launchState: 'verified',
+      ...(input.postLaunchVerification !== undefined
+        ? { postLaunchVerification: input.postLaunchVerification }
+        : {}),
       blockReason: null,
       holdReason: null,
       holdBothGenerations: false,
@@ -1829,7 +1989,9 @@ export class GenerationRotationEngine {
         record,
         'new_active',
         'new_generation_activated',
-        `Activated generation ${record.toGeneration} on run ${input.launchResult.newRunId}`,
+        input.postLaunchVerification
+          ? `Activated generation ${record.toGeneration} on run ${input.launchResult.newRunId} (settings=${input.postLaunchVerification.verificationLevel})`
+          : `Activated generation ${record.toGeneration} on run ${input.launchResult.newRunId}`,
         input.now,
         record.toGeneration,
       ),
@@ -1840,6 +2002,12 @@ export class GenerationRotationEngine {
     if (record.candidate) {
       this.registerCoordinatorBinding({
         projectId: record.candidate.projectId,
+        ...(record.candidate.projectName !== undefined
+          ? { projectName: record.candidate.projectName }
+          : {}),
+        ...(record.candidate.workspaceName !== undefined
+          ? { workspaceName: record.candidate.workspaceName }
+          : {}),
         worktreeId: record.candidate.worktreeId,
         runId: input.launchResult.newRunId,
         coordinatorSessionId: input.launchResult.newSessionId,
@@ -1849,6 +2017,9 @@ export class GenerationRotationEngine {
         accountFingerprint: record.candidate.accountFingerprint,
         model: record.candidate.model,
         effort: record.candidate.effort,
+        ...(record.candidate.effortSupport !== undefined
+          ? { effortSupport: record.candidate.effortSupport }
+          : {}),
         surface: record.candidate.surface,
         generation: record.toGeneration,
         status: 'active',
@@ -2059,12 +2230,15 @@ export class GenerationRotationEngine {
       return { ok: false, record, reason: `invalid_phase:${record.phase}` };
     }
 
-    // Never auto-clear uncertain launch fences or native chat hard-fence blocks via safety hold resume.
+    // Never auto-clear uncertain launch fences, native chat hard-fence blocks, or post-launch mismatches.
     if (record.launchOutcomeUncertain) {
       return { ok: false, record, reason: 'launch_outcome_uncertain_fenced' };
     }
     if (record.blockReason === 'native_chat_hard_fence_unavailable') {
       return { ok: false, record, reason: 'native_chat_hard_fence_unavailable' };
+    }
+    if (record.blockReason === 'post_launch_settings_mismatch') {
+      return { ok: false, record, reason: 'post_launch_settings_mismatch' };
     }
 
     const gate = evaluateSharedSafetyGate(input.safetyGate);

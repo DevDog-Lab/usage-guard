@@ -30,6 +30,8 @@ import {
   createLightweightSemanticClassifier,
   type ExecRunner,
   type SemanticClassifierConfig,
+  type SemanticClassifierEffort,
+  type SemanticClassifierHarness,
 } from './adapters/context/semantic-classifier.ts';
 import {
   listAntigravitySessionContexts,
@@ -46,7 +48,9 @@ import {
 } from './adapters/execution/legacy-conflict.ts';
 import {
   OrcaOrchestrationCliBridge,
+  type AgentModelDescriptor,
   type AgentSessionMetadata,
+  type AgentSessionShowInfo,
   type OrchestrationGateRecord,
   type OrchestrationTaskRecord,
 } from './adapters/execution/orchestration-cli.ts';
@@ -87,8 +91,10 @@ import {
   isVerifiedNonWorkingSessionState,
   makeCoordinatorBindingKey,
   SAFETY_GATE_PRECEDENCE,
+  verifyLaunchedSessionSettings,
   type CandidateLaunchResult,
   type CoordinatorGenerationBinding,
+  type EffortSupportKind,
   type GenerationRotationRecord,
   type ProjectContextGuardMode,
   type RotationTransitionResult,
@@ -102,6 +108,8 @@ import {
   HandoffSyncController,
   ingestSettledWorkerResults,
   renderCoordinatorHandoff,
+  type HandoffDecision,
+  type HandoffReference,
   type HandoffState,
   type HandoffTaskItem,
   type SettledWorkerReport,
@@ -170,6 +178,7 @@ import { resolveLocale } from './i18n/index.ts';
 import type {
   ContextGuardDashboardSummary,
   DashboardSnapshot,
+  DiscoveredProjectView,
   GuardHealthSummary,
   PanelCoordinatorView,
   PanelStandaloneChatView,
@@ -490,12 +499,306 @@ export function buildSuccessorBootPrompt(input: {
 
 const MAX_JSONL_FILES_PER_TICK = 10;
 
+export const GENERATED_ARCHIVE_MARKER = '<!-- usage-guard:generated-archive -->';
+
 export function extractWorkspacePathFromWorktreeId(worktreeId: string | null): string | null {
   if (!worktreeId || !worktreeId.trim()) return null;
   const idx = worktreeId.indexOf('::');
   const rawPath = idx >= 0 ? worktreeId.slice(idx + 2).trim() : worktreeId.trim();
   if (!rawPath || !isAbsolute(rawPath)) return null;
   return rawPath;
+}
+
+/**
+ * Resolves a canonical project identity key, preferring realpath-normalized workspace root paths
+ * from `worktreeId` / `projectRoot` so same-name repositories and multi-worktree setups never collide.
+ */
+export function resolveCanonicalProjectKey(
+  input: {
+    readonly worktreeId?: string | null;
+    readonly projectRoot?: string | null;
+    readonly projectId?: string | null;
+  },
+  allowedRoots?: readonly string[],
+): string {
+  const normalizeAbs = (rawPath: string): string => {
+    const trimmed = rawPath.trim();
+    if (!trimmed || !isAbsolute(trimmed)) return '';
+    if (allowedRoots && allowedRoots.length > 0) {
+      const checked = validateAllowedProjectRoot(trimmed, allowedRoots);
+      if (checked.ok && checked.realPath) return checked.realPath;
+    }
+    try {
+      return realpathSync(resolve(trimmed));
+    } catch {
+      return resolve(trimmed);
+    }
+  };
+
+  const wsPath = extractWorkspacePathFromWorktreeId(input.worktreeId ?? null);
+  if (wsPath) {
+    const key = normalizeAbs(wsPath);
+    if (key) return key;
+  }
+  if (typeof input.projectRoot === 'string' && input.projectRoot.trim()) {
+    const key = normalizeAbs(input.projectRoot);
+    if (key) return key;
+  }
+  if (typeof input.projectId === 'string' && input.projectId.trim()) {
+    const trimmed = input.projectId.trim();
+    if (isAbsolute(trimmed)) {
+      const key = normalizeAbs(trimmed);
+      if (key) return key;
+    }
+    return trimmed;
+  }
+  return '';
+}
+
+/**
+ * Resolves a project override by checking:
+ * 1) Exact canonical real path
+ * 2) Exact worktreeId
+ * 3) Exact projectId (preserving legacy configs while NEVER matching bare basenames across workspaces)
+ */
+export function resolveProjectOverride(
+  cgCfg: ContextGuardConfig,
+  lookup: {
+    readonly projectId?: string | null;
+    readonly worktreeId?: string | null;
+    readonly projectRoot?: string | null;
+  },
+): ProjectContextGuardOverride | null {
+  const matchNormalizedAbs = (raw: string): ProjectContextGuardOverride | null => {
+    if (!raw || !isAbsolute(raw)) return null;
+    let targetReal: string;
+    try {
+      targetReal = realpathSync(resolve(raw));
+    } catch {
+      targetReal = resolve(raw);
+    }
+    for (const [k, v] of Object.entries(cgCfg.projectOverrides)) {
+      if (!isAbsolute(k)) continue;
+      try {
+        if (realpathSync(resolve(k)) === targetReal) return v;
+      } catch {
+        if (resolve(k) === targetReal) return v;
+      }
+    }
+    return null;
+  };
+
+  const canonicalKey = resolveCanonicalProjectKey(lookup);
+  if (canonicalKey && cgCfg.projectOverrides[canonicalKey]) {
+    return cgCfg.projectOverrides[canonicalKey]!;
+  }
+  if (canonicalKey && isAbsolute(canonicalKey)) {
+    const absMatch = matchNormalizedAbs(canonicalKey);
+    if (absMatch) return absMatch;
+  }
+  if (lookup.projectRoot && isAbsolute(lookup.projectRoot)) {
+    if (cgCfg.projectOverrides[lookup.projectRoot]) {
+      return cgCfg.projectOverrides[lookup.projectRoot]!;
+    }
+    const absMatch = matchNormalizedAbs(lookup.projectRoot);
+    if (absMatch) return absMatch;
+  }
+  if (lookup.worktreeId && lookup.worktreeId.trim()) {
+    const wt = lookup.worktreeId.trim();
+    if (cgCfg.projectOverrides[wt]) {
+      return cgCfg.projectOverrides[wt]!;
+    }
+  }
+  if (lookup.projectId && lookup.projectId.trim()) {
+    const pid = lookup.projectId.trim();
+    if (cgCfg.projectOverrides[pid]) {
+      return cgCfg.projectOverrides[pid]!;
+    }
+    if (isAbsolute(pid)) {
+      const absMatch = matchNormalizedAbs(pid);
+      if (absMatch) return absMatch;
+    }
+  }
+  return null;
+}
+
+/**
+ * Classifies effort configurability strictly from dynamically discovered model descriptors.
+ * Returns `'unsupported_fixed'` ONLY when `effortsKnown === true && efforts.length === 0`.
+ */
+export function resolveEffortSupportForModel(
+  models: readonly AgentModelDescriptor[] | undefined,
+  model: string | null,
+): EffortSupportKind {
+  if (!models || models.length === 0 || !model || !model.trim()) return 'unknown';
+  const target = model.trim().toLowerCase();
+  const matched = models.find(
+    (m) =>
+      m.id.trim().toLowerCase() === target ||
+      (m.resolvedModel !== null && m.resolvedModel.trim().toLowerCase() === target),
+  );
+  if (!matched) return 'unknown';
+  if (matched.effortsKnown && matched.efforts.length === 0) return 'unsupported_fixed';
+  if (matched.efforts.length > 0) return 'supported';
+  return 'unknown';
+}
+
+const VALID_SEMANTIC_HARNESSES: ReadonlySet<string> = new Set([
+  'claude',
+  'antigravity',
+  'codex',
+]);
+const VALID_SEMANTIC_EFFORTS: ReadonlySet<string> = new Set(['low', 'medium', 'high']);
+const SAFE_SEMANTIC_MODEL_RE = /^[A-Za-z0-9._:/-]+$/;
+
+function validateSemanticClassifierConfigInput(
+  raw: unknown,
+):
+  | { readonly ok: true; readonly config: SemanticClassifierConfig }
+  | { readonly ok: false; readonly reason: string } {
+  if (!raw || typeof raw !== 'object' || Array.isArray(raw)) {
+    return { ok: false, reason: 'semanticClassifier_must_be_object' };
+  }
+  const obj = raw as Record<string, unknown>;
+  if (typeof obj['enabled'] !== 'boolean') {
+    return { ok: false, reason: 'semanticClassifier_enabled_must_be_boolean' };
+  }
+  const policyRaw = obj['policy'];
+  if (!policyRaw || typeof policyRaw !== 'object' || Array.isArray(policyRaw)) {
+    return { ok: false, reason: 'semanticClassifier_policy_must_be_object' };
+  }
+  const pObj = policyRaw as Record<string, unknown>;
+  const harness = typeof pObj['harness'] === 'string' ? pObj['harness'].trim() : '';
+  if (!VALID_SEMANTIC_HARNESSES.has(harness)) {
+    return { ok: false, reason: 'semanticClassifier_invalid_harness' };
+  }
+  const provider = typeof pObj['provider'] === 'string' ? pObj['provider'].trim() : '';
+  if (!provider) {
+    return { ok: false, reason: 'semanticClassifier_invalid_provider' };
+  }
+  const model = typeof pObj['model'] === 'string' ? pObj['model'].trim() : '';
+  if (!model || !SAFE_SEMANTIC_MODEL_RE.test(model)) {
+    return { ok: false, reason: 'semanticClassifier_invalid_model' };
+  }
+  let effort: SemanticClassifierEffort | null = null;
+  if (pObj['effort'] === null || pObj['effort'] === undefined || pObj['effort'] === '') {
+    effort = null;
+  } else if (typeof pObj['effort'] === 'string' && VALID_SEMANTIC_EFFORTS.has(pObj['effort'])) {
+    effort = pObj['effort'] as SemanticClassifierEffort;
+  } else {
+    return { ok: false, reason: 'semanticClassifier_invalid_effort' };
+  }
+
+  let maxCallsPerRun: number | undefined;
+  if (obj['maxCallsPerRun'] !== undefined) {
+    if (
+      typeof obj['maxCallsPerRun'] !== 'number' ||
+      !Number.isInteger(obj['maxCallsPerRun']) ||
+      obj['maxCallsPerRun'] < 1 ||
+      obj['maxCallsPerRun'] > 50
+    ) {
+      return { ok: false, reason: 'semanticClassifier_invalid_maxCallsPerRun' };
+    }
+    maxCallsPerRun = obj['maxCallsPerRun'];
+  }
+
+  let approvedProviders: string[] | undefined;
+  if (obj['approvedProviders'] !== undefined) {
+    if (
+      !Array.isArray(obj['approvedProviders']) ||
+      !obj['approvedProviders'].every((x) => typeof x === 'string' && x.trim().length > 0)
+    ) {
+      return { ok: false, reason: 'semanticClassifier_invalid_approvedProviders' };
+    }
+    approvedProviders = obj['approvedProviders'].map((x) => x.trim());
+  }
+
+  let approvedHarnesses: SemanticClassifierHarness[] | undefined;
+  if (obj['approvedHarnesses'] !== undefined) {
+    if (
+      !Array.isArray(obj['approvedHarnesses']) ||
+      !obj['approvedHarnesses'].every(
+        (x) => typeof x === 'string' && VALID_SEMANTIC_HARNESSES.has(x),
+      )
+    ) {
+      return { ok: false, reason: 'semanticClassifier_invalid_approvedHarnesses' };
+    }
+    approvedHarnesses = obj['approvedHarnesses'] as SemanticClassifierHarness[];
+  }
+
+  if (obj['dryRunForbidsAi'] !== undefined && typeof obj['dryRunForbidsAi'] !== 'boolean') {
+    return { ok: false, reason: 'semanticClassifier_invalid_dryRunForbidsAi' };
+  }
+
+  let minConfidence: number | undefined;
+  if (obj['minConfidence'] !== undefined) {
+    if (
+      typeof obj['minConfidence'] !== 'number' ||
+      !Number.isFinite(obj['minConfidence']) ||
+      obj['minConfidence'] < 0 ||
+      obj['minConfidence'] > 1
+    ) {
+      return { ok: false, reason: 'semanticClassifier_invalid_minConfidence' };
+    }
+    minConfidence = obj['minConfidence'];
+  }
+
+  let maxExcerptChars: number | undefined;
+  if (obj['maxExcerptChars'] !== undefined) {
+    if (
+      typeof obj['maxExcerptChars'] !== 'number' ||
+      !Number.isInteger(obj['maxExcerptChars']) ||
+      obj['maxExcerptChars'] < 100
+    ) {
+      return { ok: false, reason: 'semanticClassifier_invalid_maxExcerptChars' };
+    }
+    maxExcerptChars = obj['maxExcerptChars'];
+  }
+
+  let timeoutMs: number | undefined;
+  if (obj['timeoutMs'] !== undefined) {
+    if (
+      typeof obj['timeoutMs'] !== 'number' ||
+      !Number.isInteger(obj['timeoutMs']) ||
+      obj['timeoutMs'] < 1
+    ) {
+      return { ok: false, reason: 'semanticClassifier_invalid_timeoutMs' };
+    }
+    timeoutMs = obj['timeoutMs'];
+  }
+
+  return {
+    ok: true,
+    config: {
+      enabled: obj['enabled'],
+      policy: {
+        harness: harness as SemanticClassifierHarness,
+        provider,
+        model,
+        effort,
+      },
+      ...(maxCallsPerRun !== undefined ? { maxCallsPerRun } : {}),
+      ...(approvedProviders !== undefined ? { approvedProviders } : {}),
+      ...(approvedHarnesses !== undefined ? { approvedHarnesses } : {}),
+      ...(obj['dryRunForbidsAi'] !== undefined
+        ? { dryRunForbidsAi: obj['dryRunForbidsAi'] as boolean }
+        : {}),
+      ...(minConfidence !== undefined ? { minConfidence } : {}),
+      ...(maxExcerptChars !== undefined ? { maxExcerptChars } : {}),
+      ...(timeoutMs !== undefined ? { timeoutMs } : {}),
+    },
+  };
+}
+
+function inferAccountFingerprintFromUsage(
+  provider: string,
+  snapshots: readonly UsageSnapshot[],
+): string | null {
+  const norm = normalizeQuotaProviderId(provider);
+  const matched = snapshots.find(
+    (s) => normalizeQuotaProviderId(s.provider) === norm && s.accountFingerprint?.trim(),
+  );
+  return matched?.accountFingerprint?.trim() || null;
 }
 
 export function validateAllowedProjectRoot(
@@ -1195,9 +1498,24 @@ export interface ContextGuardRuntimeDeps {
     record: GenerationRotationRecord,
   ) => Promise<RotationCheckpointVerification>;
   readonly listWorkersStrict?: () => Promise<StrictListResult<OrchestrationWorkerSnapshot>>;
-  readonly listSessionsStrict?: () => Promise<StrictListResult<{ orcaSessionId: string; state: string | null }>>;
+  readonly listSessionsStrict?: () => Promise<
+    StrictListResult<{ orcaSessionId: string; state: string | null; worktreeId?: string | null }>
+  >;
   readonly listRunTasksStrict?: (runId: string) => Promise<StrictListResult<OrchestrationTaskRecord>>;
   readonly listRunGatesStrict?: (runId: string) => Promise<StrictListResult<OrchestrationGateRecord>>;
+  /** Optional dynamic model discovery hook (`orca agent models`). */
+  readonly listAgentModels?: (agent: string) => Promise<StrictListResult<AgentModelDescriptor>>;
+  /** Optional single-session metadata hook (`orca agent show`). */
+  readonly showAgentSession?: (sessionId: string) => Promise<
+    | { readonly ok: true; readonly session: AgentSessionShowInfo }
+    | { readonly ok: false; readonly error: string }
+  >;
+  /** Optional cached dynamic model catalog for dashboard summary & fast lookup. */
+  readonly getAvailableModels?: () => Record<string, readonly AgentModelDescriptor[]>;
+  /** Optional discovered projects catalog for unified panel opt-in rows. */
+  readonly getDiscoveredProjects?: () => readonly DiscoveredProjectView[];
+  /** Optional Orca Run objective lookup for deterministic handoff enrichment. */
+  readonly getRunObjective?: (runId: string) => Promise<string | null>;
   /**
    * Option B runtime hooks. All optional: when any hook is absent the runtime keeps the Option A
    * (explicit operator confirmation) behavior and never sends a stop or launches anything.
@@ -1222,6 +1540,10 @@ export interface ContextGuardRuntimeDeps {
     readonly uncertain?: boolean;
     readonly error?: string;
     readonly terminalHandle?: string | null;
+    readonly model?: string | null;
+    readonly effort?: string | null;
+    readonly worktreeId?: string | null;
+    readonly agent?: string | null;
   }>;
   readonly createRun?: (objective: string) => Promise<{
     readonly ok: boolean;
@@ -1328,15 +1650,6 @@ export function sanitizeRotationReason(
     : 'other_redacted';
 }
 
-function getProjectOverride(
-  config: ContextGuardConfig,
-  projectKey: string | null,
-): ProjectContextGuardOverride | null {
-  if (!projectKey) return null;
-  // Exact canonical key match ONLY — never match by bare basename across workspaces!
-  return config.projectOverrides[projectKey] ?? null;
-}
-
 function encodeClaudeProjectDirName(workspacePath: string): string {
   return workspacePath.replace(/[^a-zA-Z0-9]/g, '-');
 }
@@ -1364,8 +1677,42 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
   let zeroChangeSkips = 0;
   const handoffControllers = new Map<string, HandoffSyncController>();
   const projectHandoffStates = new Map<string, HandoffState>();
+  // Hydrate persistent per-project handoff states on runtime creation so restarts/rotations keep progress
+  const initialPersistedHandoffs = deps.getState().projectHandoffStates;
+  if (initialPersistedHandoffs) {
+    for (const [k, v] of Object.entries(initialPersistedHandoffs)) {
+      projectHandoffStates.set(k, v);
+    }
+  }
+  const modelCatalogCache = new Map<string, readonly AgentModelDescriptor[]>();
   let handoffReconcileInFlight = false;
   const inspectGitState = deps.inspectGitWorktreeState ?? inspectGitWorktreeState;
+
+  const getModelsForHarness = async (
+    harness: string,
+  ): Promise<readonly AgentModelDescriptor[] | undefined> => {
+    const key = harness.trim().toLowerCase();
+    if (!key) return undefined;
+    const fromHost = deps.getAvailableModels?.();
+    if (fromHost && fromHost[key] && fromHost[key]!.length > 0) {
+      modelCatalogCache.set(key, fromHost[key]!);
+      return fromHost[key];
+    }
+    const cached = modelCatalogCache.get(key);
+    if (cached && cached.length > 0) return cached;
+    if (deps.listAgentModels) {
+      try {
+        const res = await deps.listAgentModels(key);
+        if (res.ok) {
+          modelCatalogCache.set(key, res.items);
+          return res.items;
+        }
+      } catch {
+        // Fail closed to 'unknown' effortSupport
+      }
+    }
+    return cached;
+  };
 
   const getHandoffController = (realRoot: string): HandoffSyncController => {
     let ctrl = handoffControllers.get(realRoot);
@@ -1462,28 +1809,317 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     return null;
   };
 
-  const buildInitialHandoffState = (realRoot: string): HandoffState => ({
-    goal: `Maintain verified continuity for ${basename(realRoot) || realRoot}.`,
-    currentPosition: 'Active coordinated session.',
-    completedItems: [],
-    inProgressItems: [],
-    todoItems: [],
-    nextPriorityTasks: [],
-    dependenciesAndBlockers: [],
-    decisionsWithRationale: [],
-    userConstraintsAndProhibitions: extractPreservedConstraintLines(realRoot),
-    changedFilesAndRefs: [],
-    verificationStatus: {
-      passedTests: [],
-      remainingChecks: [],
-    },
-    uncommittedState: '(not inspected yet)',
-    resumeInstructions:
-      'Read this managed handoff document, inspect `git status`, verify active tasks/blockers, and continue without duplicating settled work.',
-    archivePath: 'docs/archive/completed-tasks.md',
-    ingestedDispatchIds: [],
-    ingestedTaskIds: [],
-  });
+  const resolveOwnedArchivePath = (realRoot: string): string => {
+    const primary = 'docs/archive/completed-tasks.md';
+    const fallback = 'docs/archive/usage-guard-completed-tasks.md';
+    const checkOwned = (relPath: string): boolean => {
+      const read = readFileNoFollowIfExists(realRoot, relPath);
+      if (!read.ok) return false;
+      if (!read.exists) return true;
+      return Boolean(read.content && read.content.includes(GENERATED_ARCHIVE_MARKER));
+    };
+    if (checkOwned(primary)) return primary;
+    if (checkOwned(fallback)) return fallback;
+    return fallback;
+  };
+
+  const extractSectionBullets = (content: string, headingRe: RegExp, maxItems: number): readonly string[] => {
+    const lines = content.split(/\r?\n/);
+    const out: string[] = [];
+    let inSection = false;
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      const headingMatch = /^(#{1,6})\s+(.+)$/.exec(line);
+      if (headingMatch) {
+        inSection = headingRe.test(headingMatch[2] ?? '');
+        continue;
+      }
+      if (!inSection || !line) continue;
+      const bulletMatch = /^[-*+]\s+(.+)$/.exec(line) ?? /^\d+\.\s+(.+)$/.exec(line);
+      if (bulletMatch?.[1]) {
+        const cleaned = redactSensitiveText(bulletMatch[1].trim()).slice(0, 240);
+        if (cleaned) out.push(cleaned);
+        if (out.length >= maxItems) break;
+      }
+    }
+    return out;
+  };
+
+  const extractSectionParagraph = (content: string, headingRe: RegExp): string | null => {
+    const lines = content.split(/\r?\n/);
+    let inSection = false;
+    const para: string[] = [];
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      const headingMatch = /^(#{1,6})\s+(.+)$/.exec(line);
+      if (headingMatch) {
+        if (inSection && para.length > 0) break;
+        inSection = headingRe.test(headingMatch[2] ?? '');
+        continue;
+      }
+      if (!inSection) continue;
+      if (!line) {
+        if (para.length > 0) break;
+        continue;
+      }
+      if (/^<!--/.test(line)) continue;
+      para.push(line.replace(/^[-*+]\s+/, ''));
+      if (para.join(' ').length >= 300) break;
+    }
+    const text = redactSensitiveText(para.join(' ').trim()).slice(0, 320);
+    return text || null;
+  };
+
+  const extractFirstParagraph = (content: string): string | null => {
+    const lines = content.split(/\r?\n/);
+    const para: string[] = [];
+    for (const rawLine of lines) {
+      const line = rawLine.trim();
+      if (!line) {
+        if (para.length > 0) break;
+        continue;
+      }
+      if (/^#/.test(line) || /^<!--/.test(line) || /^```/.test(line) || /^!\[/.test(line)) {
+        if (para.length > 0) break;
+        continue;
+      }
+      para.push(line);
+      if (para.join(' ').length >= 260) break;
+    }
+    const text = redactSensitiveText(para.join(' ').trim()).slice(0, 320);
+    return text || null;
+  };
+
+  const extractDocFileRefs = (content: string, maxItems: number): readonly HandoffReference[] => {
+    const refs: HandoffReference[] = [];
+    const seen = new Set<string>();
+    const re = /`((?:src|docs|test|scripts|lib|app|packages)\/[A-Za-z0-9_./-]+\.[A-Za-z0-9]+)`/g;
+    let m: RegExpExecArray | null;
+    while ((m = re.exec(content)) !== null) {
+      const rel = m[1]!;
+      if (seen.has(rel) || isSecretFilename(basename(rel))) continue;
+      seen.add(rel);
+      refs.push({ title: basename(rel), path: rel });
+      if (refs.length >= maxItems) break;
+    }
+    return refs;
+  };
+
+  const buildInitialHandoffState = (realRoot: string, runObjective?: string | null): HandoffState => {
+    const managedRel = resolveManagedHandoffPath(realRoot);
+    const docPaths = Array.from(
+      new Set([
+        managedRel,
+        'docs/DEV_STATUS.md',
+        'USAGE_GUARD_REQUIREMENTS.md',
+        'docs/ARCHITECTURE.md',
+        'README.md',
+        'AGENTS.md',
+        'CLAUDE.md',
+        'GEMINI.md',
+      ]),
+    );
+
+    const loadedDocs = new Map<string, string>();
+    for (const rel of docPaths) {
+      const read = readFileNoFollowIfExists(realRoot, rel);
+      if (read.ok && read.exists && read.content && read.content.trim()) {
+        loadedDocs.set(rel, read.content);
+      }
+    }
+
+    // 1. Goal: Orca Run objective -> Goal/Objective section -> first descriptive README/requirements paragraph
+    let goal: string | null =
+      runObjective && runObjective.trim()
+        ? redactSensitiveText(runObjective.trim()).slice(0, 320)
+        : null;
+    if (!goal) {
+      for (const rel of [managedRel, 'docs/DEV_STATUS.md', 'USAGE_GUARD_REQUIREMENTS.md', 'docs/ARCHITECTURE.md', 'README.md']) {
+        const content = loadedDocs.get(rel);
+        if (!content) continue;
+        const found = extractSectionParagraph(content, /(goal|objective|overview|purpose|目的|ゴール|概要)/i);
+        if (found) {
+          goal = found;
+          break;
+        }
+      }
+    }
+    if (!goal) {
+      for (const rel of ['README.md', 'USAGE_GUARD_REQUIREMENTS.md', 'docs/DEV_STATUS.md']) {
+        const content = loadedDocs.get(rel);
+        if (!content) continue;
+        const found = extractFirstParagraph(content);
+        if (found) {
+          goal = found;
+          break;
+        }
+      }
+    }
+
+    // 2. Decisions with rationale from ADR / Decision sections
+    const decisions: HandoffDecision[] = [];
+    const seenDecisions = new Set<string>();
+    for (const rel of [managedRel, 'docs/ARCHITECTURE.md', 'docs/DEV_STATUS.md', 'USAGE_GUARD_REQUIREMENTS.md', 'README.md']) {
+      const content = loadedDocs.get(rel);
+      if (!content) continue;
+      const bullets = extractSectionBullets(content, /(decision|adr|rationale|決定事項|設計判断|方針)/i, 8);
+      for (const b of bullets) {
+        const norm = b.toLowerCase();
+        if (seenDecisions.has(norm)) continue;
+        seenDecisions.add(norm);
+        const parts = b.split(/\s*(?:—|--|:\s*rationale:?|理由[:：])\s*/i);
+        const decisionText = (parts[0] ?? b).trim();
+        const rationaleText = (parts.slice(1).join(' — ') || `Recorded in ${rel}`).trim();
+        decisions.push({
+          decision: decisionText,
+          rationale: rationaleText,
+          refs: [{ title: basename(rel), path: rel }],
+        });
+        if (decisions.length >= 12) break;
+      }
+      if (decisions.length >= 12) break;
+    }
+
+    // 3. Constraints & prohibitions from AGENTS.md / CLAUDE.md / GEMINI.md
+    const constraints: string[] = [];
+    const seenConstraints = new Set<string>();
+    const addConstraint = (line: string): void => {
+      const cleaned = redactSensitiveText(line.trim()).slice(0, 240);
+      const norm = cleaned.toLowerCase();
+      if (!cleaned || seenConstraints.has(norm)) return;
+      seenConstraints.add(norm);
+      constraints.push(cleaned);
+    };
+    for (const rel of ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md']) {
+      const content = loadedDocs.get(rel);
+      if (!content) continue;
+      const sectionRules = extractSectionBullets(
+        content,
+        /(constraint|prohibition|rule|policy|must|never|safety|制約|禁止|方針|原則|ルール)/i,
+        10,
+      );
+      for (const r of sectionRules) {
+        addConstraint(r);
+        if (constraints.length >= 15) break;
+      }
+      if (constraints.length < 15 && sectionRules.length === 0) {
+        for (const rawLine of content.split(/\r?\n/)) {
+          const m = /^[-*+]\s+(.+)$/.exec(rawLine.trim());
+          if (m?.[1] && /(never|must|do not|forbidden|prohibit|禁止|厳守|しない)/i.test(m[1])) {
+            addConstraint(m[1]);
+            if (constraints.length >= 15) break;
+          }
+        }
+      }
+    }
+    if (constraints.length === 0) {
+      for (const line of extractPreservedConstraintLines(realRoot)) {
+        addConstraint(line);
+      }
+    }
+
+    // 4. Verification status (passed tests & remaining checks) from status/handoff/README
+    const passedTests: string[] = [];
+    const remainingChecks: string[] = [];
+    const seenPassed = new Set<string>();
+    const seenRemaining = new Set<string>();
+    for (const rel of ['docs/DEV_STATUS.md', managedRel, 'README.md']) {
+      const content = loadedDocs.get(rel);
+      if (!content) continue;
+      const lines = content.split(/\r?\n/);
+      let inVerification = false;
+      for (const rawLine of lines) {
+        const line = rawLine.trim();
+        const hm = /^(#{1,6})\s+(.+)$/.exec(line);
+        if (hm) {
+          inVerification = /(verification|test|check|validation|検証|テスト|確認)/i.test(hm[2] ?? '');
+          continue;
+        }
+        if (!line) continue;
+        const passMatch =
+          /^[-*+]\s+\[x\]\s+(.+)$/i.exec(line) ??
+          /^[-*+]\s+PASS:\s*(.+)$/i.exec(line) ??
+          (inVerification ? /^[-*+]\s+(.+(?:pass|passed|ok|成功|合格|完了).*)$/i.exec(line) : null);
+        if (passMatch?.[1] && passedTests.length < 12) {
+          const cleaned = redactSensitiveText(passMatch[1].trim()).slice(0, 220);
+          if (cleaned && !seenPassed.has(cleaned.toLowerCase())) {
+            seenPassed.add(cleaned.toLowerCase());
+            passedTests.push(cleaned);
+          }
+          continue;
+        }
+        const remMatch =
+          /^[-*+]\s+\[\s\]\s+(.+)$/.exec(line) ??
+          /^[-*+]\s+(?:PENDING|TODO):\s*(.+)$/i.exec(line) ??
+          (inVerification ? /^[-*+]\s+(.+(?:pending|remaining|todo|unverified|未検証|未完了|残).*)$/i.exec(line) : null);
+        if (remMatch?.[1] && remainingChecks.length < 12) {
+          const cleaned = redactSensitiveText(remMatch[1].trim()).slice(0, 220);
+          if (cleaned && !seenRemaining.has(cleaned.toLowerCase())) {
+            seenRemaining.add(cleaned.toLowerCase());
+            remainingChecks.push(cleaned);
+          }
+        }
+      }
+    }
+
+    // 5. Completed items & changed file references from status/handoff docs
+    const completedItems: HandoffTaskItem[] = [];
+    const seenCompleted = new Set<string>();
+    for (const rel of ['docs/DEV_STATUS.md', managedRel]) {
+      const content = loadedDocs.get(rel);
+      if (!content) continue;
+      const doneBullets = extractSectionBullets(content, /(completed|done|完了|実施済み)/i, 10);
+      for (let i = 0; i < doneBullets.length && completedItems.length < 10; i++) {
+        const cleaned = doneBullets[i]!.replace(/^\[x\]\s*/i, '').trim();
+        if (!cleaned || seenCompleted.has(cleaned.toLowerCase())) continue;
+        seenCompleted.add(cleaned.toLowerCase());
+        completedItems.push({
+          id: `doc_${completedItems.length + 1}`,
+          title: cleaned.slice(0, 120),
+          status: 'completed',
+          summary: cleaned,
+          refs: [{ title: basename(rel), path: rel }],
+        });
+      }
+    }
+
+    const changedFilesAndRefs: HandoffReference[] = [];
+    const seenRefs = new Set<string>();
+    for (const rel of ['docs/DEV_STATUS.md', managedRel, 'docs/ARCHITECTURE.md']) {
+      const content = loadedDocs.get(rel);
+      if (!content) continue;
+      for (const r of extractDocFileRefs(content, 15)) {
+        if (seenRefs.has(r.path)) continue;
+        seenRefs.add(r.path);
+        changedFilesAndRefs.push(r);
+        if (changedFilesAndRefs.length >= 15) break;
+      }
+      if (changedFilesAndRefs.length >= 15) break;
+    }
+
+    return {
+      goal: goal ?? `Maintain verified continuity for ${basename(realRoot) || realRoot}.`,
+      currentPosition: 'Active coordinated session.',
+      completedItems,
+      inProgressItems: [],
+      todoItems: [],
+      nextPriorityTasks: [],
+      dependenciesAndBlockers: [],
+      decisionsWithRationale: decisions,
+      userConstraintsAndProhibitions: constraints,
+      changedFilesAndRefs,
+      verificationStatus: {
+        passedTests,
+        remainingChecks,
+      },
+      uncommittedState: '(not inspected yet)',
+      resumeInstructions:
+        'Read this managed handoff document, inspect `git status`, verify active tasks/blockers, and continue without duplicating settled work.',
+      archivePath: resolveOwnedArchivePath(realRoot),
+      ingestedDispatchIds: [],
+      ingestedTaskIds: [],
+    };
+  };
 
   const syncSingleProjectHandoff = async (
     realRoot: string,
@@ -1498,7 +2134,21 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
   }> => {
     const state = deps.getState();
     const cgCfg = getContextGuardConfig(state);
-    const override = resolveProjectOverrideForRoot(cgCfg, realRoot);
+    const bindings = deps.rotationEngine.listCoordinatorBindings().filter((b) => {
+      if (b.status === 'retired') return false;
+      const bRoot = extractWorkspacePathFromWorktreeId(b.worktreeId);
+      if (!bRoot) return false;
+      try {
+        return realpathSync(resolve(bRoot)) === realRoot;
+      } catch {
+        return false;
+      }
+    });
+    const runIds = new Set(bindings.map((b) => b.runId));
+    const override = resolveProjectOverride(cgCfg, {
+      projectRoot: realRoot,
+      worktreeId: bindings[0]?.worktreeId ?? null,
+    });
     if (!override || override.mode !== 'active' || override.approvedMigration !== true) {
       return { synced: false, written: false, skippedNoOp: false, handoffPath: null, contentHash: null };
     }
@@ -1512,10 +2162,84 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       return { synced: false, written: false, skippedNoOp: false, handoffPath: null, contentHash: null };
     }
 
-    // 1. Unattended first-time migration after explicit project opt-in
+    // Read live workers & sessions once for idle-boundary safety AND settled worker ingestion
+    let workersListOk = false;
+    let workersItems: readonly OrchestrationWorkerSnapshot[] = [];
+    if (deps.listWorkersStrict) {
+      try {
+        const wRes = await deps.listWorkersStrict();
+        if (wRes.ok) {
+          workersListOk = true;
+          workersItems = wRes.items;
+        }
+      } catch {
+        workersListOk = false;
+      }
+    }
+
+    let sessionsListOk = false;
+    let sessionsItems: readonly { orcaSessionId: string; state: string | null; worktreeId?: string | null }[] = [];
+    if (deps.listSessionsStrict) {
+      try {
+        const sRes = await deps.listSessionsStrict();
+        if (sRes.ok) {
+          sessionsListOk = true;
+          sessionsItems = sRes.items;
+        }
+      } catch {
+        sessionsListOk = false;
+      }
+    }
+
+    const workerBelongsToProject = (w: OrchestrationWorkerSnapshot): boolean => {
+      if (runIds.has(w.runId)) return true;
+      const wPath = extractWorkspacePathFromWorktreeId(w.worktreeId);
+      if (!wPath) return false;
+      try {
+        return realpathSync(resolve(wPath)) === realRoot;
+      } catch {
+        return false;
+      }
+    };
+
+    const projectSessionIds = new Set(
+      bindings
+        .map((b) => b.coordinatorSessionId)
+        .filter((sid): sid is string => typeof sid === 'string' && sid.trim().length > 0),
+    );
+    const sessionBelongsToProject = (s: { orcaSessionId: string; worktreeId?: string | null }): boolean => {
+      if (projectSessionIds.has(s.orcaSessionId)) return true;
+      const sPath = extractWorkspacePathFromWorktreeId(s.worktreeId ?? null);
+      if (!sPath) return false;
+      try {
+        return realpathSync(resolve(sPath)) === realRoot;
+      } catch {
+        return false;
+      }
+    };
+
+    // 1. Safe idle boundary for unattended first-time auto-migration after explicit project opt-in
     if (options?.allowAutoMigrate !== false) {
       const mig = deps.getState().projectMigrations?.[realRoot];
       if (!mig || mig.status === 'unscanned' || mig.status === 'dry_run_ready') {
+        const hasWorkingSession = sessionsItems.some(
+          (s) => sessionBelongsToProject(s) && (s.state ?? '').trim().toLowerCase() === 'working',
+        );
+        const hasWorkingWorker = workersItems.some(
+          (w) =>
+            workerBelongsToProject(w) &&
+            (isActiveWorkerSnapshot(w) || (w.activity ?? '').trim().toLowerCase() === 'working'),
+        );
+        if (!workersListOk || !sessionsListOk || hasWorkingSession || hasWorkingWorker) {
+          auditHoldOnce(
+            realRoot,
+            `auto_migrate_deferred:${!workersListOk || !sessionsListOk ? 'list_unverified' : 'busy'}`,
+            'auto_migration_deferred_unsafe_boundary',
+            `Deferred unattended first-time migration for ${basename(realRoot) || realRoot} (workersOk=${workersListOk}, sessionsOk=${sessionsListOk}, workingSession=${hasWorkingSession}, workingWorker=${hasWorkingWorker})`,
+          );
+          return { synced: false, written: false, skippedNoOp: false, handoffPath: null, contentHash: null };
+        }
+
         try {
           if (!cachedPlans.has(realRoot) || !mig || mig.status === 'unscanned') {
             await handleRunMigrationDryRun({ projectRoot: realRoot });
@@ -1541,55 +2265,27 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     }
 
     // 2. Collect settled workers, Run tasks, open gates, and real read-only git state
-    const bindings = deps.rotationEngine.listCoordinatorBindings().filter((b) => {
-      if (b.status === 'retired') return false;
-      const bRoot = extractWorkspacePathFromWorktreeId(b.worktreeId);
-      if (!bRoot) return false;
-      try {
-        return realpathSync(resolve(bRoot)) === realRoot;
-      } catch {
-        return false;
-      }
-    });
-    const runIds = new Set(bindings.map((b) => b.runId));
-
     const settledReports: SettledWorkerReport[] = [];
-    if (deps.listWorkersStrict) {
-      try {
-        const wRes = await deps.listWorkersStrict();
-        if (wRes.ok) {
-          for (const w of wRes.items) {
-            let belongsToProject = runIds.has(w.runId);
-            if (!belongsToProject) {
-              const wPath = extractWorkspacePathFromWorktreeId(w.worktreeId);
-              if (wPath) {
-                try {
-                  belongsToProject = realpathSync(resolve(wPath)) === realRoot;
-                } catch {
-                  belongsToProject = false;
-                }
-              }
-            }
-            if (!belongsToProject || !isSettledWorkerSnapshot(w)) continue;
-            settledReports.push({
-              dispatchId: w.dispatchId,
-              ...(w.taskId ? { taskId: w.taskId } : {}),
-              ...(w.role ? { role: w.role } : {}),
-              outcome: normalizeSettledOutcome(w.outcome),
-              summary: redactSensitiveText(
-                `${w.agent ?? 'worker'} ${w.outcome ?? 'settled'}${w.taskId ? ` on task ${w.taskId}` : ''}`,
-              ),
-            });
-          }
-        }
-      } catch {
-        // Best-effort read; never crash handoff sync
+    if (workersListOk) {
+      for (const w of workersItems) {
+        if (!workerBelongsToProject(w) || !isSettledWorkerSnapshot(w)) continue;
+        settledReports.push({
+          dispatchId: w.dispatchId,
+          ...(w.taskId ? { taskId: w.taskId } : {}),
+          ...(w.role ? { role: w.role } : {}),
+          outcome: normalizeSettledOutcome(w.outcome),
+          summary: redactSensitiveText(
+            `${w.agent ?? 'worker'} ${w.outcome ?? 'settled'}${w.taskId ? ` on task ${w.taskId}` : ''}`,
+          ),
+        });
       }
     }
 
     const inProgressItems: HandoffTaskItem[] = [];
     const todoItems: HandoffTaskItem[] = [];
     const openGateLines: string[] = [];
+    let tasksListOk = runIds.size > 0 && Boolean(deps.listRunTasksStrict);
+    let gatesListOk = runIds.size > 0 && Boolean(deps.listRunGatesStrict);
     for (const runId of runIds) {
       if (deps.listRunTasksStrict) {
         try {
@@ -1613,9 +2309,11 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
                 });
               }
             }
+          } else {
+            tasksListOk = false;
           }
         } catch {
-          // Best-effort read
+          tasksListOk = false;
         }
       }
       if (deps.listRunGatesStrict) {
@@ -1628,39 +2326,81 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
                 `Open gate \`${g.id}\` (${g.status})${g.title ? `: ${redactSensitiveText(g.title)}` : ''}`,
               );
             }
+          } else {
+            gatesListOk = false;
           }
         } catch {
-          // Best-effort read
+          gatesListOk = false;
         }
       }
     }
 
     const gitState = await inspectGitState(realRoot);
-    const prevState = projectHandoffStates.get(realRoot) ?? buildInitialHandoffState(realRoot);
+    let runObjective: string | null = null;
+    const primaryRunId = bindings[0]?.runId ?? null;
+    const existingPersisted =
+      projectHandoffStates.get(realRoot) ?? deps.getState().projectHandoffStates?.[realRoot];
+    if (!existingPersisted && primaryRunId && deps.getRunObjective) {
+      try {
+        runObjective = await deps.getRunObjective(primaryRunId);
+      } catch {
+        runObjective = null;
+      }
+    }
+    const prevState = existingPersisted ?? buildInitialHandoffState(realRoot, runObjective);
     const ingested = ingestSettledWorkerResults(prevState, settledReports);
-    const mergedBlockers = Array.from(
-      new Set([...ingested.state.dependenciesAndBlockers, ...openGateLines]),
-    );
+
+    // Never wipe task lists, blockers, or uncommitted state with empty data on fetch failure!
+    const nextInProgress = tasksListOk ? inProgressItems : prevState.inProgressItems;
+    const nextTodo = tasksListOk ? todoItems : prevState.todoItems;
+    const nextPriority = tasksListOk ? todoItems.slice(0, 5) : prevState.nextPriorityTasks;
+
+    const mergedBlockers = gatesListOk
+      ? Array.from(
+          new Set([
+            ...ingested.state.dependenciesAndBlockers.filter((b) => !b.startsWith('Open gate `')),
+            ...openGateLines,
+          ]),
+        )
+      : Array.from(new Set(ingested.state.dependenciesAndBlockers));
+
+    const nextUncommittedState = gitState.ok
+      ? gitState.summary
+      : prevState.uncommittedState && prevState.uncommittedState !== '(not inspected yet)'
+        ? prevState.uncommittedState
+        : `git_status_unverified (${gitState.error ?? 'unknown'})`;
+
+    const archiveRelPath = resolveOwnedArchivePath(realRoot);
     const updatedState: HandoffState = {
       ...ingested.state,
       currentPosition:
-        inProgressItems.length > 0
-          ? `${inProgressItems.length} task(s) in progress; ${ingested.state.completedItems.length} completed item(s) recorded.`
-          : todoItems.length > 0
-            ? `At task boundary: ${todoItems.length} remaining task(s); ${ingested.state.completedItems.length} completed item(s) recorded.`
+        nextInProgress.length > 0
+          ? `${nextInProgress.length} task(s) in progress; ${ingested.state.completedItems.length} completed item(s) recorded.`
+          : nextTodo.length > 0
+            ? `At task boundary: ${nextTodo.length} remaining task(s); ${ingested.state.completedItems.length} completed item(s) recorded.`
             : `${ingested.state.completedItems.length} completed item(s) recorded; no open tasks.`,
-      inProgressItems,
-      todoItems,
-      nextPriorityTasks: todoItems.slice(0, 5),
+      inProgressItems: nextInProgress,
+      todoItems: nextTodo,
+      nextPriorityTasks: nextPriority,
       dependenciesAndBlockers: mergedBlockers,
-      userConstraintsAndProhibitions: extractPreservedConstraintLines(realRoot),
-      uncommittedState: gitState.ok ? gitState.summary : `git_status_unverified (${gitState.error ?? 'unknown'})`,
-      archivePath: 'docs/archive/completed-tasks.md',
+      userConstraintsAndProhibitions:
+        prevState.userConstraintsAndProhibitions.length > 0
+          ? prevState.userConstraintsAndProhibitions
+          : extractPreservedConstraintLines(realRoot),
+      uncommittedState: nextUncommittedState,
+      archivePath: archiveRelPath,
     };
     projectHandoffStates.set(realRoot, updatedState);
+    const stateBeforeSave = deps.getState();
+    deps.setState({
+      ...stateBeforeSave,
+      projectHandoffStates: {
+        ...(stateBeforeSave.projectHandoffStates ?? {}),
+        [realRoot]: updatedState,
+      },
+    });
 
     // 3. Archive overflow completed items + render deterministically (zero AI calls!)
-    const archiveRelPath = 'docs/archive/completed-tasks.md';
     const archived = archiveCompletedTasks(updatedState.completedItems, {
       archivePath: archiveRelPath,
       keepRecentCount: 5,
@@ -1681,6 +2421,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           keepRecentCount: 0,
         })
       : archived;
+    const archiveContentWithMarker = `${GENERATED_ARCHIVE_MARKER}\n${archiveOutput.archiveMarkdown}`;
 
     const finalContent = `${rendered.staticPrefix}\n\n${GENERATED_HANDOFF_MARKER}\n${rendered.dynamicBody}\n`;
     const finalHash = sha256Hex(finalContent);
@@ -1696,7 +2437,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     if (allArchived.length > 0) {
       const archiveCheck = resolveNoFollowPathInsideRoot(realRoot, archiveRelPath);
       if (archiveCheck.ok) {
-        const archiveRes = await ctrl.syncContent(archiveCheck.absPath, archiveOutput.archiveMarkdown);
+        const archiveRes = await ctrl.syncContent(archiveCheck.absPath, archiveContentWithMarker);
         if (archiveRes.written) anyWritten = true;
       }
     }
@@ -1723,17 +2464,17 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       }
     }
 
-    if (syncRes.written) {
+    if (syncRes.written || ingested.ingestedCount > 0 || !existingPersisted) {
       const latestMig = deps.getState().projectMigrations?.[realRoot];
       updateMigrationRecord(realRoot, {
         projectRoot: realRoot,
         lastDryRunAt: latestMig?.lastDryRunAt ?? null,
         lastAppliedAt: latestMig?.lastAppliedAt ?? now,
         backupManifestPath: latestMig?.backupManifestPath ?? null,
-        lastHandoffHash: syncRes.contentHash,
+        lastHandoffHash: syncRes.written ? syncRes.contentHash : (latestMig?.lastHandoffHash ?? syncRes.contentHash),
         managedHandoffPath: absHandoffCheck.normalizedRel,
         status: latestMig?.status ?? 'migrated',
-        lastError: null,
+        lastError: latestMig?.status === 'blocked' ? latestMig.lastError : null,
       });
       await deps.persistState(nowFn());
     }
@@ -1757,9 +2498,25 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       const seenRoots = new Set<string>();
       for (const [overrideKey, override] of Object.entries(cgCfg.projectOverrides)) {
         if (override.mode !== 'active' || override.approvedMigration !== true) continue;
-        const check = validateAllowedProjectRoot(overrideKey, allowedRoots);
+        const rawCandidate = extractWorkspacePathFromWorktreeId(overrideKey) ?? overrideKey;
+        const check = validateAllowedProjectRoot(rawCandidate, allowedRoots);
         if (!check.ok || !check.realPath) continue;
         if (seenRoots.has(check.realPath)) continue;
+        seenRoots.add(check.realPath);
+        await syncSingleProjectHandoff(check.realPath, now, { allowAutoMigrate: true });
+      }
+      // Also check bindings whose legacy projectId matches an opted-in override
+      for (const binding of deps.rotationEngine.listCoordinatorBindings()) {
+        if (binding.status === 'retired') continue;
+        const ov = resolveProjectOverride(cgCfg, {
+          projectId: binding.projectId,
+          worktreeId: binding.worktreeId,
+        });
+        if (!ov || ov.mode !== 'active' || ov.approvedMigration !== true) continue;
+        const rawPath = extractWorkspacePathFromWorktreeId(binding.worktreeId);
+        if (!rawPath) continue;
+        const check = validateAllowedProjectRoot(rawPath, allowedRoots);
+        if (!check.ok || !check.realPath || seenRoots.has(check.realPath)) continue;
         seenRoots.add(check.realPath);
         await syncSingleProjectHandoff(check.realPath, now, { allowAutoMigrate: true });
       }
@@ -1926,29 +2683,14 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
   const resolveProjectOverrideForRoot = (
     cgCfg: ContextGuardConfig,
     projectKey: string | null,
+    worktreeId?: string | null,
   ): ProjectContextGuardOverride | null => {
-    if (!projectKey) return null;
-    const direct = getProjectOverride(cgCfg, projectKey);
-    if (direct) return direct;
-    // Match canonicalized key if caller registered symlink/non-normalized absolute path (e.g. macOS /var vs /private/var).
-    // NEVER match by bare basename across workspaces!
-    if (isAbsolute(projectKey)) {
-      let targetReal: string;
-      try {
-        targetReal = realpathSync(resolve(projectKey));
-      } catch {
-        return null;
-      }
-      for (const [key, val] of Object.entries(cgCfg.projectOverrides)) {
-        if (!isAbsolute(key)) continue;
-        try {
-          if (realpathSync(resolve(key)) === targetReal) return val;
-        } catch {
-          // Ignore stale paths
-        }
-      }
-    }
-    return null;
+    if (!projectKey && !worktreeId) return null;
+    return resolveProjectOverride(cgCfg, {
+      projectId: projectKey,
+      worktreeId: worktreeId ?? null,
+      projectRoot: projectKey && isAbsolute(projectKey) ? projectKey : null,
+    });
   };
 
   const buildSafetyGateForProject = (
@@ -1959,7 +2701,19 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
   ): SharedSafetyGateInput => {
     const state = deps.getState();
     const cgCfg = getContextGuardConfig(state);
-    const override = resolveProjectOverrideForRoot(cgCfg, projectId);
+    const binding =
+      projectId && runId
+        ? deps.rotationEngine.getCoordinatorBinding(projectId, runId)
+        : runId
+          ? deps.rotationEngine
+              .listCoordinatorBindings()
+              .find((b) => b.runId === runId && b.status !== 'retired') ?? null
+          : null;
+    const override = resolveProjectOverride(cgCfg, {
+      projectId,
+      worktreeId: binding?.worktreeId ?? null,
+      projectRoot: projectId && isAbsolute(projectId) ? projectId : null,
+    });
     const flags = deps.getSafetyFlagsForProject(projectId, runId);
     return {
       operation,
@@ -2140,6 +2894,9 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       0,
     );
 
+    const availableModels = deps.getAvailableModels?.();
+    const discoveredProjects = deps.getDiscoveredProjects?.();
+
     return {
       config: cgCfg,
       coordinatorBindings: Object.values(exported.coordinatorGenerations),
@@ -2152,6 +2909,8 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         estimatedMigrationSavingsTokens,
         monitoringAiCalls: 0,
       },
+      ...(availableModels && Object.keys(availableModels).length > 0 ? { availableModels } : {}),
+      ...(discoveredProjects ? { discoveredProjects } : {}),
     };
   };
 
@@ -2231,7 +2990,12 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     if (!binding || binding.surface !== 'chat') return false;
     if (!hasLaunchableIdentity(binding)) return false;
     const cgCfg = getContextGuardConfig(deps.getState());
-    return getProjectOverride(cgCfg, record.projectId)?.allowAutoRotation === true;
+    return (
+      resolveProjectOverride(cgCfg, {
+        projectId: binding.projectId,
+        worktreeId: binding.worktreeId,
+      })?.allowAutoRotation === true
+    );
   };
 
   const fallBackToManual = (
@@ -2319,18 +3083,71 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
   ): Promise<RotationTransitionResult> => {
     const verification = await verifyCheckpoint(record);
     const binding = deps.rotationEngine.getCoordinatorBinding(record.projectId, record.oldRunId);
+    const obs = binding ? findCoordinatorObservation(binding, latestObservations) : null;
+    const stateNow = deps.getState();
+    const observedId =
+      (record.oldSessionId ? stateNow.observedIdentities[record.oldSessionId] : undefined) ??
+      (record.oldHandle ? stateNow.observedIdentities[record.oldHandle] : undefined) ??
+      null;
+
+    let harness = binding?.harness || observedId?.harness || 'unknown';
+    let provider = binding?.provider || observedId?.provider || 'unknown';
+    let accountFingerprint =
+      binding?.accountFingerprint ??
+      obs?.correlation.accountFingerprint ??
+      observedId?.accountFingerprint ??
+      null;
+    let model = binding?.model ?? obs?.correlation.model ?? observedId?.model ?? null;
+    let effort = binding?.effort ?? obs?.correlation.effort ?? null;
+
+    if ((!model || !effort || harness === 'unknown') && record.oldSessionId && deps.showAgentSession) {
+      try {
+        const shown = await deps.showAgentSession(record.oldSessionId);
+        if (shown.ok) {
+          if (harness === 'unknown' && shown.session.agent?.trim()) {
+            harness = shown.session.agent.trim().toLowerCase();
+          }
+          if (!model && shown.session.model?.trim()) {
+            model = shown.session.model.trim();
+          }
+          if (!effort && shown.session.effort?.trim()) {
+            effort = shown.session.effort.trim();
+          }
+        }
+      } catch {
+        // Fail closed below if required fields remain missing
+      }
+    }
+
+    if (provider === 'unknown' && harness !== 'unknown') {
+      const inferred = inferOrchestrationWorkerIdentity(harness, model, false);
+      if (inferred.provider !== 'unknown') {
+        provider = inferred.provider;
+      }
+    }
+
+    let effortSupport: EffortSupportKind =
+      binding?.effortSupport && binding.model === model ? binding.effortSupport : 'unknown';
+    if (effortSupport === 'unknown' && harness !== 'unknown' && model) {
+      const models = await getModelsForHarness(harness);
+      effortSupport = resolveEffortSupportForModel(models, model);
+    }
+
     const res = deps.rotationEngine.prepareCandidate({
       rotationId: record.rotationId,
       generation: record.fromGeneration,
       safetyGate: rotationSafetyGateFor(record),
       candidate: {
         projectId: record.projectId,
+        ...(binding?.projectName !== undefined ? { projectName: binding.projectName } : {}),
+        ...(binding?.workspaceName !== undefined ? { workspaceName: binding.workspaceName } : {}),
         worktreeId: record.worktreeId,
-        harness: binding?.harness ?? 'claude',
-        provider: binding?.provider ?? 'unknown',
-        accountFingerprint: binding?.accountFingerprint ?? null,
-        model: binding?.model ?? null,
-        effort: binding?.effort ?? null,
+        harness,
+        provider,
+        accountFingerprint,
+        model,
+        effort: effortSupport === 'unsupported_fixed' ? null : effort,
+        effortSupport,
         surface: binding?.surface ?? 'chat',
         handoffPath: verification.handoffPath,
         handoffHash: verification.handoffHash,
@@ -2350,6 +3167,14 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         `Rotation checkpoint verification failed closed: ${verification.reason}`,
       );
       return { ok: false, record: res.record, reason: verification.reason };
+    }
+    if (!res.ok) {
+      auditHoldOnce(
+        record.rotationId,
+        `candidate_prepare:${res.reason}`,
+        res.reason,
+        `Rotation candidate preparation failed closed before retirement: ${res.reason}`,
+      );
     }
     return res;
   };
@@ -2722,7 +3547,10 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         worktreeId: candidate.worktreeId,
         surface: 'chat',
         model: candidate.model,
-        effort: candidate.model ? candidate.effort : null,
+        effort:
+          candidate.model && candidate.effortSupport !== 'unsupported_fixed'
+            ? candidate.effort
+            : null,
         prompt,
         retryLaunchId: launchOpId,
       });
@@ -2743,6 +3571,34 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     }
 
     const launchResult = classifyLaunchOutcome(raw, newRunId);
+    let postLaunchVerification: ReturnType<typeof verifyLaunchedSessionSettings> | null = null;
+    if (launchResult.kind === 'launched') {
+      let observedModel = raw.model ?? null;
+      let observedEffort = raw.effort ?? null;
+      let observedWorktreeId = raw.worktreeId ?? null;
+      let observedHarness = raw.agent ?? null;
+      if (launchResult.newSessionId && deps.showAgentSession) {
+        try {
+          const shown = await deps.showAgentSession(launchResult.newSessionId);
+          if (shown.ok) {
+            observedModel = shown.session.model ?? observedModel;
+            observedEffort = shown.session.effort ?? observedEffort;
+            observedWorktreeId = shown.session.worktreeId ?? observedWorktreeId;
+            observedHarness = shown.session.agent ?? observedHarness;
+          }
+        } catch {
+          // Proceed with receipt-only verification when showAgentSession fails softly
+        }
+      }
+      postLaunchVerification = verifyLaunchedSessionSettings(candidate, {
+        sessionId: launchResult.newSessionId ?? launchResult.newHandle,
+        worktreeId: observedWorktreeId,
+        harness: observedHarness,
+        model: observedModel,
+        effort: observedEffort,
+      });
+    }
+
     const activated = deps.rotationEngine.activateNewGeneration({
       rotationId,
       generation: record.fromGeneration,
@@ -2750,10 +3606,21 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       safetyGate: rotationSafetyGateFor(record), // re-evaluated AFTER the launch awaits
       launchResult,
       verifiedLaunchReceipt: launchResult.kind === 'launched',
+      postLaunchVerification,
       now: nowFn(),
     });
     syncEngineToState();
     await deps.persistState(nowFn());
+
+    if (postLaunchVerification && !postLaunchVerification.ok) {
+      auditRotation(
+        rotationId,
+        ['post_launch_settings_mismatch', ...postLaunchVerification.mismatches],
+        `Post-launch verification failed closed (${postLaunchVerification.mismatches.join('; ')}); mismatched session NOT committed as active`,
+        true,
+      );
+      return activated;
+    }
 
     if (launchResult.kind === 'launched' && activated.record?.launchState === 'verified') {
       // The successor is on record. It is either active, or held (both generations) because safety
@@ -2945,7 +3812,10 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         );
         if (hasOpenRotation) continue;
 
-        const override = getProjectOverride(cgCfg, binding.projectId);
+        const override = resolveProjectOverride(cgCfg, {
+          projectId: binding.projectId,
+          worktreeId: binding.worktreeId,
+        });
         if (!override || override.mode !== 'active' || override.allowAutoRotation !== true) continue;
 
         const gate = evaluateSharedSafetyGate(
@@ -3100,9 +3970,42 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       approvedMigration?: unknown;
       allowAutoRotation?: unknown;
       excludedPaths?: unknown;
+      semanticClassifier?: unknown;
     };
     const state = deps.getState();
     const current = getContextGuardConfig(state);
+    const hasProjectId = typeof req.projectId === 'string' && req.projectId.trim().length > 0;
+    const rawPid = hasProjectId ? (req.projectId as string).trim() : '';
+    const pid = hasProjectId
+      ? isAbsolute(rawPid)
+        ? resolveCanonicalProjectKey({ projectRoot: rawPid }, deps.getAllowedWorkspaceRoots()) || rawPid
+        : rawPid
+      : '';
+
+    let validatedSc: SemanticClassifierConfig | null | undefined = undefined;
+    if (req.semanticClassifier === null) {
+      validatedSc = null;
+    } else if (req.semanticClassifier !== undefined) {
+      const checkSc = validateSemanticClassifierConfigInput(req.semanticClassifier);
+      if (!checkSc.ok) {
+        deps.getAudit().record({
+          eventKind: 'conflict_guard',
+          targetRef: pid || 'contextGuard',
+          reasonCodes: ['context_config_rejected', checkSc.reason],
+          outcome: `Rejected semanticClassifier config: ${checkSc.reason}`,
+          dryRun: state.config.dryRun,
+        });
+        await deps.persistState(now);
+        throw new Error(`Invalid semanticClassifier config: ${checkSc.reason}`);
+      }
+      validatedSc = checkSc.config;
+    }
+
+    let nextGlobalSc = current.semanticClassifier;
+    if (!hasProjectId && validatedSc !== undefined) {
+      nextGlobalSc = validatedSc === null ? undefined : validatedSc;
+    }
+
     let nextConfig: ContextGuardConfig = {
       defaultMode: isValidMode(req.defaultMode) ? req.defaultMode : current.defaultMode,
       softHandoffTokenBudget:
@@ -3112,14 +4015,17 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           ? Math.round(req.softHandoffTokenBudget)
           : current.softHandoffTokenBudget,
       projectOverrides: { ...current.projectOverrides },
-      ...(current.semanticClassifier !== undefined
-        ? { semanticClassifier: current.semanticClassifier }
-        : {}),
+      ...(nextGlobalSc !== undefined ? { semanticClassifier: nextGlobalSc } : {}),
     };
 
-    if (typeof req.projectId === 'string' && req.projectId.trim()) {
-      const pid = req.projectId.trim();
-      const prev = current.projectOverrides[pid];
+    if (hasProjectId) {
+      const prev =
+        current.projectOverrides[pid] ??
+        (pid !== rawPid ? current.projectOverrides[rawPid] : undefined);
+      let nextProjectSc = prev?.semanticClassifier;
+      if (validatedSc !== undefined) {
+        nextProjectSc = validatedSc === null ? undefined : validatedSc;
+      }
       const override: ProjectContextGuardOverride = {
         mode: isValidMode(req.mode) ? req.mode : (prev?.mode ?? nextConfig.defaultMode),
         approvedMigration:
@@ -3135,9 +4041,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           : prev?.excludedPaths !== undefined
             ? { excludedPaths: prev.excludedPaths }
             : {}),
-        ...(prev?.semanticClassifier !== undefined
-          ? { semanticClassifier: prev.semanticClassifier }
-          : {}),
+        ...(nextProjectSc !== undefined ? { semanticClassifier: nextProjectSc } : {}),
       };
       nextConfig = {
         ...nextConfig,
@@ -3157,9 +4061,9 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     });
     deps.getAudit().record({
       eventKind: 'reconcile',
-      targetRef: typeof req.projectId === 'string' && req.projectId.trim() ? req.projectId.trim() : 'contextGuard',
+      targetRef: pid || 'contextGuard',
       reasonCodes: ['context_config_updated'],
-      outcome: `Updated contextGuard config (defaultMode=${nextConfig.defaultMode}, budget=${nextConfig.softHandoffTokenBudget})`,
+      outcome: `Updated contextGuard config (defaultMode=${nextConfig.defaultMode}, budget=${nextConfig.softHandoffTokenBudget}${validatedSc !== undefined ? `, semanticAi=${validatedSc === null ? 'cleared' : validatedSc.enabled}` : ''})`,
       dryRun: state.config.dryRun,
     });
     await deps.persistState(now);
@@ -3429,13 +4333,19 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       handoffPath?: unknown;
       handoffHash?: unknown;
     };
-    const projectId = typeof req.projectId === 'string' ? req.projectId.trim() : '';
+    const rawProjectId = typeof req.projectId === 'string' ? req.projectId.trim() : '';
     const runId = typeof req.runId === 'string' ? req.runId.trim() : '';
-    if (!projectId || !runId) {
+    if (!rawProjectId || !runId) {
       throw new Error('projectId and runId are required');
     }
+    const canonicalProjectId = isAbsolute(rawProjectId)
+      ? resolveCanonicalProjectKey({ projectRoot: rawProjectId }, deps.getAllowedWorkspaceRoots()) || rawProjectId
+      : rawProjectId;
 
-    const binding = deps.rotationEngine.getCoordinatorBinding(projectId, runId);
+    const binding =
+      deps.rotationEngine.getCoordinatorBinding(rawProjectId, runId) ??
+      deps.rotationEngine.getCoordinatorBinding(canonicalProjectId, runId);
+    const projectId = binding?.projectId ?? canonicalProjectId;
     const worktreeId = binding?.worktreeId ?? '';
     const surface = binding?.surface ?? 'chat';
     const isNativeChat = surface === 'chat';
@@ -3816,6 +4726,9 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
   let latestCoordinators: readonly PanelCoordinatorView[] = [];
   let latestStandaloneChats: readonly PanelStandaloneChatView[] = [];
   const runObjectiveCache = new Map<string, string>();
+  const availableModelsCache: Record<string, readonly AgentModelDescriptor[]> = {};
+  const sessionShowCache = new Map<string, { fetchedAt: number; info: AgentSessionShowInfo }>();
+  let lastModelDiscoveryAt = 0;
   let claudeRoutedToZai = false;
   let latestLegacyConflict: LegacyConflictCheckResult = {
     active: false,
@@ -4059,9 +4972,72 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     return [...roots];
   }
 
+  function buildDiscoveredProjects(): readonly DiscoveredProjectView[] {
+    const byKey = new Map<string, DiscoveredProjectView>();
+    const allowedRoots = getKnownWorkspaceRoots();
+    const upsert = (input: {
+      worktreeId: string | null;
+      projectName: string | null;
+      workspaceName: string | null;
+      fallbackId: string | null;
+    }): void => {
+      const key = resolveCanonicalProjectKey(
+        { worktreeId: input.worktreeId, projectId: input.fallbackId ?? input.projectName },
+        allowedRoots,
+      );
+      if (!key) return;
+      const existing = byKey.get(key);
+      const displayName =
+        input.projectName?.trim() ||
+        existing?.displayName ||
+        (isAbsolute(key) ? basename(key) : key);
+      const workspaceName = input.workspaceName?.trim() || existing?.workspaceName || null;
+      const worktreeId = input.worktreeId?.trim() || existing?.worktreeId || null;
+      byKey.set(key, {
+        projectKey: key,
+        displayName,
+        workspaceName,
+        worktreeId,
+      });
+    };
+
+    for (const c of latestCoordinators) {
+      upsert({
+        worktreeId: c.worktreeId,
+        projectName: c.projectName,
+        workspaceName: c.workspaceName,
+        fallbackId: c.runId,
+      });
+    }
+    for (const b of rotationEngine.listCoordinatorBindings()) {
+      if (b.status === 'retired') continue;
+      upsert({
+        worktreeId: b.worktreeId || null,
+        projectName: b.projectName ?? (isAbsolute(b.projectId) ? basename(b.projectId) : b.projectId),
+        workspaceName: b.workspaceName ?? null,
+        fallbackId: b.projectId,
+      });
+    }
+    for (const w of latestWorkers) {
+      upsert({
+        worktreeId: w.worktreeId,
+        projectName: w.projectName ?? null,
+        workspaceName: w.workspaceName ?? null,
+        fallbackId: null,
+      });
+    }
+    return Array.from(byKey.values()).sort((a, b) => a.projectKey.localeCompare(b.projectKey));
+  }
+
   function getSafetyFlagsForProject(projectId: string | null, runId: string | null) {
     const now = Date.now();
-    const binding = projectId && runId ? rotationEngine.getCoordinatorBinding(projectId, runId) : null;
+    const binding =
+      (projectId && runId ? rotationEngine.getCoordinatorBinding(projectId, runId) : null) ??
+      (runId
+        ? rotationEngine
+            .listCoordinatorBindings()
+            .find((b) => b.runId === runId && b.status !== 'retired') ?? null
+        : null);
     const providerPol = binding ? providerPolicyCache.get(binding.provider) : undefined;
     const allPols = providerPol ? [providerPol] : Array.from(providerPolicyCache.values());
     const hasStaleCache = latestSnapshots.some(
@@ -4144,6 +5120,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         items: Array.from(res.sessions.values()).map((s) => ({
           orcaSessionId: s.orcaSessionId,
           state: s.state,
+          worktreeId: s.worktreeId,
         })),
       };
     },
@@ -4155,6 +5132,24 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       const res = await orchBridge.listRunGatesStrict(runId);
       return res.ok ? { ok: true, items: res.gates } : res;
     },
+    listAgentModels: async (agent) => {
+      const res = await orchBridge.listAgentModels(agent);
+      if (res.ok) {
+        availableModelsCache[agent.trim().toLowerCase()] = res.models;
+        return { ok: true, items: res.models };
+      }
+      return res;
+    },
+    showAgentSession: async (sessionId) => {
+      const res = await orchBridge.showAgentSession(sessionId);
+      if (res.ok) {
+        sessionShowCache.set(sessionId, { fetchedAt: Date.now(), info: res.session });
+      }
+      return res;
+    },
+    getAvailableModels: () => ({ ...availableModelsCache }),
+    getDiscoveredProjects: () => buildDiscoveredProjects(),
+    getRunObjective: (runId) => orchBridge.getRunObjective(runId),
     // Option B runtime hooks (real Orca CLI bridge). A thrown error is definitive ONLY when Orca
     // answered with a JSON error; timeouts / transport errors stay ambiguous and are never retried.
     sendAgentMessage: async (sessionId, text, options) => {
@@ -4187,6 +5182,10 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
             sessionId,
             kind: receipt.kind,
             terminalHandle,
+            model: receipt.model ?? null,
+            effort: receipt.effort ?? null,
+            worktreeId: receipt.worktreeId ?? null,
+            agent: receipt.agent ?? null,
             ...(receipt.detail ? { error: receipt.detail } : {}),
           };
         }
@@ -4243,8 +5242,8 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     .filter((b) => b.status !== 'retired')
     .map((b) => ({
       runId: b.runId,
-      projectName: b.projectId,
-      workspaceName: null,
+      projectName: b.projectName ?? (isAbsolute(b.projectId) ? basename(b.projectId) : b.projectId),
+      workspaceName: b.workspaceName ?? null,
       worktreeId: b.worktreeId || null,
       sessionId: b.coordinatorSessionId,
       agent: b.harness || null,
@@ -4762,21 +5761,118 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
                   };
               nextCoordsByRun.set(runId, view);
 
-              // Persist CoordinatorGenerationBinding (Gap #1)
-              const bindingProjectId = view.projectName ?? runId;
-              const existingBinding = rotationEngine.getCoordinatorBinding(bindingProjectId, runId);
-              const coordIdentity = inferOrchestrationWorkerIdentity(view.agent, null, claudeRoutedToZai);
+              // Persist CoordinatorGenerationBinding with canonical workspace root identity (Item 1 & Item 2)
+              const bindingProjectId =
+                resolveCanonicalProjectKey(
+                  { worktreeId: view.worktreeId, projectId: view.projectName ?? runId },
+                  getKnownWorkspaceRoots(),
+                ) || (view.projectName ?? runId);
+              const existingBinding =
+                rotationEngine.getCoordinatorBinding(bindingProjectId, runId) ??
+                rotationEngine
+                  .listCoordinatorBindings()
+                  .find(
+                    (b) =>
+                      b.runId === runId &&
+                      b.status !== 'retired' &&
+                      (b.worktreeId === (view.worktreeId ?? '') || !b.worktreeId),
+                  ) ??
+                null;
+              const liveObs = view.sessionId
+                ? contextGuardRuntime
+                    .getObservations()
+                    .find((o) => o.correlation.sessionId === view.sessionId) ?? null
+                : null;
+              const observedIdentity =
+                (view.sessionId ? state.observedIdentities[view.sessionId] : undefined) ??
+                (existingBinding?.coordinatorHandle
+                  ? state.observedIdentities[existingBinding.coordinatorHandle]
+                  : undefined) ??
+                null;
+
+              let resolvedModel =
+                liveObs?.correlation.model ??
+                observedIdentity?.model ??
+                existingBinding?.model ??
+                null;
+              let resolvedEffort =
+                liveObs?.correlation.effort ?? existingBinding?.effort ?? null;
+
+              if ((!resolvedModel || !resolvedEffort) && view.sessionId) {
+                const cachedShow = sessionShowCache.get(view.sessionId);
+                const showFresh = cachedShow && nowWall - cachedShow.fetchedAt < 5 * 60_000;
+                const info = showFresh
+                  ? cachedShow.info
+                  : await (async () => {
+                      const shown = await orchBridge.showAgentSession(view.sessionId!);
+                      if (shown.ok) {
+                        sessionShowCache.set(view.sessionId!, {
+                          fetchedAt: nowWall,
+                          info: shown.session,
+                        });
+                        return shown.session;
+                      }
+                      return null;
+                    })();
+                if (info) {
+                  resolvedModel = info.model ?? resolvedModel;
+                  resolvedEffort = info.effort ?? resolvedEffort;
+                }
+              }
+
+              const coordIdentity = inferOrchestrationWorkerIdentity(
+                view.agent,
+                resolvedModel,
+                claudeRoutedToZai,
+              );
+              const resolvedHarness =
+                (coordIdentity.harness && coordIdentity.harness !== 'unknown'
+                  ? coordIdentity.harness
+                  : '') ||
+                existingBinding?.harness ||
+                'unknown';
+              const resolvedProvider =
+                (coordIdentity.provider && coordIdentity.provider !== 'unknown'
+                  ? coordIdentity.provider
+                  : '') ||
+                (liveObs?.correlation.provider && liveObs.correlation.provider !== 'unknown'
+                  ? liveObs.correlation.provider
+                  : '') ||
+                existingBinding?.provider ||
+                'unknown';
+              const resolvedAccountFingerprint =
+                liveObs?.correlation.accountFingerprint ??
+                observedIdentity?.accountFingerprint ??
+                (resolvedProvider !== 'unknown'
+                  ? inferAccountFingerprintFromUsage(resolvedProvider, latestSnapshots)
+                  : null) ??
+                existingBinding?.accountFingerprint ??
+                null;
+              const computedEffortSupport = resolveEffortSupportForModel(
+                availableModelsCache[resolvedHarness.toLowerCase()],
+                resolvedModel,
+              );
+              const resolvedEffortSupport: EffortSupportKind =
+                computedEffortSupport !== 'unknown'
+                  ? computedEffortSupport
+                  : existingBinding?.model === resolvedModel && existingBinding?.effortSupport
+                    ? existingBinding.effortSupport
+                    : 'unknown';
+
               const binding: CoordinatorGenerationBinding = {
                 projectId: bindingProjectId,
+                projectName: view.projectName,
+                workspaceName: view.workspaceName,
                 worktreeId: view.worktreeId ?? existingBinding?.worktreeId ?? '',
                 runId,
                 coordinatorSessionId: view.sessionId ?? existingBinding?.coordinatorSessionId ?? null,
                 coordinatorHandle: existingBinding?.coordinatorHandle ?? null,
-                harness: coordIdentity.harness || existingBinding?.harness || 'unknown',
-                provider: coordIdentity.provider || existingBinding?.provider || 'unknown',
-                accountFingerprint: existingBinding?.accountFingerprint ?? null,
-                model: existingBinding?.model ?? null,
-                effort: existingBinding?.effort ?? null,
+                harness: resolvedHarness,
+                provider: resolvedProvider,
+                accountFingerprint: resolvedAccountFingerprint,
+                model: resolvedModel,
+                effort: resolvedEffortSupport === 'unsupported_fixed' ? null : resolvedEffort,
+                effortSupport: resolvedEffortSupport,
                 surface: existingBinding?.surface ?? 'chat',
                 generation: existingBinding?.generation ?? 1,
                 status: existingBinding?.status ?? 'active',
@@ -4795,8 +5891,12 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
                 : null;
               nextCoordsByRun.set(binding.runId, {
                 runId: binding.runId,
-                projectName: liveSession?.repo ?? prev?.projectName ?? binding.projectId,
-                workspaceName: liveSession?.workspace ?? prev?.workspaceName ?? null,
+                projectName:
+                  liveSession?.repo ??
+                  prev?.projectName ??
+                  binding.projectName ??
+                  (isAbsolute(binding.projectId) ? basename(binding.projectId) : binding.projectId),
+                workspaceName: liveSession?.workspace ?? prev?.workspaceName ?? binding.workspaceName ?? null,
                 worktreeId: liveSession?.worktreeId ?? prev?.worktreeId ?? (binding.worktreeId || null),
                 sessionId: liveSession?.orcaSessionId ?? binding.coordinatorSessionId ?? prev?.sessionId ?? null,
                 agent: liveSession?.agent ?? prev?.agent ?? (binding.harness || null),
@@ -5266,6 +6366,24 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
             })
             .catch(() => {});
         }
+      }
+
+      // 4d-0. Soft dynamic model discovery for UI & effortSupport enrichment (cached 10m, non-fatal)
+      if (
+        forceUsageRefresh ||
+        lastModelDiscoveryAt === 0 ||
+        nowWall - lastModelDiscoveryAt >= 10 * 60_000
+      ) {
+        lastModelDiscoveryAt = nowWall;
+        const harnesses: readonly SemanticClassifierHarness[] = ['claude', 'antigravity', 'codex'];
+        void Promise.allSettled(
+          harnesses.map(async (h) => {
+            const res = await orchBridge.listAgentModels(h);
+            if (res.ok) {
+              availableModelsCache[h] = res.models;
+            }
+          }),
+        );
       }
 
       // 4d. Zero-inference Context Observation & Rotation Safety Gate Reconciliation (NO extra timer, NO AI calls)
