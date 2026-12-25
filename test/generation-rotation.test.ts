@@ -16,9 +16,13 @@ import {
 } from '../src/adapters/execution/orchestration-cli.ts';
 import { OrchestrationMutationError } from '../src/adapters/execution/orchestration.ts';
 import {
+  COOPERATIVE_RETIREMENT_MAX_STOP_ATTEMPTS,
+  COOPERATIVE_RETIREMENT_STOP_RETRY_INTERVAL_MS,
+  COORDINATOR_RETIREMENT_PROMPT,
   evaluateSharedSafetyGate,
   evaluateWorkerGenerationDecision,
   GenerationRotationEngine,
+  isVerifiedNonWorkingSessionState,
   makeCoordinatorBindingKey,
   SAFETY_GATE_PRECEDENCE,
   type CoordinatorGenerationBinding,
@@ -1405,6 +1409,222 @@ process.stdout.write(JSON.stringify({ ok: true, result: { unexpected: true } }))
       if (!gates.ok) assert.equal(gates.error, 'malformed_response_shape');
     } finally {
       rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Option B Cooperative Auto-Rotation & Store v2 retiredSessionIds', () => {
+  it('verifies non-working states, permanently fences oldRunId & oldSessionId on cooperative fence, and preserves fences on partial hydrate', () => {
+    assert.equal(isVerifiedNonWorkingSessionState('done'), true);
+    assert.equal(isVerifiedNonWorkingSessionState('idle'), true);
+    assert.equal(isVerifiedNonWorkingSessionState('exited'), true);
+    assert.equal(isVerifiedNonWorkingSessionState('closed'), true);
+    assert.equal(isVerifiedNonWorkingSessionState('missing'), true);
+    assert.equal(isVerifiedNonWorkingSessionState('working'), false);
+    assert.equal(isVerifiedNonWorkingSessionState('waiting'), false);
+    assert.equal(isVerifiedNonWorkingSessionState('unknown'), false);
+    assert.equal(isVerifiedNonWorkingSessionState(null), false);
+    assert.ok(COORDINATOR_RETIREMENT_PROMPT.includes('RETIRED'));
+
+    const engine = new GenerationRotationEngine();
+    engine.registerCoordinatorBinding(makeBinding({ surface: 'chat', coordinatorHandle: null }));
+    engine.requestRotation({
+      rotationId: 'rot_coop_ok',
+      projectId: 'proj-alpha',
+      worktreeId: 'repo::/wt/alpha',
+      role: 'coordinator',
+      oldRunId: 'run_gen1',
+      oldSessionId: 'sess_coord_1',
+      oldHandle: null,
+      fromGeneration: 1,
+      launchOperationId: 'op_coop_ok',
+      fenceRequestId: 'fence_coop_ok',
+      safetyGate: allowedSafetyGate(),
+      now: 1_000,
+    });
+    engine.startDrain({ rotationId: 'rot_coop_ok', generation: 1, safetyGate: allowedSafetyGate(), now: 1_100 });
+    engine.evaluateDrain({
+      rotationId: 'rot_coop_ok',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      workerListResult: { ok: true, items: [] },
+      sessionListResult: { ok: true, items: [] },
+      taskListResult: { ok: true, items: [] },
+      gateListResult: { ok: true, items: [] },
+      now: 1_200,
+    });
+    engine.prepareCandidate({
+      rotationId: 'rot_coop_ok',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      candidate: makeCandidate({ surface: 'chat', safeRetirementFenceCapability: 'cooperative_now_fence' }),
+      now: 1_300,
+    });
+
+    const fenced = engine.fenceOldGeneration({
+      rotationId: 'rot_coop_ok',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      fenceVerified: true,
+      oldSessionState: 'done',
+      now: 1_400,
+    });
+    assert.equal(fenced.ok, true);
+    assert.equal(fenced.record?.phase, 'old_fenced');
+    assert.equal(engine.isRunRetired('run_gen1'), true);
+    assert.equal(engine.isSessionRetired('sess_coord_1'), true);
+
+    // Partial re-hydration omitting retired arrays must NOT clear permanent fences.
+    const exported = engine.exportState();
+    engine.hydrateState({
+      coordinatorGenerations: exported.coordinatorGenerations,
+      activeRotations: exported.activeRotations,
+    });
+    assert.equal(engine.checkDispatchFence({ runId: 'run_gen1' })?.fenced, true);
+    assert.equal(engine.checkDispatchFence({ sessionId: 'sess_coord_1' })?.fenced, true);
+    assert.equal(engine.checkDispatchFence({ terminalId: 'sess_coord_1' })?.fenced, true);
+    assert.match(engine.checkDispatchFence({ sessionId: 'sess_coord_1' })?.reason ?? '', /retired_session_fenced/);
+
+    // Full export -> new engine restores retiredSessionIds & retiredRunIds.
+    const restored = new GenerationRotationEngine(exported);
+    assert.equal(restored.isSessionRetired('sess_coord_1'), true);
+    assert.equal(restored.isRunRetired('run_gen1'), true);
+  });
+
+  it('enforces max 2 --now stop attempts with 60s gap and falls back to Option A when unverified', () => {
+    const engine = new GenerationRotationEngine();
+    engine.registerCoordinatorBinding(makeBinding({ surface: 'chat', coordinatorHandle: null }));
+    engine.requestRotation({
+      rotationId: 'rot_coop_fb',
+      projectId: 'proj-alpha',
+      worktreeId: 'repo::/wt/alpha',
+      role: 'coordinator',
+      oldRunId: 'run_gen1',
+      oldSessionId: 'sess_coord_1',
+      oldHandle: null,
+      fromGeneration: 1,
+      launchOperationId: 'op_coop_fb',
+      fenceRequestId: 'fence_coop_fb',
+      safetyGate: allowedSafetyGate(),
+      now: 10_000,
+    });
+    engine.startDrain({ rotationId: 'rot_coop_fb', generation: 1, safetyGate: allowedSafetyGate(), now: 10_100 });
+    engine.evaluateDrain({
+      rotationId: 'rot_coop_fb',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      workerListResult: { ok: true, items: [] },
+      sessionListResult: { ok: true, items: [] },
+      taskListResult: { ok: true, items: [] },
+      gateListResult: { ok: true, items: [] },
+      now: 10_200,
+    });
+    engine.prepareCandidate({
+      rotationId: 'rot_coop_fb',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      candidate: makeCandidate({ surface: 'chat', safeRetirementFenceCapability: 'cooperative_now_fence' }),
+      now: 10_300,
+    });
+
+    const a1 = engine.recordRetirementStopAttempt({
+      rotationId: 'rot_coop_fb',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      now: 20_000,
+    });
+    assert.equal(a1.ok, true);
+    assert.equal(a1.record?.retirementStopAttempts, 1);
+
+    const tooSoon = engine.recordRetirementStopAttempt({
+      rotationId: 'rot_coop_fb',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      now: 20_000 + COOPERATIVE_RETIREMENT_STOP_RETRY_INTERVAL_MS - 1,
+    });
+    assert.equal(tooSoon.ok, false);
+    assert.equal(tooSoon.reason, 'retirement_stop_retry_too_soon');
+
+    const a2 = engine.recordRetirementStopAttempt({
+      rotationId: 'rot_coop_fb',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      now: 20_000 + COOPERATIVE_RETIREMENT_STOP_RETRY_INTERVAL_MS,
+    });
+    assert.equal(a2.ok, true);
+    assert.equal(a2.record?.retirementStopAttempts, COOPERATIVE_RETIREMENT_MAX_STOP_ATTEMPTS);
+
+    const exhausted = engine.recordRetirementStopAttempt({
+      rotationId: 'rot_coop_fb',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      now: 20_000 + COOPERATIVE_RETIREMENT_STOP_RETRY_INTERVAL_MS * 2,
+    });
+    assert.equal(exhausted.ok, false);
+    assert.equal(exhausted.reason, 'retirement_stop_attempts_exhausted');
+
+    // Falling back sets blocked + native_chat_hard_fence_unavailable + fallbackToManualReason.
+    const blocked = engine.fenceOldGeneration({
+      rotationId: 'rot_coop_fb',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      fenceVerified: false,
+      oldSessionState: 'working',
+      now: 200_000,
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.record?.phase, 'blocked');
+    assert.equal(blocked.record?.blockReason, 'native_chat_hard_fence_unavailable');
+    assert.equal(blocked.record?.fallbackToManualReason, 'old_session_still_working_after_stop');
+    assert.equal(engine.isSessionRetired('sess_coord_1'), false);
+
+    // Once operator confirms with non-working state, Option A completes cleanly.
+    const confirmed = engine.confirmOldGenerationFenced({
+      rotationId: 'rot_coop_fb',
+      generation: 1,
+      operatorId: 'op-user',
+      oldSessionState: 'done',
+      safetyGate: allowedSafetyGate(),
+      now: 210_000,
+    });
+    assert.equal(confirmed.ok, true);
+    assert.equal(confirmed.record?.phase, 'old_fenced');
+    assert.equal(confirmed.record?.operatorFenceConfirmed, true);
+  });
+
+  it('persists valid retiredSessionIds in v2 store and rejects corrupt shapes fail-closed', async () => {
+    const mem = new Map<string, unknown>();
+    const backend: StorageBackend = {
+      async get(key) {
+        return mem.get(key) ?? null;
+      },
+      async set(key, value) {
+        mem.set(key, JSON.parse(JSON.stringify(value)));
+      },
+    };
+    const store = new PersistentGuardStore(backend);
+    const validState = {
+      ...createDefaultPersistedState(),
+      retiredRunIds: ['run_old_1'],
+      retiredSessionIds: ['sess_old_1', 'sess_old_2'],
+    };
+    await store.save(validState);
+    const loaded = await store.loadWithStatus();
+    assert.equal(loaded.healthy, true);
+    assert.deepEqual(loaded.state.retiredSessionIds, ['sess_old_1', 'sess_old_2']);
+    assert.deepEqual(loaded.state.retiredRunIds, ['run_old_1']);
+
+    for (const badPayload of [
+      { schemaVersion: 2, retiredSessionIds: 'sess_old_1' },
+      { schemaVersion: 2, retiredSessionIds: [42] },
+      { schemaVersion: 2, retiredSessionIds: ['   '] },
+    ]) {
+      mem.set(STORAGE_KEYS.state, badPayload);
+      const bad = await store.loadWithStatus();
+      assert.equal(bad.healthy, false, `Expected corrupt retiredSessionIds rejected: ${JSON.stringify(badPayload)}`);
+      assert.equal(bad.error, 'storage_schema_mismatch_or_corrupt');
+      assert.equal(bad.state.config.dryRun, true);
+      assert.equal(bad.state.config.autoResume, false);
     }
   });
 });

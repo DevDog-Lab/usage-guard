@@ -119,6 +119,8 @@ export interface PersistedGuardState {
   readonly projectMigrations?: Record<string, PersistedProjectMigrationRecord>;
   /** Permanently retired Run IDs that remain fenced after rotation commit. */
   readonly retiredRunIds?: readonly string[];
+  /** Permanently retired old coordinator session IDs (anti-dual-execution fence; backward compatible). */
+  readonly retiredSessionIds?: readonly string[];
 }
 
 export interface StorageBackend {
@@ -198,6 +200,7 @@ export function createDefaultPersistedState(): PersistedGuardState {
     activeRotations: {},
     projectMigrations: {},
     retiredRunIds: [],
+    retiredSessionIds: [],
   };
 }
 
@@ -383,6 +386,13 @@ function validateV2Shape(raw: Record<string, unknown>): boolean {
     }
   }
 
+  if (raw['retiredSessionIds'] !== undefined) {
+    if (!Array.isArray(raw['retiredSessionIds'])) return false;
+    for (const id of raw['retiredSessionIds']) {
+      if (typeof id !== 'string' || !id.trim()) return false;
+    }
+  }
+
   return true;
 }
 
@@ -505,6 +515,11 @@ export function hydratePersistedState(raw: unknown): PersistedGuardState {
     projectMigrations: hydrateProjectMigrations(raw['projectMigrations']),
     retiredRunIds: Array.isArray(raw['retiredRunIds'])
       ? raw['retiredRunIds'].filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : [],
+    retiredSessionIds: Array.isArray(raw['retiredSessionIds'])
+      ? raw['retiredSessionIds'].filter(
+          (x): x is string => typeof x === 'string' && x.trim().length > 0,
+        )
       : [],
   };
 }

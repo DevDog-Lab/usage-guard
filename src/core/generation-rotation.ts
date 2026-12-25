@@ -197,6 +197,7 @@ export type RotationPhase =
 
 export type SafeRetirementFenceCapability =
   | 'verified_hard_fence'
+  | 'cooperative_now_fence'
   | 'manual_confirmation_required'
   | 'unsupported';
 
@@ -251,6 +252,19 @@ export interface GenerationRotationRecord {
   readonly launchOutcomeUncertain: boolean;
   readonly launchState?: 'none' | 'pending' | 'uncertain_failed' | 'verified';
   readonly launchAttempted: boolean;
+  /** Option B cooperative retirement journal (backward compatible; absent on legacy records). */
+  readonly retirementStopSentAt?: number | null;
+  readonly retirementStopAttempts?: number;
+  readonly lastRetirementStopAttemptAt?: number | null;
+  /** Set when Option B cannot verify safety and falls back to Option A manual confirmation. */
+  readonly fallbackToManualReason?: string | null;
+  /**
+   * Operator-supplied handoff location for the successor. Journaled at request time because the
+   * candidate is normally prepared on a later tick, once the drain completes (backward compatible;
+   * absent on legacy records).
+   */
+  readonly requestedHandoffPath?: string | null;
+  readonly requestedHandoffHash?: string | null;
   readonly oldGenerationFenced: boolean;
   readonly operatorFenceConfirmed: boolean;
   readonly carriedBacklogTaskIds: readonly string[];
@@ -341,6 +355,9 @@ export interface RequestRotationInput {
   readonly launchOperationId: string;
   readonly fenceRequestId: string;
   readonly safetyGate: SharedSafetyGateInput;
+  /** Optional handoff location for the successor (bounded and sanitized; see the record fields). */
+  readonly requestedHandoffPath?: string;
+  readonly requestedHandoffHash?: string;
   readonly now: number;
 }
 
@@ -371,7 +388,11 @@ export interface FenceOldGenerationInput {
   readonly safetyGate: SharedSafetyGateInput;
   readonly fenceVerified: boolean;
   readonly operatorFenceConfirmed?: boolean;
+  /** Live old-session state observed via a strict session list (Option B cooperative fence). */
+  readonly oldSessionState?: string | null;
   readonly detail?: string;
+  /** Why Option B stepped aside to Option A (recorded as `fallbackToManualReason`). */
+  readonly fallbackToManualReason?: string | null;
   readonly now: number;
 }
 
@@ -400,6 +421,17 @@ export interface ActivateNewGenerationInput {
   readonly launchResult: CandidateLaunchResult;
   readonly verifiedLaunchReceipt?: boolean;
   readonly now: number;
+}
+
+/**
+ * Bounded, control-char-free text for an operator-supplied handoff reference, or null when the
+ * value is absent or unusable (the caller then falls back to its default handoff location).
+ */
+function normalizeHandoffReference(value: unknown, maxLength: number): string | null {
+  if (typeof value !== 'string') return null;
+  const trimmed = value.trim();
+  if (!trimmed || trimmed.length > maxLength || /[\u0000-\u001f\u007f]/.test(trimmed)) return null;
+  return trimmed;
 }
 
 const FENCED_ACTIVE_PHASES: ReadonlySet<RotationPhase> = new Set<RotationPhase>([
@@ -446,6 +478,41 @@ const VERIFIED_NON_WORKING_SESSION_STATES: ReadonlySet<string> = new Set([
   'done',
   'not_found',
 ]);
+
+/**
+ * True only when a strictly listed old-session state proves the old coordinator is NOT working.
+ * Shared by the engine (fence decision) and the runtime (retirement re-check) so both agree.
+ */
+export function isVerifiedNonWorkingSessionState(
+  state: string | null | undefined,
+): state is string {
+  return typeof state === 'string' && VERIFIED_NON_WORKING_SESSION_STATES.has(state);
+}
+
+/**
+ * Option B cooperative retirement: asks the old Native Chat coordinator to stop on its own
+ * (`orca agent send --now`). The prompt must make the old coordinator end its turn WITHOUT
+ * dispatching anything, so the next strict session list can verify a non-working state.
+ */
+export const COORDINATOR_RETIREMENT_PROMPT =
+  'Usage Guard によるコーディネーターの世代交代（引継ぎ）です。あなたのこのスレッドは退役済みのコーディネーターとして扱われ、以後は自動では再開されません。' +
+  '今すぐ安全に停止してください: 新しい Task の dispatch・Worker の起動・メッセージの送信を行わず、進行中の処理を安全な区切りで終え、追加の作業をせずにこのターンを終了してください。' +
+  '引継ぎ内容は後継のコーディネーターが引き取ります。\n' +
+  'Usage Guard generation rotation: this coordinator thread is RETIRED and will never be auto-resumed. ' +
+  'Stop now: dispatch no new tasks or workers, send no messages, finish what is in flight at a safe point, ' +
+  'and end this turn without further work. A successor coordinator takes over.';
+
+/** Maximum `--now` retirement stop attempts before Option B falls back to Option A. */
+export const COOPERATIVE_RETIREMENT_MAX_STOP_ATTEMPTS = 2;
+/** Minimum interval between `--now` retirement stop attempts. */
+export const COOPERATIVE_RETIREMENT_STOP_RETRY_INTERVAL_MS = 60_000;
+
+export type FallbackToManualReason =
+  | 'old_session_id_unresolved'
+  | 'old_session_state_unverified'
+  | 'old_session_still_working_after_stop'
+  | 'retirement_stop_send_failed'
+  | 'retirement_stop_unconfirmed';
 
 const SETTLED_WORKER_OUTCOMES: ReadonlySet<string> = new Set([
   'succeeded',
@@ -553,6 +620,8 @@ export interface GenerationRotationEngineState {
   readonly coordinatorGenerations: Record<string, CoordinatorGenerationBinding>;
   readonly activeRotations: Record<string, GenerationRotationRecord>;
   readonly retiredRunIds?: readonly string[];
+  /** Old coordinator sessions permanently fenced after retirement (anti dual-execution fence). */
+  readonly retiredSessionIds?: readonly string[];
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
@@ -572,7 +641,10 @@ function isPlainRecord(value: unknown): value is Record<string, unknown> {
  *   verified launch receipt exist.
  * - Durable pre-launch journaling (`markLaunchPending`) records uncertainty before side effects.
  * - Crash/timeout/uncertain launch receipt fences entire workspace and NEVER relaunches automatically.
- * - Retired Run IDs remain permanently fenced even after `committed`.
+ * - Retired Run IDs AND retired old coordinator sessions remain permanently fenced even after `committed`.
+ * - Option B (`cooperative_now_fence`): the old Native Chat coordinator is fenced automatically ONLY
+ *   from a verified non-working old-session state AND `fenceVerified === true`; anything unverified
+ *   falls back to Option A (`blocked` / `native_chat_hard_fence_unavailable`) for operator confirmation.
  * - Late/stale events (`generation < current` or wrong phase generation) are always rejected.
  */
 export class GenerationRotationEngine {
@@ -580,6 +652,7 @@ export class GenerationRotationEngine {
   private readonly rotations = new Map<string, GenerationRotationRecord>();
   private readonly latestRotationByProjectRun = new Map<string, string>();
   private readonly retiredRunIds = new Set<string>();
+  private readonly retiredSessionIds = new Set<string>();
 
   constructor(initialState?: Partial<GenerationRotationEngineState> | unknown) {
     if (isPlainRecord(initialState)) {
@@ -591,7 +664,16 @@ export class GenerationRotationEngine {
     this.bindings.clear();
     this.rotations.clear();
     this.latestRotationByProjectRun.clear();
-    this.retiredRunIds.clear();
+    // Retired sets are REPLACED only when the caller supplies them. Callers that omit them
+    // (e.g. partial re-hydration) must never silently clear a permanent fence.
+    const suppliedRetiredRunIds = isPlainRecord(state) ? state['retiredRunIds'] : undefined;
+    if (Array.isArray(suppliedRetiredRunIds)) {
+      this.retiredRunIds.clear();
+    }
+    const suppliedRetiredSessionIds = isPlainRecord(state) ? state['retiredSessionIds'] : undefined;
+    if (Array.isArray(suppliedRetiredSessionIds)) {
+      this.retiredSessionIds.clear();
+    }
 
     if (!isPlainRecord(state)) return;
 
@@ -619,6 +701,9 @@ export class GenerationRotationEngine {
         this.rotations.set(rotationId, record);
         if (record.phase === 'committed' && record.oldRunId) {
           this.retiredRunIds.add(record.oldRunId);
+          if (typeof record.oldSessionId === 'string' && record.oldSessionId.trim()) {
+            this.retiredSessionIds.add(record.oldSessionId.trim());
+          }
         }
         const prKey = makeCoordinatorBindingKey(record.projectId, record.oldRunId);
         const prevId = this.latestRotationByProjectRun.get(prKey);
@@ -637,6 +722,15 @@ export class GenerationRotationEngine {
         }
       }
     }
+
+    const rawRetiredSessions = state['retiredSessionIds'];
+    if (Array.isArray(rawRetiredSessions)) {
+      for (const id of rawRetiredSessions) {
+        if (typeof id === 'string' && id.trim()) {
+          this.retiredSessionIds.add(id.trim());
+        }
+      }
+    }
   }
 
   exportState(): GenerationRotationEngineState {
@@ -652,6 +746,7 @@ export class GenerationRotationEngine {
       coordinatorGenerations,
       activeRotations,
       retiredRunIds: [...this.retiredRunIds],
+      retiredSessionIds: [...this.retiredSessionIds],
     };
   }
 
@@ -661,6 +756,14 @@ export class GenerationRotationEngine {
 
   isRunRetired(runId: string): boolean {
     return this.retiredRunIds.has(runId);
+  }
+
+  getRetiredSessionIds(): readonly string[] {
+    return [...this.retiredSessionIds];
+  }
+
+  isSessionRetired(sessionId: string): boolean {
+    return this.retiredSessionIds.has(sessionId);
   }
 
   // --- Coordinator Registry ---
@@ -790,6 +893,14 @@ export class GenerationRotationEngine {
     // Retired old Runs remain permanently fenced even after rotation commit.
     if (target.runId && this.retiredRunIds.has(target.runId)) {
       return { fenced: true, reason: `retired_run_fenced:${target.runId}` };
+    }
+    // Retired old coordinator sessions (and their handles) stay permanently fenced too, so an old
+    // chat tab left open can never dispatch, re-wake, or be resumed even after rotation commit.
+    if (target.sessionId && this.retiredSessionIds.has(target.sessionId)) {
+      return { fenced: true, reason: `retired_session_fenced:${target.sessionId}` };
+    }
+    if (target.terminalId && this.retiredSessionIds.has(target.terminalId)) {
+      return { fenced: true, reason: `retired_session_fenced:${target.terminalId}` };
     }
 
     const fences = this.getActiveDispatchFences();
@@ -990,6 +1101,8 @@ export class GenerationRotationEngine {
       launchOutcomeUncertain: false,
       launchState: 'none',
       launchAttempted: false,
+      requestedHandoffPath: normalizeHandoffReference(input.requestedHandoffPath, 260),
+      requestedHandoffHash: normalizeHandoffReference(input.requestedHandoffHash, 128),
       oldGenerationFenced: false,
       operatorFenceConfirmed: false,
       carriedBacklogTaskIds: [],
@@ -1275,6 +1388,27 @@ export class GenerationRotationEngine {
     const capability =
       record.candidate?.safeRetirementFenceCapability ?? 'unsupported';
 
+    // Option B cooperative fence: the automatic path (no operator confirmation). It fences the old
+    // generation ONLY from a verified non-working old-session state AND `fenceVerified === true`.
+    // Anything else (`working`, `unknown`, unverified, unresolved old session id) falls back to
+    // Option A so an operator must confirm the fence exactly once before any new launch. Once a
+    // rotation has fallen back, it never re-enters the automatic path.
+    const isCooperativeAutoPath =
+      capability === 'cooperative_now_fence' &&
+      input.operatorFenceConfirmed !== true &&
+      !record.fallbackToManualReason;
+    const cooperativeSessionState =
+      typeof input.oldSessionState === 'string'
+        ? input.oldSessionState.trim().toLowerCase()
+        : null;
+    const cooperativeFenceVerified =
+      isCooperativeAutoPath &&
+      input.fenceVerified === true &&
+      cooperativeSessionState !== null &&
+      VERIFIED_NON_WORKING_SESSION_STATES.has(cooperativeSessionState) &&
+      typeof record.oldSessionId === 'string' &&
+      record.oldSessionId.trim().length > 0;
+
     if (capability === 'verified_hard_fence') {
       if (!input.fenceVerified) {
         const blocked: GenerationRotationRecord = {
@@ -1296,7 +1430,34 @@ export class GenerationRotationEngine {
         this.rotations.set(blocked.rotationId, blocked);
         return { ok: false, record: blocked, reason: 'old_fence_not_verified' };
       }
-    } else if (input.operatorFenceConfirmed !== true) {
+    } else if (isCooperativeAutoPath && !cooperativeFenceVerified) {
+      const fallbackReason: string =
+        input.fallbackToManualReason ??
+        (cooperativeSessionState === 'working'
+          ? 'old_session_still_working_after_stop'
+          : 'old_session_state_unverified');
+      const blocked: GenerationRotationRecord = {
+        ...record,
+        phase: 'blocked',
+        priorPhaseBeforeBlock: 'candidate_prepared',
+        blockReason: 'native_chat_hard_fence_unavailable',
+        fallbackToManualReason: fallbackReason,
+        holdReason:
+          input.detail ??
+          `Cooperative retirement fence unverified (${fallbackReason}); explicit operator fence confirmation required before starting new generation`,
+        holdBothGenerations: false,
+        events: appendEvent(
+          record,
+          'blocked',
+          'cooperative_fence_fallback_to_manual',
+          `state=${cooperativeSessionState ?? 'unknown'} reason=${fallbackReason}`,
+          input.now,
+        ),
+        updatedAt: input.now,
+      };
+      this.rotations.set(blocked.rotationId, blocked);
+      return { ok: false, record: blocked, reason: 'native_chat_hard_fence_unavailable' };
+    } else if (!cooperativeFenceVerified && input.operatorFenceConfirmed !== true) {
       // Fail closed for Orca 1.4.321 Native Chat lacking agent close / run-close API.
       const blocked: GenerationRotationRecord = {
         ...record,
@@ -1333,17 +1494,146 @@ export class GenerationRotationEngine {
         record,
         'old_fenced',
         'old_generation_fenced',
-        input.operatorFenceConfirmed === true
-          ? 'Operator confirmed old generation fenced'
-          : (input.detail ?? 'Verified hard fence active'),
+        cooperativeFenceVerified
+          ? `Cooperative fence verified (old session state=${cooperativeSessionState})`
+          : input.operatorFenceConfirmed === true
+            ? 'Operator confirmed old generation fenced'
+            : (input.detail ?? 'Verified hard fence active'),
         input.now,
       ),
       updatedAt: input.now,
     };
     this.rotations.set(updated.rotationId, updated);
+
+    if (cooperativeFenceVerified) {
+      // Permanent retirement fence: once the cooperative stop is verified, the old Run AND the old
+      // coordinator session are retired immediately (they stay fenced even after commit / rollback).
+      if (record.oldRunId) {
+        this.retiredRunIds.add(record.oldRunId);
+      }
+      if (record.oldSessionId) {
+        this.retiredSessionIds.add(record.oldSessionId);
+      }
+    }
     this.updateCoordinatorBindingStatus(record.projectId, record.oldRunId, 'fenced', input.now);
 
     return { ok: true, record: updated, reason: 'old_fenced' };
+  }
+
+  /**
+   * Option B pre-side-effect journal: records one `--now` retirement stop attempt BEFORE the
+   * message is sent, so a crash can never re-send it in a tight loop. Enforces the attempt cap
+   * and the minimum retry interval. Only valid for `cooperative_now_fence` at `candidate_prepared`.
+   */
+  recordRetirementStopAttempt(input: {
+    readonly rotationId: string;
+    readonly generation: number;
+    readonly safetyGate: SharedSafetyGateInput;
+    readonly now: number;
+  }): RotationTransitionResult {
+    const fresh = this.checkFreshness(input.rotationId, input.generation);
+    if (!fresh.ok) {
+      return { ok: false, record: fresh.record, reason: fresh.reason };
+    }
+    const record = fresh.record;
+
+    const gate = evaluateSharedSafetyGate(input.safetyGate);
+    if (!gate.allowed) {
+      const blocked = this.applySafetyHold(record, gate, input.now);
+      return { ok: false, record: blocked, reason: gate.detail };
+    }
+
+    if (record.candidate?.safeRetirementFenceCapability !== 'cooperative_now_fence') {
+      return { ok: false, record, reason: 'cooperative_retirement_not_applicable' };
+    }
+    if (record.phase !== 'candidate_prepared') {
+      return { ok: false, record, reason: `invalid_phase:${record.phase}` };
+    }
+    if (!record.oldSessionId || !record.oldSessionId.trim()) {
+      return { ok: false, record, reason: 'old_session_id_unresolved' };
+    }
+
+    const attempts = record.retirementStopAttempts ?? 0;
+    if (attempts >= COOPERATIVE_RETIREMENT_MAX_STOP_ATTEMPTS) {
+      return { ok: false, record, reason: 'retirement_stop_attempts_exhausted' };
+    }
+    const lastAttemptAt = record.lastRetirementStopAttemptAt ?? null;
+    if (
+      lastAttemptAt !== null &&
+      input.now - lastAttemptAt < COOPERATIVE_RETIREMENT_STOP_RETRY_INTERVAL_MS
+    ) {
+      return { ok: false, record, reason: 'retirement_stop_retry_too_soon' };
+    }
+
+    const updated: GenerationRotationRecord = {
+      ...record,
+      retirementStopSentAt: record.retirementStopSentAt ?? input.now,
+      retirementStopAttempts: attempts + 1,
+      lastRetirementStopAttemptAt: input.now,
+      events: appendEvent(
+        record,
+        'candidate_prepared',
+        'retirement_stop_attempt_journaled',
+        `Journaled cooperative --now retirement stop attempt ${attempts + 1}/${COOPERATIVE_RETIREMENT_MAX_STOP_ATTEMPTS}`,
+        input.now,
+      ),
+      updatedAt: input.now,
+    };
+    this.rotations.set(updated.rotationId, updated);
+    return { ok: true, record: updated, reason: 'retirement_stop_journaled' };
+  }
+
+  /**
+   * Reverts a `launchState === 'pending'` pre-launch journal that provably NEVER reached the launch
+   * call (the safety gate flipped right after the pre-launch persist), then applies the safety hold
+   * so the existing hold/resume path can re-journal and launch once safety is restored.
+   *
+   * The caller must invoke this synchronously before any launch side effect. A pending journal that
+   * may have reached the launch call (crash / restart mid-launch) must never be reverted.
+   */
+  abortPendingLaunchForSafetyHold(input: {
+    readonly rotationId: string;
+    readonly generation: number;
+    readonly safetyGate: SharedSafetyGateInput;
+    readonly now: number;
+  }): RotationTransitionResult {
+    const fresh = this.checkFreshness(input.rotationId, input.generation);
+    if (!fresh.ok) {
+      return { ok: false, record: fresh.record, reason: fresh.reason };
+    }
+    const record = fresh.record;
+    // Also allowed when a concurrent safety reconcile already moved the still-uninvoked launch
+    // from `old_fenced` into a hard hold: the journal must not linger as a false "uncertain launch".
+    const heldBeforeInvoke =
+      record.phase === 'old_fenced' ||
+      (record.phase === 'blocked' &&
+        record.holdBothGenerations &&
+        record.priorPhaseBeforeBlock === 'old_fenced');
+    if (!heldBeforeInvoke || record.launchState !== 'pending') {
+      return { ok: false, record, reason: 'launch_abort_not_allowed' };
+    }
+    const gate = evaluateSharedSafetyGate(input.safetyGate);
+    if (gate.allowed) {
+      return { ok: false, record, reason: 'safety_gate_allowed' };
+    }
+
+    const reverted: GenerationRotationRecord = {
+      ...record,
+      launchAttempted: false,
+      launchOutcomeUncertain: false,
+      launchState: 'none',
+      events: appendEvent(
+        record,
+        record.phase === 'blocked' ? 'blocked' : 'old_fenced',
+        'launch_aborted_before_invoke',
+        `Pre-launch journal reverted before any launch side effect (${gate.detail})`,
+        input.now,
+      ),
+      updatedAt: input.now,
+    };
+    this.rotations.set(reverted.rotationId, reverted);
+    const blocked = this.applySafetyHold(reverted, gate, input.now);
+    return { ok: true, record: blocked, reason: gate.detail };
   }
 
   confirmOldGenerationFenced(input: {
@@ -1457,7 +1747,17 @@ export class GenerationRotationEngine {
     }
 
     const gate = evaluateSharedSafetyGate(input.safetyGate);
-    if (!gate.allowed) {
+    // A VERIFIED launch receipt is the one outcome recorded BEFORE a safety hold is applied: the
+    // successor has already started, so its identity must land on record (and be fenced precisely,
+    // then resumed) even when safety flipped while the launch call was in flight. Every other
+    // outcome keeps the gate-first order: safety preempts and holds both generations.
+    const deferHoldForVerifiedReceipt =
+      !gate.allowed &&
+      input.launchResult.kind === 'launched' &&
+      record.phase === 'old_fenced' &&
+      record.oldGenerationFenced &&
+      this.validateLaunchReceipt(record, input) === null;
+    if (!gate.allowed && !deferHoldForVerifiedReceipt) {
       const blocked = this.applySafetyHold(record, gate, input.now);
       return { ok: false, record: blocked, reason: gate.detail };
     }
@@ -1506,21 +1806,11 @@ export class GenerationRotationEngine {
       });
     }
 
-    // Native Chat requires BOTH operator fence confirmation AND a verified launch receipt.
-    const isNativeChat = record.candidate?.surface === 'chat';
-    if (isNativeChat && !record.operatorFenceConfirmed) {
-      return { ok: false, record, reason: 'native_chat_hard_fence_unavailable' };
-    }
-    if (
-      isNativeChat &&
-      (input.verifiedLaunchReceipt === false ||
-        !input.launchResult.newRunId.trim() ||
-        (!input.launchResult.newSessionId && !input.launchResult.newHandle))
-    ) {
-      return { ok: false, record, reason: 'launch_receipt_unverified' };
-    }
-    if (isPendingReceipt && input.verifiedLaunchReceipt === false) {
-      return { ok: false, record, reason: 'launch_receipt_unverified' };
+    // Native Chat requires BOTH an authorized fence (operator confirmation, or the Option B
+    // cooperative stop verified above) AND a verified launch receipt.
+    const receiptError = this.validateLaunchReceipt(record, input);
+    if (receiptError !== null) {
+      return { ok: false, record, reason: receiptError };
     }
 
     const updated: GenerationRotationRecord = {
@@ -1566,7 +1856,44 @@ export class GenerationRotationEngine {
       });
     }
 
+    if (!gate.allowed) {
+      // Safety still wins: now that the successor is on record, hold BOTH generations until the
+      // gate clears (`resumeFromSafetyHold` restores `new_active`; nothing is ever relaunched).
+      const blocked = this.applySafetyHold(updated, gate, input.now);
+      return { ok: false, record: blocked, reason: gate.detail };
+    }
+
     return { ok: true, record: updated, reason: 'new_active' };
+  }
+
+  /**
+   * Pure launch-receipt validation for `kind: 'launched'` (no state change). Returns the rejection
+   * reason, or null when the receipt may be recorded.
+   */
+  private validateLaunchReceipt(
+    record: GenerationRotationRecord,
+    input: ActivateNewGenerationInput,
+  ): string | null {
+    if (input.launchResult.kind !== 'launched') return 'launch_receipt_unverified';
+    const isNativeChat = record.candidate?.surface === 'chat';
+    const fenceAuthorized =
+      record.operatorFenceConfirmed ||
+      (record.candidate?.safeRetirementFenceCapability === 'cooperative_now_fence' &&
+        !record.fallbackToManualReason);
+    if (isNativeChat && !fenceAuthorized) return 'native_chat_hard_fence_unavailable';
+    const receipt = input.launchResult;
+    if (
+      isNativeChat &&
+      (input.verifiedLaunchReceipt === false ||
+        !receipt.newRunId.trim() ||
+        (!receipt.newSessionId && !receipt.newHandle))
+    ) {
+      return 'launch_receipt_unverified';
+    }
+    if (record.launchState === 'pending' && input.verifiedLaunchReceipt === false) {
+      return 'launch_receipt_unverified';
+    }
+    return null;
   }
 
   beginCleanup(input: {
@@ -1658,6 +1985,11 @@ export class GenerationRotationEngine {
     this.rotations.set(updated.rotationId, updated);
     if (record.oldRunId) {
       this.retiredRunIds.add(record.oldRunId);
+    }
+    if (record.oldSessionId) {
+      // The old coordinator session stays permanently retired even after commit, so a chat tab
+      // left open can never be auto-resumed, re-woken, or used to dispatch.
+      this.retiredSessionIds.add(record.oldSessionId);
     }
     this.updateCoordinatorBindingStatus(record.projectId, record.oldRunId, 'retired', input.now);
     return { ok: true, record: updated, reason: 'committed' };

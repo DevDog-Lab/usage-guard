@@ -38,6 +38,7 @@ import {
 import {
   canStopOrchestrationWorker,
   OrchestrationExecutionAdapter,
+  OrchestrationMutationError,
   type OrchestrationWorkerSnapshot,
   type TrackedOrchestrationWorker,
 } from './adapters/execution/orchestration.ts';
@@ -56,12 +57,19 @@ import { AuditLogger, redactSensitiveText } from './core/audit.ts';
 import type { ContextObservation, ObservationConfidence } from './core/context-types.ts';
 import { evaluateFreshness } from './core/freshness.ts';
 import {
+  COOPERATIVE_RETIREMENT_MAX_STOP_ATTEMPTS,
+  COOPERATIVE_RETIREMENT_STOP_RETRY_INTERVAL_MS,
+  COORDINATOR_RETIREMENT_PROMPT,
   evaluateSharedSafetyGate,
   GenerationRotationEngine,
+  isVerifiedNonWorkingSessionState,
   makeCoordinatorBindingKey,
+  SAFETY_GATE_PRECEDENCE,
+  type CandidateLaunchResult,
   type CoordinatorGenerationBinding,
   type GenerationRotationRecord,
   type ProjectContextGuardMode,
+  type RotationTransitionResult,
   type SharedSafetyGateInput,
   type StrictListResult,
 } from './core/generation-rotation.ts';
@@ -109,7 +117,10 @@ import {
   type StoppedWorkerNoticeItem,
 } from './core/stop-handoff.ts';
 import { TransientRateLimitRecoveryTracker } from './core/rate-limit-recovery.ts';
-import { ControlTransactionRegistry } from './core/transactions.ts';
+import {
+  ControlTransactionRegistry,
+  type RegisterTransactionInput,
+} from './core/transactions.ts';
 import type {
   PolicyEvaluation,
   QuotaLatchState,
@@ -324,6 +335,123 @@ const ACTIVE_ROTATION_PHASES: ReadonlySet<GenerationRotationRecord['phase']> = n
   'cleanup_pending',
 ]);
 
+/**
+ * Sessions that must never be auto-resumed, re-woken, 429-retried, or used to dispatch:
+ * permanently retired coordinator sessions plus the old coordinator session of every active,
+ * blocked, or held (rolled back with both generations held) rotation. The old chat tab does NOT
+ * need to be closed — this set keeps it inert even if it stays open.
+ */
+export function collectFencedOrRetiredSessionIds(
+  engine: GenerationRotationEngine,
+): ReadonlySet<string> {
+  const ids = new Set<string>(engine.getRetiredSessionIds());
+  for (const record of engine.listRotations()) {
+    const isHeldRollback = record.phase === 'rolled_back' && record.holdBothGenerations;
+    if (!ACTIVE_ROTATION_PHASES.has(record.phase) && record.phase !== 'blocked' && !isHeldRollback) {
+      continue;
+    }
+    if (record.oldSessionId && record.oldSessionId.trim()) {
+      ids.add(record.oldSessionId);
+    }
+    if (record.oldHandle && record.oldHandle.trim()) {
+      ids.add(record.oldHandle);
+    }
+  }
+  return ids;
+}
+
+const SAFE_ROTATION_IDENTIFIER_RE = /^[A-Za-z0-9][A-Za-z0-9_.:@/-]{0,127}$/;
+
+function isSafeRotationIdentifier(value: string): boolean {
+  return SAFE_ROTATION_IDENTIFIER_RE.test(value) && !value.includes('..');
+}
+
+function isSafeHandoffPathForPrompt(value: string): boolean {
+  const trimmed = value.trim();
+  return (
+    trimmed.length > 0 &&
+    trimmed.length <= 260 &&
+    !/[\u0000-\u001f\u007f]/.test(trimmed) &&
+    !trimmed.includes('..') &&
+    !isSecretFilename(basename(trimmed))
+  );
+}
+
+/**
+ * Bounded, redacted, single-line text for CLI / hook errors that end up in audit entries and
+ * persisted rotation records.
+ */
+function safeErrorText(value: unknown, fallback: string): string {
+  const text = value instanceof Error ? value.message : typeof value === 'string' ? value : fallback;
+  const redacted = redactSensitiveText(text)
+    .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+    .trim();
+  return redacted ? redacted.slice(0, 160) : fallback;
+}
+
+/**
+ * Deterministic idempotency key shared by the pre-launch journal and the launch activation.
+ */
+export function buildRotationLaunchOperationId(rotationId: string): string {
+  return `rot_launch_${rotationId}`;
+}
+
+/**
+ * Builds the concise, secret-free boot prompt for a successor coordinator. Only allow-listed,
+ * validated identifiers from the rotation record are embedded (handoff path, old Run ID, carried
+ * backlog task IDs) — never transcripts, raw secrets, or free-form operator text.
+ */
+export function buildSuccessorBootPrompt(input: {
+  readonly newRunId: string;
+  readonly newRunVerified: boolean;
+  readonly toGeneration: number;
+  readonly handoffPath: string | null;
+  readonly oldRunId: string;
+  readonly carriedBacklogTaskIds: readonly string[];
+}): string {
+  const newRunId = input.newRunVerified && isSafeRotationIdentifier(input.newRunId) ? input.newRunId : null;
+  const oldRunId = isSafeRotationIdentifier(input.oldRunId) ? input.oldRunId : null;
+  const handoffPath =
+    input.handoffPath && isSafeHandoffPathForPrompt(input.handoffPath)
+      ? input.handoffPath.trim()
+      : null;
+  const backlog = input.carriedBacklogTaskIds.filter(isSafeRotationIdentifier);
+
+  const runLine = newRunId
+    ? `- 最初に、自分を新しい Run に紐付けてください: \`orca orchestration run-use --id ${newRunId}\``
+    : '- 新しい Run の作成を確認できませんでした。`orca orchestration run-list` で利用可能な Run を確認し、引き継ぐ Run が不明な場合はユーザーに確認してください（勝手に Run を作って進めないでください）。';
+  const handoffLines = handoffPath
+    ? [
+        `- 引継ぎ文書を読んで現状を把握してください: \`${handoffPath}\``,
+        '- 引継ぎ文書が存在しない・記載が不足している場合は、内容を推測せずユーザーに確認してください。',
+      ]
+    : ['- 引継ぎ文書の指定がないため、進行状況をユーザーに確認してください（推測して作業を進めないでください）。'];
+  const retiredLines = oldRunId
+    ? [
+        `- 旧 Run \`${oldRunId}\` と旧コーディネーターの chat は退役済みです。それらへのメッセージ送信・Task の dispatch・Worker の起動・再開は行わないでください（Usage Guard により阻止されます）。`,
+      ]
+    : [];
+  const backlogLine = `- 引き継ぐ未完了 Task（旧 Run 上の ID）: ${backlog.length > 0 ? backlog.join(', ') : 'なし'}`;
+
+  return [
+    `Usage Guard によるコーディネーターの世代交代です。あなたは第 ${input.toGeneration} 世代の後継コーディネーターとして、このワークスペースのオーケストレーションを引き継ぎます。`,
+    '',
+    runLine,
+    ...handoffLines,
+    ...retiredLines,
+    backlogLine,
+    '',
+    `Usage Guard generation rotation: you are the successor coordinator (generation ${input.toGeneration}). ` +
+      (newRunId
+        ? `Run \`orca orchestration run-use --id ${newRunId}\`, `
+        : 'Confirm which Run to take over, ') +
+      'read the handoff document, and continue the orchestration. ' +
+      (oldRunId
+        ? `The old Run \`${oldRunId}\` and its chat are retired: never message, dispatch to, or resume them.`
+        : 'The previous coordinator chat is retired: never message, dispatch to, or resume it.'),
+  ].join('\n');
+}
+
 const MAX_JSONL_FILES_PER_TICK = 10;
 
 export function extractWorkspacePathFromWorktreeId(worktreeId: string | null): string | null {
@@ -508,6 +636,21 @@ export function evaluateEfficacyComparison(
   };
 }
 
+/** A successor can only be launched from a fully resolved (non-placeholder) agent/worktree identity. */
+function hasLaunchableIdentity(spec: {
+  readonly worktreeId: string;
+  readonly harness: string;
+  readonly provider: string;
+}): boolean {
+  return (
+    spec.worktreeId.trim().length > 0 &&
+    spec.harness.trim().length > 0 &&
+    spec.harness !== 'unknown' &&
+    spec.provider.trim().length > 0 &&
+    spec.provider !== 'unknown'
+  );
+}
+
 /**
  * Reconciles active/blocked rotations against live Usage Guard safety gates.
  * When a hard stop (`manual_pause`, `legacy_conflict`, `quota_latch`, `schedule_stop`,
@@ -575,6 +718,9 @@ export function reconcileActiveRotationsWithSafetyGate(
     engine.hydrateState({
       coordinatorGenerations: exported.coordinatorGenerations,
       activeRotations: nextRotations,
+      // Never drop the permanent retired Run / Session fences on partial re-hydration.
+      retiredRunIds: exported.retiredRunIds ?? [],
+      retiredSessionIds: exported.retiredSessionIds ?? [],
     });
   }
   return preempted;
@@ -599,6 +745,44 @@ export interface ContextGuardRuntimeDeps {
   readonly listSessionsStrict?: () => Promise<StrictListResult<{ orcaSessionId: string; state: string | null }>>;
   readonly listRunTasksStrict?: (runId: string) => Promise<StrictListResult<OrchestrationTaskRecord>>;
   readonly listRunGatesStrict?: (runId: string) => Promise<StrictListResult<OrchestrationGateRecord>>;
+  /**
+   * Option B runtime hooks. All optional: when any hook is absent the runtime keeps the Option A
+   * (explicit operator confirmation) behavior and never sends a stop or launches anything.
+   */
+  readonly sendAgentMessage?: (
+    sessionId: string,
+    text: string,
+    options?: { readonly now?: boolean },
+  ) => Promise<{ readonly ok: boolean; readonly error?: string }>;
+  readonly launchFreshAgent?: (params: {
+    readonly agent: string;
+    readonly worktreeId: string;
+    readonly surface: 'chat' | 'terminal';
+    readonly model: string | null;
+    readonly effort: string | null;
+    readonly prompt: string;
+    readonly retryLaunchId: string;
+  }) => Promise<{
+    readonly ok: boolean;
+    readonly sessionId: string | null;
+    readonly kind: string | null;
+    readonly uncertain?: boolean;
+    readonly error?: string;
+    readonly terminalHandle?: string | null;
+  }>;
+  readonly createRun?: (objective: string) => Promise<{
+    readonly ok: boolean;
+    readonly runId: string | null;
+    readonly error?: string;
+  }>;
+  /**
+   * Best-effort self-exemption (returns a release function) so Usage Guard's own cooperative
+   * `--now` retirement stop and successor launch are never denied by Usage Guard's own
+   * preventive hooks / rotation fence.
+   */
+  readonly registerControlTransaction?: (input: RegisterTransactionInput) => () => void;
+  /** Invoked after a new generation is activated (lets the host bind the successor Run ↔ session). */
+  readonly onGenerationActivated?: (record: GenerationRotationRecord) => void;
   readonly buildDashboard: (now: number) => DashboardSnapshot;
   readonly antigravitySessionsDir?: string;
   readonly claudeProjectsDir?: string;
@@ -625,7 +809,8 @@ export interface ContextGuardRuntime {
   }) => readonly ContextObservation[];
   readonly getObservations: () => readonly ContextObservation[];
   readonly buildSummary: () => ContextGuardDashboardSummary;
-  readonly reconcileRotations: (now: number) => void;
+  /** Async: drives the Option B cooperative lifecycle (drain re-check, retirement, launch). */
+  readonly reconcileRotations: (now: number) => Promise<void>;
   readonly handleSetConfig: (input: unknown) => Promise<DashboardSnapshot>;
   readonly handleRunMigrationDryRun: (input: unknown) => Promise<{
     readonly dashboard: DashboardSnapshot;
@@ -756,6 +941,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       coordinatorGenerations: exported.coordinatorGenerations,
       activeRotations: exported.activeRotations,
       retiredRunIds: [...(exported.retiredRunIds ?? [])],
+      retiredSessionIds: [...(exported.retiredSessionIds ?? [])],
     });
   };
 
@@ -926,29 +1112,766 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     };
   };
 
-  const reconcileRotations = (now: number): void => {
+  // ---------------------------------------------------------------------------
+  // Option B: cooperative auto-rotation lifecycle for Native Chat coordinators
+  //
+  // Drivers are ONLY the explicit RPCs (`handleRequestRotation`, `handleConfirmOldFence`) and the
+  // regular tick (`reconcileRotations`) — NO additional timers, sleeps, or busy-waits. Every engine
+  // transition re-evaluates the shared safety gate, and the runtime re-evaluates it again after each
+  // `await` BEFORE any external side effect (`--now` retirement stop / successor launch), so
+  // manual pause / legacy conflict / quota latch / schedule stop / stale safety / dry-run always
+  // win and both generations are held.
+  // ---------------------------------------------------------------------------
+  const LIFECYCLE_PHASES: ReadonlySet<GenerationRotationRecord['phase']> = new Set([
+    'requested',
+    'draining',
+    'checkpoint_verified',
+    'candidate_prepared',
+    'old_fenced',
+    'new_active',
+    'cleanup_pending',
+  ]);
+  const MAX_LIFECYCLE_STEPS = 8;
+  const SELF_EXEMPTION_TTL_MS = 15_000;
+  const lifecycleInFlight = new Set<string>();
+  /** One-time audits for conditions the lifecycle refuses to act on (avoids per-tick noise). */
+  const auditedHoldIds = new Set<string>();
+  /** Block reasons produced by the shared safety gate (resumable once the gate allows again). */
+  const SAFETY_HOLD_REASONS: ReadonlySet<string> = new Set<string>(SAFETY_GATE_PRECEDENCE);
+
+  const rotationSafetyGateFor = (record: GenerationRotationRecord): SharedSafetyGateInput =>
+    buildSafetyGateForProject(
+      'rotation',
+      record.projectId,
+      record.oldRunId,
+      record.candidate?.safeRetirementFenceCapability !== 'unsupported',
+    );
+
+  const auditRotation = (
+    targetRef: string,
+    reasonCodes: readonly string[],
+    outcome: string,
+    blocked: boolean,
+  ): void => {
+    deps.getAudit().record({
+      eventKind: blocked ? 'conflict_guard' : 'reconcile',
+      targetRef,
+      reasonCodes,
+      outcome,
+      dryRun: deps.getState().config.dryRun,
+    });
+  };
+
+  const auditHoldOnce = (rotationId: string, key: string, reason: string, outcome: string): void => {
+    const auditId = `${rotationId}:${key}`;
+    if (auditedHoldIds.has(auditId)) return;
+    auditedHoldIds.add(auditId);
+    auditRotation(rotationId, [reason], outcome, true);
+  };
+
+  /**
+   * True only when every Option B hook is wired AND the project explicitly opted in
+   * (`allowAutoRotation`) AND the old coordinator is a Native Chat with a launchable identity.
+   */
+  const isCooperativeEligible = (record: GenerationRotationRecord): boolean => {
+    if (
+      !deps.sendAgentMessage ||
+      !deps.launchFreshAgent ||
+      !deps.listWorkersStrict ||
+      !deps.listSessionsStrict ||
+      !deps.listRunTasksStrict ||
+      !deps.listRunGatesStrict
+    ) {
+      return false;
+    }
+    const binding = deps.rotationEngine.getCoordinatorBinding(record.projectId, record.oldRunId);
+    if (!binding || binding.surface !== 'chat') return false;
+    if (!hasLaunchableIdentity(binding)) return false;
+    const cgCfg = getContextGuardConfig(deps.getState());
+    return getProjectOverride(cgCfg, record.projectId)?.allowAutoRotation === true;
+  };
+
+  const fallBackToManual = (
+    record: GenerationRotationRecord,
+    reason: string,
+    detail: string,
+  ): RotationTransitionResult => {
+    const res = deps.rotationEngine.fenceOldGeneration({
+      rotationId: record.rotationId,
+      generation: record.fromGeneration,
+      safetyGate: rotationSafetyGateFor(record),
+      fenceVerified: false,
+      fallbackToManualReason: reason,
+      detail: `Cooperative retirement unverified (${reason}: ${safeErrorText(detail, reason)}); operator confirmation required`,
+      now: nowFn(),
+    });
+    if (res.reason === 'native_chat_hard_fence_unavailable') {
+      auditRotation(
+        record.rotationId,
+        ['cooperative_rotation_fallback_to_manual', reason],
+        `Cooperative rotation fell back to operator confirmation (${reason})`,
+        true,
+      );
+    }
+    return res;
+  };
+
+  /**
+   * Strict drain re-check (0 unresolved workers / descendants / gates). Missing task/gate hooks
+   * keep the legacy Option A fallback; the cooperative path requires all hooks (see eligibility).
+   */
+  const runDrainCheck = async (
+    record: GenerationRotationRecord,
+  ): Promise<RotationTransitionResult> => {
+    const listWorkersStrict = deps.listWorkersStrict;
+    const listSessionsStrict = deps.listSessionsStrict;
+    if (!listWorkersStrict || !listSessionsStrict) {
+      return { ok: false, record, reason: 'strict_list_failed:workers:drain_hooks_unavailable' };
+    }
+    const [wRes, sRes, tRes, gRes] = await Promise.all([
+      listWorkersStrict(),
+      listSessionsStrict(),
+      deps.listRunTasksStrict
+        ? deps.listRunTasksStrict(record.oldRunId)
+        : Promise.resolve({ ok: true as const, items: [] as OrchestrationTaskRecord[] }),
+      deps.listRunGatesStrict
+        ? deps.listRunGatesStrict(record.oldRunId)
+        : Promise.resolve({ ok: true as const, items: [] as OrchestrationGateRecord[] }),
+    ]);
+    // Re-evaluate shared safety gate AFTER async awaits so a concurrent pause/quota stop aborts here.
+    return deps.rotationEngine.evaluateDrain({
+      rotationId: record.rotationId,
+      generation: record.fromGeneration,
+      safetyGate: rotationSafetyGateFor(record),
+      workerListResult: wRes,
+      sessionListResult: sRes,
+      taskListResult: tRes.ok
+        ? {
+            ok: true,
+            items: tRes.items.map((t) => ({
+              id: t.id,
+              status: t.status,
+              dependsOn: t.dependsOn,
+              ...(t.title !== null ? { title: t.title } : {}),
+            })),
+          }
+        : tRes,
+      gateListResult: gRes.ok
+        ? {
+            ok: true,
+            items: gRes.items.map((g) => ({
+              id: g.id,
+              taskId: g.taskId,
+              status: g.status,
+              ...(g.title !== null ? { title: g.title } : {}),
+            })),
+          }
+        : gRes,
+      now: nowFn(),
+    });
+  };
+
+  const prepareRotationCandidate = (record: GenerationRotationRecord): RotationTransitionResult => {
+    const state = deps.getState();
+    const wsPath = extractWorkspacePathFromWorktreeId(record.worktreeId);
+    const mig =
+      (wsPath ? state.projectMigrations?.[wsPath] : undefined) ?? state.projectMigrations?.[record.projectId];
+    // The handoff location journaled at request time wins: the drain usually spans several ticks,
+    // so the RPC that created the rotation is typically no longer on the stack here.
+    const requestedPath = record.requestedHandoffPath;
+    const handoffPath = requestedPath ? requestedPath : 'docs/HANDOFF.md';
+    const requestedHash = record.requestedHandoffHash;
+    const handoffHash = requestedHash
+      ? requestedHash
+      : mig?.lastHandoffHash ?? sha256Hex(`pending:${record.projectId}:${record.oldRunId}`);
+    const binding = deps.rotationEngine.getCoordinatorBinding(record.projectId, record.oldRunId);
+    return deps.rotationEngine.prepareCandidate({
+      rotationId: record.rotationId,
+      generation: record.fromGeneration,
+      safetyGate: rotationSafetyGateFor(record),
+      candidate: {
+        projectId: record.projectId,
+        worktreeId: record.worktreeId,
+        harness: binding?.harness ?? 'claude',
+        provider: binding?.provider ?? 'unknown',
+        accountFingerprint: binding?.accountFingerprint ?? null,
+        model: binding?.model ?? null,
+        effort: binding?.effort ?? null,
+        surface: binding?.surface ?? 'chat',
+        handoffPath,
+        handoffHash,
+        uncommittedStateVerified: true,
+        safeRetirementFenceCapability: isCooperativeEligible(record)
+          ? 'cooperative_now_fence'
+          : 'manual_confirmation_required',
+      },
+      now: nowFn(),
+    });
+  };
+
+  /**
+   * `candidate_prepared` + `cooperative_now_fence`: verify the old coordinator stopped.
+   * - Verified non-working (strict `done` / missing / ...): auto-fence old Run AND old session.
+   * - Still `working`: send at most 2 `--now` retirement stops (>= 60s apart), journaled BEFORE
+   *   the send; the next tick verifies. Exhausted or unverifiable: fall back to Option A.
+   */
+  const advanceCooperativeRetirement = async (
+    record: GenerationRotationRecord,
+  ): Promise<RotationTransitionResult> => {
+    const rotationId = record.rotationId;
+    const listSessionsStrict = deps.listSessionsStrict;
+    const sendAgentMessage = deps.sendAgentMessage;
+    if (!listSessionsStrict || !sendAgentMessage) {
+      return fallBackToManual(record, 'old_session_state_unverified', 'cooperative_hooks_unavailable');
+    }
+    const sRes = await listSessionsStrict();
+    if (!sRes.ok) {
+      return fallBackToManual(record, 'old_session_state_unverified', `strict_list_failed:sessions:${sRes.error}`);
+    }
+    if (!record.oldSessionId || !record.oldSessionId.trim()) {
+      return fallBackToManual(record, 'old_session_id_unresolved', 'old_session_id_unresolved');
+    }
+
+    const matched = sRes.items.find((s) => s.orcaSessionId === record.oldSessionId);
+    const state = matched ? ((matched.state ?? '').trim().toLowerCase() || 'unknown') : 'missing';
+
+    if (isVerifiedNonWorkingSessionState(state)) {
+      // Strict `done` verified: `fenceOldGeneration` re-evaluates the safety gate itself and adds
+      // the old Run + old session to the permanent retired fences BEFORE anything is launched.
+      const fenced = deps.rotationEngine.fenceOldGeneration({
+        rotationId,
+        generation: record.fromGeneration,
+        safetyGate: rotationSafetyGateFor(record),
+        fenceVerified: true,
+        oldSessionState: state,
+        detail: `Cooperative stop verified (old session state=${state})`,
+        now: nowFn(),
+      });
+      if (fenced.ok) {
+        auditRotation(
+          rotationId,
+          ['cooperative_old_generation_fenced', `state=${state}`],
+          `Verified old coordinator is stopped (state=${state}); old Run and session retired`,
+          false,
+        );
+      }
+      return fenced;
+    }
+
+    if (state !== 'working') {
+      // `blocked` / `waiting` / unknown states are NOT proof of a stop: never auto-fence.
+      return fallBackToManual(record, 'old_session_state_unverified', `old_session_state=${state}`);
+    }
+
+    const attempts = record.retirementStopAttempts ?? 0;
+    const lastAttemptAt = record.lastRetirementStopAttemptAt ?? null;
+    const now = nowFn();
+    if (lastAttemptAt !== null && now - lastAttemptAt < COOPERATIVE_RETIREMENT_STOP_RETRY_INTERVAL_MS) {
+      return { ok: false, record, reason: 'retirement_stop_retry_too_soon' }; // wait for the next tick
+    }
+    if (attempts >= COOPERATIVE_RETIREMENT_MAX_STOP_ATTEMPTS) {
+      return fallBackToManual(
+        record,
+        'old_session_still_working_after_stop',
+        `stop_attempts=${attempts}`,
+      );
+    }
+
+    // Durable pre-send journal: a crash can never re-send the stop in a tight loop.
+    const journaled = deps.rotationEngine.recordRetirementStopAttempt({
+      rotationId,
+      generation: record.fromGeneration,
+      safetyGate: rotationSafetyGateFor(record), // re-evaluated AFTER the list await
+      now,
+    });
+    if (!journaled.ok) return journaled;
+    syncEngineToState();
+    await deps.persistState(nowFn());
+
+    // Re-check safety AND phase AFTER the persist await: the stop is never sent while held. (The
+    // journaled attempt stays counted: conservative, and capped at 2.)
+    const latestBeforeStop = deps.rotationEngine.getRotation(rotationId);
+    const gateBeforeStop = evaluateSharedSafetyGate(rotationSafetyGateFor(record));
+    const stillPrepared = latestBeforeStop?.phase === 'candidate_prepared';
+    if (!gateBeforeStop.allowed || !stillPrepared) {
+      return {
+        ok: false,
+        record: latestBeforeStop ?? journaled.record,
+        reason: stillPrepared
+          ? gateBeforeStop.detail
+          : (latestBeforeStop?.blockReason ?? `invalid_phase:${latestBeforeStop?.phase ?? 'missing'}`),
+      };
+    }
+
+    let sendError: string | null = null;
+    const releaseExemptions: Array<() => void> = [];
+    try {
+      // Best-effort self-exemption so Usage Guard's own preventive hooks never deny its own stop.
+      if (deps.registerControlTransaction) {
+        releaseExemptions.push(
+          deps.registerControlTransaction({
+            kind: 'continue',
+            terminalId: record.oldSessionId ?? undefined,
+            expectedPayload: COORDINATOR_RETIREMENT_PROMPT,
+            ttlMs: SELF_EXEMPTION_TTL_MS,
+          }),
+        );
+      }
+      const sent = await sendAgentMessage(record.oldSessionId ?? '', COORDINATOR_RETIREMENT_PROMPT, {
+        now: true,
+      });
+      sendError = sent.ok ? null : safeErrorText(sent.error, 'send_failed');
+    } catch (err) {
+      sendError = safeErrorText(err, 'send_failed');
+    } finally {
+      for (const release of releaseExemptions) release();
+    }
+    if (sendError !== null) {
+      auditRotation(
+        rotationId,
+        ['cooperative_retirement_stop_failed', sendError],
+        `Failed to deliver --now retirement stop (attempt ${attempts + 1}): ${sendError}`,
+        true,
+      );
+      return fallBackToManual(record, 'retirement_stop_send_failed', sendError);
+    }
+    auditRotation(
+      rotationId,
+      ['cooperative_retirement_stop_sent', `attempt=${attempts + 1}`],
+      `Sent --now retirement stop to old coordinator (attempt ${attempts + 1}/${COOPERATIVE_RETIREMENT_MAX_STOP_ATTEMPTS}); waiting for verified stop`,
+      false,
+    );
+    return { ok: false, record: journaled.record, reason: 'retirement_stop_sent_awaiting_verification' };
+  };
+
+  const advanceCandidate = async (
+    record: GenerationRotationRecord,
+  ): Promise<RotationTransitionResult> => {
+    if (
+      record.candidate?.safeRetirementFenceCapability === 'cooperative_now_fence' &&
+      !record.fallbackToManualReason
+    ) {
+      return advanceCooperativeRetirement(record);
+    }
+    // Option A: fail closed until an operator explicitly confirms the old fence (exactly once).
+    return deps.rotationEngine.fenceOldGeneration({
+      rotationId: record.rotationId,
+      generation: record.fromGeneration,
+      safetyGate: rotationSafetyGateFor(record),
+      fenceVerified: false,
+      operatorFenceConfirmed: false,
+      detail: 'Native Chat hard fence unavailable on Orca 1.4.321; operator confirmation required',
+      now: nowFn(),
+    });
+  };
+
+  /** Maps a raw launch hook outcome onto the engine's `launched` / `uncertain` / `failed` kinds. */
+  const classifyLaunchOutcome = (outcome: LaunchHookOutcome, newRunId: string): CandidateLaunchResult => {
+    const sessionId = (outcome.sessionId ?? '').trim();
+    const terminalHandle = (outcome.terminalHandle ?? '').trim();
+    if (outcome.ok && (sessionId || terminalHandle)) {
+      return {
+        kind: 'launched',
+        newRunId,
+        newSessionId: sessionId || null,
+        newHandle: terminalHandle || null,
+      };
+    }
+    // Only an explicit, non-uncertain failure is definitive. `ok` without a verifiable target and
+    // `uncertain: true` may have started an agent: fence the workspace, never relaunch.
+    return !outcome.ok && outcome.uncertain !== true
+      ? { kind: 'failed', error: safeErrorText(outcome.error, 'launch_failed') }
+      : { kind: 'uncertain', error: safeErrorText(outcome.error, 'launch_outcome_unresolved') };
+  };
+
+  const finishActivation = (record: GenerationRotationRecord): RotationTransitionResult | null => {
+    const begun = deps.rotationEngine.beginCleanup({
+      rotationId: record.rotationId,
+      generation: record.toGeneration,
+      safetyGate: rotationSafetyGateFor(record),
+      now: nowFn(),
+    });
+    if (!begun.ok) return begun;
+    const committed = deps.rotationEngine.commitRotation({
+      rotationId: record.rotationId,
+      generation: record.toGeneration,
+      now: nowFn(),
+    });
+    if (committed.ok) {
+      auditRotation(
+        record.rotationId,
+        ['context_rotation_committed', `generation=${record.toGeneration}`],
+        `Generation rotation committed (${record.fromGeneration} -> ${record.toGeneration}); old Run ${record.oldRunId} retired`,
+        false,
+      );
+    }
+    return committed;
+  };
+
+  /** Raw outcome shape of the `launchFreshAgent` runtime hook. */
+  type LaunchHookOutcome = Awaited<ReturnType<NonNullable<ContextGuardRuntimeDeps['launchFreshAgent']>>>;
+
+  /**
+   * Re-checked right before an external side effect (i.e. after the last `await`): when safety
+   * flipped meanwhile, the still-uninvoked pre-launch journal is reverted and the hold applied.
+   */
+  const abortHeldLaunch = async (
+    record: GenerationRotationRecord,
+  ): Promise<RotationTransitionResult | null> => {
+    const rotationId = record.rotationId;
+    const latest = deps.rotationEngine.getRotation(rotationId);
+    if (!latest) return { ok: false, record: null, reason: 'stale_event_rejected:unknown_rotation_id' };
+    const gateNow = evaluateSharedSafetyGate(rotationSafetyGateFor(record));
+    if (gateNow.allowed) {
+      return latest.phase === 'old_fenced'
+        ? null
+        : { ok: false, record: latest, reason: latest.blockReason ?? `invalid_phase:${latest.phase}` };
+    }
+    const aborted = deps.rotationEngine.abortPendingLaunchForSafetyHold({
+      rotationId,
+      generation: record.fromGeneration,
+      safetyGate: rotationSafetyGateFor(record),
+      now: nowFn(),
+    });
+    if (aborted.ok) {
+      auditRotation(
+        rotationId,
+        ['rotation_launch_aborted', gateNow.detail],
+        `Launch aborted before invoke: ${gateNow.detail}`,
+        true,
+      );
+    }
+    syncEngineToState();
+    await deps.persistState(nowFn());
+    return aborted.ok ? aborted : { ok: false, record: aborted.record, reason: gateNow.detail };
+  };
+
+  /**
+   * `old_fenced` → durable journal → launch successor → activate. `new_active` / `cleanup_pending`
+   * → finish cleanup and commit. A pending journal that never received a receipt (crash / restart
+   * mid-launch) fails closed as an uncertain launch: no duplicate launch is ever attempted.
+   */
+  const launchFencedGeneration = async (
+    record: GenerationRotationRecord,
+  ): Promise<RotationTransitionResult | null> => {
+    const rotationId = record.rotationId;
+    const launchOpId = buildRotationLaunchOperationId(rotationId);
+    const candidate = record.candidate;
+
+    if (record.phase === 'new_active' || record.phase === 'cleanup_pending') {
+      return finishActivation(record);
+    }
+    if (record.phase !== 'old_fenced' || !candidate) return null;
+
+    if (record.launchState === 'pending') {
+      // Journaled earlier but this process never saw the launch return: it may or may not have
+      // started. Fail closed as uncertain. NEVER relaunch.
+      const res = deps.rotationEngine.activateNewGeneration({
+        rotationId,
+        generation: record.fromGeneration,
+        launchOperationId: launchOpId,
+        safetyGate: rotationSafetyGateFor(record),
+        launchResult: {
+          kind: 'uncertain',
+          error: 'launch_outcome_unresolved: pending journal without receipt',
+          operationId: launchOpId,
+        },
+        verifiedLaunchReceipt: false,
+        now: nowFn(),
+      });
+      auditHoldOnce(
+        rotationId,
+        'unresolved_launch',
+        res.reason,
+        `Unresolved pending launch journal for ${rotationId}; workspace stays fenced (no relaunch)`,
+      );
+      return res;
+    }
+
+    if (!deps.launchFreshAgent || !hasLaunchableIdentity(candidate)) {
+      // No launch wiring (or no launchable identity): stays `old_fenced` for the operator.
+      if (deps.launchFreshAgent) {
+        auditHoldOnce(
+          rotationId,
+          'launch_identity_unresolved',
+          'successor_launch_identity_unresolved',
+          'Successor launch skipped: candidate has no launchable agent/worktree identity',
+        );
+      }
+      return null;
+    }
+
+    // 1) Durable pre-launch journal BEFORE any external launch side effect.
+    const journaled = deps.rotationEngine.markLaunchPending(rotationId, launchOpId, nowFn());
+    if (!journaled.ok) return journaled;
+    syncEngineToState();
+    await deps.persistState(nowFn());
+
+    // 2) Safety re-check AFTER the persist await: abort before invoking anything if flipped.
+    const heldAfterJournal = await abortHeldLaunch(record);
+    if (heldAfterJournal) return heldAfterJournal;
+
+    // 3) Derive the successor Run (real Run when the CLI allows it; derived id otherwise).
+    let newRunId = '';
+    let newRunVerified = false;
+    if (deps.createRun) {
+      try {
+        const created = await deps.createRun(
+          `Usage Guard coordinator rotation: generation ${record.toGeneration} for ${record.projectId} (succeeds ${record.oldRunId})`,
+        );
+        if (created.ok && created.runId && created.runId.trim()) {
+          newRunId = created.runId.trim();
+          newRunVerified = true;
+        } else {
+          const createError = safeErrorText(created.error, 'empty_run_id');
+          auditRotation(
+            rotationId,
+            ['successor_run_create_failed', createError],
+            `Run creation for the successor failed (${createError}); using derived Run id`,
+            true,
+          );
+        }
+      } catch (err) {
+        auditRotation(
+          rotationId,
+          ['successor_run_create_failed', safeErrorText(err, 'run_create_failed')],
+          'Run creation for the successor failed; using derived Run id',
+          true,
+        );
+      }
+    }
+    if (!newRunId) newRunId = `${record.oldRunId}_gen${record.toGeneration}`;
+
+    // 4) Safety re-check AFTER the createRun await, right before the launch invoke.
+    const heldAfterCreateRun = await abortHeldLaunch(record);
+    if (heldAfterCreateRun) return heldAfterCreateRun;
+
+    // 5) Launch. Secret-free boot prompt built ONLY from validated record identifiers.
+    const prompt = buildSuccessorBootPrompt({
+      newRunId,
+      newRunVerified,
+      toGeneration: record.toGeneration,
+      handoffPath: candidate.handoffPath,
+      oldRunId: record.oldRunId,
+      carriedBacklogTaskIds: record.carriedBacklogTaskIds,
+    });
+    const releaseExemptions: Array<() => void> = [];
+    let raw: LaunchHookOutcome;
+    try {
+      if (deps.registerControlTransaction) {
+        for (const agentKey of new Set([candidate.harness, candidate.provider])) {
+          const key = agentKey.trim().toLowerCase();
+          if (!key) continue;
+          releaseExemptions.push(
+            deps.registerControlTransaction({
+              kind: 'resume',
+              workspaceId: candidate.worktreeId,
+              agent: key,
+              ttlMs: SELF_EXEMPTION_TTL_MS,
+            }),
+          );
+        }
+      }
+      const res = await deps.launchFreshAgent({
+        agent: candidate.harness,
+        worktreeId: candidate.worktreeId,
+        surface: 'chat',
+        model: candidate.model,
+        effort: candidate.model ? candidate.effort : null,
+        prompt,
+        retryLaunchId: launchOpId,
+      });
+      raw = { ...res, sessionId: res.sessionId ?? null, kind: res.kind ?? null };
+    } catch (err) {
+      // JSON error responses are definitive; timeouts / non-JSON transport errors are ambiguous.
+      const definitive = err instanceof OrchestrationMutationError && !err.isTimeout;
+      const message = safeErrorText(err, 'launch_outcome_unresolved');
+      raw = {
+        ok: false,
+        sessionId: null,
+        kind: null,
+        uncertain: !definitive,
+        error: definitive ? message : `launch_outcome_unresolved: ${message}`,
+      };
+    } finally {
+      for (const release of releaseExemptions) release();
+    }
+
+    const launchResult = classifyLaunchOutcome(raw, newRunId);
+    const activated = deps.rotationEngine.activateNewGeneration({
+      rotationId,
+      generation: record.fromGeneration,
+      launchOperationId: launchOpId,
+      safetyGate: rotationSafetyGateFor(record), // re-evaluated AFTER the launch awaits
+      launchResult,
+      verifiedLaunchReceipt: launchResult.kind === 'launched',
+      now: nowFn(),
+    });
+    syncEngineToState();
+    await deps.persistState(nowFn());
+
+    if (launchResult.kind === 'launched' && activated.record?.launchState === 'verified') {
+      // The successor is on record. It is either active, or held (both generations) because safety
+      // flipped during the launch call; the hold resumes to `new_active` without any relaunch.
+      deps.onGenerationActivated?.(activated.record);
+      auditRotation(
+        rotationId,
+        [
+          activated.ok ? 'successor_launched' : 'successor_launched_held',
+          `kind=${raw.kind ?? 'unknown'}`,
+          `run=${newRunId}`,
+        ],
+        `Launched successor coordinator (generation ${record.toGeneration}) on run ${newRunId}` +
+          `${newRunVerified ? '' : ' (derived run id)'}${activated.ok ? '' : `; held: ${activated.reason}`}`,
+        !activated.ok,
+      );
+      return activated.ok ? finishActivation(activated.record) : activated;
+    }
+
+    const failed = launchResult.kind === 'failed';
+    auditRotation(
+      rotationId,
+      [
+        failed ? 'launch_failed' : 'launch_outcome_uncertain',
+        activated.reason,
+        raw.error ?? 'ok',
+      ],
+      failed
+        ? `Successor launch failed definitively (${raw.error ?? 'ok'}); old generation stays fenced: ${activated.reason}`
+        : `Successor launch outcome uncertain (${raw.error ?? 'ok'}); workspace fenced, no relaunch: ${activated.reason}`,
+      true,
+    );
+    return activated;
+  };
+
+  /**
+   * Advances one rotation as far as it can safely go (bounded by the phase chain length). Every
+   * step returns without side effects when safety is not allowed, so a hard stop always wins.
+   * Returns the last transition result, or null when nothing could be done.
+   */
+  const advanceRotationLifecycle = async (
+    rotationId: string,
+    options?: {
+      /** RPC entry: a non-cooperative Native Chat still advances to the Option A block (legacy flow). */
+      readonly entry?: boolean;
+    },
+  ): Promise<RotationTransitionResult | null> => {
+    if (lifecycleInFlight.has(rotationId)) return null; // Overlapping tick / RPC: the next tick re-drives.
+    lifecycleInFlight.add(rotationId);
+    try {
+      let last: RotationTransitionResult | null = null;
+      for (let step = 0; step < MAX_LIFECYCLE_STEPS; step++) {
+        const before = deps.rotationEngine.getRotation(rotationId);
+        if (!before) break;
+        let next: RotationTransitionResult | null = null;
+        switch (before.phase) {
+          case 'requested':
+            // Auto-start only on the fully wired cooperative path; otherwise wait for the operator.
+            if (options?.entry !== true && !isCooperativeEligible(before)) return last;
+            next = deps.rotationEngine.startDrain({
+              rotationId,
+              generation: before.fromGeneration,
+              safetyGate: rotationSafetyGateFor(before),
+              now: nowFn(),
+            });
+            break;
+          case 'draining':
+            next = await runDrainCheck(before);
+            break;
+          case 'checkpoint_verified':
+            next = prepareRotationCandidate(before);
+            break;
+          case 'candidate_prepared':
+            next = await advanceCandidate(before);
+            break;
+          case 'old_fenced':
+          case 'new_active':
+          case 'cleanup_pending':
+            next = await launchFencedGeneration(before);
+            break;
+          default:
+            return last;
+        }
+        last = next;
+        const after = deps.rotationEngine.getRotation(rotationId);
+        // Stop as soon as a step did not advance the phase (waiting / blocked / retirement stop
+        // journaled awaiting verification on a later tick / fenced for operator).
+        if (!next || !after || after.phase === before.phase) break;
+      }
+      return last;
+    } finally {
+      lifecycleInFlight.delete(rotationId);
+    }
+  };
+
+  /** A rotation blocked by a safety gate AFTER it was already in flight (never one blocked at request time). */
+  const isResumableSafetyHold = (record: GenerationRotationRecord): boolean =>
+    record.phase === 'blocked' &&
+    record.blockReason !== null &&
+    SAFETY_HOLD_REASONS.has(record.blockReason) &&
+    record.priorPhaseBeforeBlock !== null &&
+    record.priorPhaseBeforeBlock !== 'observing' &&
+    record.priorPhaseBeforeBlock !== 'requested';
+
+  const reconcileRotations = async (now: number): Promise<void> => {
     const preempted = reconcileActiveRotationsWithSafetyGate(
       deps.rotationEngine,
-      (record) =>
-        buildSafetyGateForProject(
-          'rotation',
-          record.projectId,
-          record.oldRunId,
-          record.candidate?.safeRetirementFenceCapability !== 'unsupported',
-        ),
+      rotationSafetyGateFor,
       now,
     );
-    if (preempted.length > 0) {
+    for (const item of preempted) {
+      deps.getAudit().record({
+        eventKind: 'reconcile',
+        targetRef: item.rotationId,
+        reasonCodes: ['rotation_safety_hold', item.blockingReason],
+        outcome: `Held both generations mid-rotation due to ${item.blockingReason}`,
+        dryRun: deps.getState().config.dryRun,
+      });
+    }
+
+    // In-flight rotations held by a safety gate resume (never relaunch) once the gate allows again.
+    let changed = preempted.length > 0;
+    for (const record of deps.rotationEngine.listRotations()) {
+      if (!isResumableSafetyHold(record)) continue;
+      const gateInput = rotationSafetyGateFor(record);
+      // Only call the engine with an ALLOWED gate: a blocked gate would append a hold event per tick.
+      if (!evaluateSharedSafetyGate(gateInput).allowed) continue;
+      const resumed = deps.rotationEngine.resumeFromSafetyHold({
+        rotationId: record.rotationId,
+        generation: record.fromGeneration,
+        safetyGate: gateInput,
+        now,
+      });
+      if (resumed.ok && resumed.record) {
+        changed = true;
+        auditRotation(
+          record.rotationId,
+          ['rotation_safety_hold_cleared', `resumed=${resumed.record.phase}`],
+          `Safety hold cleared; resumed rotation at ${resumed.record.phase}`,
+          false,
+        );
+      } else {
+        auditHoldOnce(
+          record.rotationId,
+          'unresumable_hold',
+          resumed.reason,
+          `Rotation stays held after the safety stop cleared: ${resumed.reason}`,
+        );
+      }
+    }
+    if (changed) {
       syncEngineToState();
-      const audit = deps.getAudit();
-      for (const item of preempted) {
-        audit.record({
-          eventKind: 'reconcile',
-          targetRef: item.rotationId,
-          reasonCodes: ['rotation_safety_hold', item.blockingReason],
-          outcome: `Held both generations mid-rotation due to ${item.blockingReason}`,
-          dryRun: deps.getState().config.dryRun,
-        });
+      await deps.persistState(now);
+    }
+
+    for (const record of deps.rotationEngine.listRotations()) {
+      if (!LIFECYCLE_PHASES.has(record.phase)) continue;
+      // `requested` rotations auto-start only on the fully wired cooperative path (Option B).
+      if (record.phase === 'requested' && !isCooperativeEligible(record)) continue;
+      await advanceRotationLifecycle(record.rotationId);
+      if (deps.rotationEngine.getRotation(record.rotationId) !== record) {
+        syncEngineToState();
+        await deps.persistState(now);
       }
     }
   };
@@ -1289,8 +2212,50 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     const isNativeChat = surface === 'chat';
     const safetyGate = buildSafetyGateForProject('rotation', projectId, runId, true);
     const rotationId = `rot_${now}_${sha256Hex(`${projectId}:${runId}:${now}`).slice(0, 8)}`;
+    const reasonCode = sanitizeRotationReason(req.reason, 'manual_request');
+    const rejectRotation = async (reason: string, outcome: string): Promise<ReturnType<ContextGuardRuntime['handleRequestRotation']>> => {
+      deps.getAudit().record({
+        eventKind: 'conflict_guard',
+        targetRef: `${projectId}:${runId}`,
+        reasonCodes: ['context_rotation_blocked', reason, reasonCode],
+        outcome,
+        dryRun: deps.getState().config.dryRun,
+      });
+      await deps.persistState(now);
+      return { dashboard: deps.buildDashboard(now), rotation: null, ok: false, reason };
+    };
 
-    let res = deps.rotationEngine.requestRotation({
+    // A retired coordinator (its Run and session are permanently fenced) can never be rotated again.
+    const retiredReason =
+      deps.rotationEngine.isRunRetired(runId) || binding?.status === 'retired'
+        ? (`retired_run_fenced:${runId}` as string)
+        : null;
+    if (retiredReason !== null) {
+      return rejectRotation(retiredReason, 'Rotation blocked: retired coordinator Run cannot be rotated again');
+    }
+    // A Run still fenced by an earlier rotation (held rollback / uncertain launch) can neither: a new
+    // successor would land in a permanently fenced workspace next to a possibly-live one. A Run with
+    // a live rotation falls through so the engine reports `rotation_already_in_progress`.
+    const hasLiveRotation = deps.rotationEngine
+      .listRotations()
+      .some((r) => r.oldRunId === runId && r.phase !== 'committed' && r.phase !== 'rolled_back');
+    const priorFence = hasLiveRotation
+      ? null
+      : deps.rotationEngine.checkDispatchFence({
+          runId,
+          sessionId: binding?.coordinatorSessionId ?? null,
+          terminalId: binding?.coordinatorHandle ?? undefined,
+        });
+    if (priorFence?.fenced) {
+      return rejectRotation(
+        priorFence.reason,
+        `Rotation blocked: coordinator Run is still fenced (${priorFence.reason})`,
+      );
+    }
+
+    const rawHandoffPath = typeof req.handoffPath === 'string' ? req.handoffPath.trim() : '';
+    const rawHandoffHash = typeof req.handoffHash === 'string' ? req.handoffHash.trim() : '';
+    const res = deps.rotationEngine.requestRotation({
       rotationId,
       projectId,
       worktreeId,
@@ -1299,130 +2264,52 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       oldSessionId: binding?.coordinatorSessionId ?? null,
       oldHandle: binding?.coordinatorHandle ?? null,
       fromGeneration: binding?.generation ?? 1,
-      launchOperationId: `op_${rotationId}`,
+      // Deterministic launch idempotency key: one rotation can never launch twice.
+      launchOperationId: buildRotationLaunchOperationId(rotationId),
       fenceRequestId: `fence_${rotationId}`,
       safetyGate,
+      // Journaled on the rotation so a later tick prepares the candidate with the same handoff.
+      ...(rawHandoffPath && isSafeHandoffPathForPrompt(rawHandoffPath) ? { requestedHandoffPath: rawHandoffPath } : {}),
+      ...(rawHandoffHash ? { requestedHandoffHash: rawHandoffHash } : {}),
       now,
     });
 
-    // If allowed by safety gate and target is Native Chat (Orca 1.4.321 lacks hard fence CLI),
-    // advance through legal drain/prepare/fence checks so it fails closed at `native_chat_hard_fence_unavailable`.
-    if (res.ok && res.record && isNativeChat && deps.listWorkersStrict && deps.listSessionsStrict) {
-      const startRes = deps.rotationEngine.startDrain({
-        rotationId: res.record.rotationId,
-        generation: res.record.fromGeneration,
-        safetyGate,
-        now,
-      });
-      if (startRes.ok && startRes.record) {
-        res = startRes;
-        const [wRes, sRes, tRes, gRes] = await Promise.all([
-          deps.listWorkersStrict(),
-          deps.listSessionsStrict(),
-          deps.listRunTasksStrict
-            ? deps.listRunTasksStrict(runId)
-            : Promise.resolve({ ok: true as const, items: [] as OrchestrationTaskRecord[] }),
-          deps.listRunGatesStrict
-            ? deps.listRunGatesStrict(runId)
-            : Promise.resolve({ ok: true as const, items: [] as OrchestrationGateRecord[] }),
-        ]);
-        // Re-evaluate shared safety gate AFTER async awaits so concurrent pause/quota stop aborts!
-        const postAwaitSafetyGate = buildSafetyGateForProject('rotation', projectId, runId, true);
-        const drainRes = deps.rotationEngine.evaluateDrain({
-          rotationId: startRes.record.rotationId,
-          generation: startRes.record.fromGeneration,
-          safetyGate: postAwaitSafetyGate,
-          workerListResult: wRes,
-          sessionListResult: sRes,
-          taskListResult: tRes.ok
-            ? {
-                ok: true,
-                items: tRes.items.map((t) => ({
-                  id: t.id,
-                  status: t.status,
-                  dependsOn: t.dependsOn,
-                  ...(t.title !== null ? { title: t.title } : {}),
-                })),
-              }
-            : tRes,
-          gateListResult: gRes.ok
-            ? {
-                ok: true,
-                items: gRes.items.map((g) => ({
-                  id: g.id,
-                  taskId: g.taskId,
-                  status: g.status,
-                  ...(g.title !== null ? { title: g.title } : {}),
-                })),
-              }
-            : gRes,
-          now: nowFn(),
-        });
-        res = drainRes;
-        if (drainRes.ok && drainRes.record) {
-          const state = deps.getState();
-          const wsPath = extractWorkspacePathFromWorktreeId(worktreeId);
-          const mig = (wsPath ? state.projectMigrations?.[wsPath] : undefined) ?? state.projectMigrations?.[projectId];
-          const handoffPath =
-            typeof req.handoffPath === 'string' && req.handoffPath.trim()
-              ? req.handoffPath.trim()
-              : 'docs/HANDOFF.md';
-          const handoffHash =
-            typeof req.handoffHash === 'string' && req.handoffHash.trim()
-              ? req.handoffHash.trim()
-              : mig?.lastHandoffHash ?? sha256Hex(`pending:${projectId}:${runId}`);
-
-          const prepRes = deps.rotationEngine.prepareCandidate({
-            rotationId: drainRes.record.rotationId,
-            generation: drainRes.record.fromGeneration,
-            safetyGate: postAwaitSafetyGate,
-            candidate: {
-              projectId,
-              worktreeId,
-              harness: binding?.harness ?? 'claude',
-              provider: binding?.provider ?? 'unknown',
-              accountFingerprint: binding?.accountFingerprint ?? null,
-              model: binding?.model ?? null,
-              effort: binding?.effort ?? null,
-              surface,
-              handoffPath,
-              handoffHash,
-              uncommittedStateVerified: true,
-              safeRetirementFenceCapability: 'manual_confirmation_required',
-            },
-            now: nowFn(),
-          });
-          res = prepRes;
-          if (prepRes.ok && prepRes.record) {
-            res = deps.rotationEngine.fenceOldGeneration({
-              rotationId: prepRes.record.rotationId,
-              generation: prepRes.record.fromGeneration,
-              safetyGate: postAwaitSafetyGate,
-              fenceVerified: false,
-              operatorFenceConfirmed: false,
-              detail: 'Native Chat hard fence unavailable on Orca 1.4.321; operator confirmation required',
-              now: nowFn(),
-            });
-          }
-        }
-      }
-    }
+    // Advance through drain / prepare / fence checks:
+    // - Option B (cooperative hooks wired + project opt-in): retires the old coordinator with a
+    //   verified `--now` stop and launches the successor automatically.
+    // - Otherwise (legacy Option A flow): fails closed at `native_chat_hard_fence_unavailable`
+    //   so an operator must confirm the old fence exactly once.
+    const advanceFromEntry =
+      res.ok &&
+      res.record !== null &&
+      isNativeChat &&
+      ((!!deps.listWorkersStrict && !!deps.listSessionsStrict) || isCooperativeEligible(res.record));
+    const advanced = advanceFromEntry
+      ? await advanceRotationLifecycle(res.record.rotationId, { entry: true })
+      : null;
+    const outcome = advanced ?? res;
+    const latest = deps.rotationEngine.getRotation(rotationId) ?? res.record;
 
     syncEngineToState();
-    const reasonCode = sanitizeRotationReason(req.reason, 'manual_request');
+    // Waiting on a verified cooperative stop / drain is an accepted, still-running request.
+    const cooperativeWaiting =
+      latest !== null &&
+      isCooperativeEligible(latest) &&
+      (outcome.reason === 'retirement_stop_sent_awaiting_verification' || outcome.reason === 'drain_waiting');
+    const ok = outcome.ok || cooperativeWaiting;
     deps.getAudit().record({
-      eventKind: res.ok ? 'reconcile' : 'conflict_guard',
+      eventKind: ok ? 'reconcile' : 'conflict_guard',
       targetRef: `${projectId}:${runId}`,
-      reasonCodes: [res.ok ? 'context_rotation_requested' : 'context_rotation_blocked', res.reason, reasonCode],
-      outcome: `Rotation ${res.ok ? 'requested' : 'blocked'}: ${res.reason} (${reasonCode})`,
+      reasonCodes: [ok ? 'context_rotation_requested' : 'context_rotation_blocked', outcome.reason, reasonCode],
+      outcome: `Rotation ${ok ? 'requested' : 'blocked'}: ${outcome.reason} (${reasonCode})`,
       dryRun: deps.getState().config.dryRun,
     });
     await deps.persistState(now);
     return {
       dashboard: deps.buildDashboard(now),
-      rotation: res.record,
-      ok: res.ok,
-      reason: res.reason,
+      rotation: latest,
+      ok,
+      reason: outcome.reason,
     };
   };
 
@@ -1467,6 +2354,11 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       operatorId: 'panel-operator',
       now: nowFn(),
     });
+    // Confirmed exactly once → continue the lifecycle (successor launch when launch wiring exists).
+    if (res.ok && res.record) {
+      await advanceRotationLifecycle(res.record.rotationId);
+    }
+    const latest = deps.rotationEngine.getRotation(rotationId) ?? res.record;
     syncEngineToState();
     deps.getAudit().record({
       eventKind: res.ok ? 'reconcile' : 'conflict_guard',
@@ -1478,7 +2370,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     await deps.persistState(now);
     return {
       dashboard: deps.buildDashboard(now),
-      rotation: res.record,
+      rotation: latest,
       ok: res.ok,
       reason: res.reason,
     };
@@ -1552,6 +2444,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     coordinatorGenerations: state.coordinatorGenerations ?? {},
     activeRotations: state.activeRotations ?? {},
     retiredRunIds: state.retiredRunIds ?? [],
+    retiredSessionIds: state.retiredSessionIds ?? [],
   });
   let storageHealthy = loadedStore.healthy;
   let storageLoadError: string | null = storageHealthy
@@ -1587,6 +2480,21 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       dryRun: true,
     });
   }
+  const coordinatorSessionByRun = new Map<string, string>();
+  /**
+   * Why a coordinator wake for `runId` must be refused by a rotation / retirement fence, or null.
+   * Besides the Run itself, the Run's known coordinator session is checked: an old chat tab that
+   * is retired or fenced stays inert even when it is still open.
+   */
+  const blockedCoordinatorWakeReason = (runId: string, worktreeId: string | null): string | null => {
+    const fence = rotationEngine.checkDispatchFence({ runId, workspaceId: worktreeId });
+    if (fence?.fenced) return fence.reason;
+    const coordinatorSession = coordinatorSessionByRun.get(runId) ?? null;
+    if (coordinatorSession && collectFencedOrRetiredSessionIds(rotationEngine).has(coordinatorSession)) {
+      return `fenced_coordinator_session:${coordinatorSession}`;
+    }
+    return null;
+  };
   const fencedOrchBridge = {
     listWorkers: () => orchBridge.listWorkers(),
     getWorkerLaunchEffort: (dispatchId: string) => orchBridge.getWorkerLaunchEffort(dispatchId),
@@ -1601,16 +2509,13 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       body: string,
       worktreeId?: string | null,
     ): Promise<boolean> => {
-      const fence = rotationEngine.checkDispatchFence({
-        runId,
-        workspaceId: worktreeId ?? null,
-      });
-      if (fence?.fenced) {
+      const blockedReason = blockedCoordinatorWakeReason(runId, worktreeId ?? null);
+      if (blockedReason !== null) {
         audit.record({
           eventKind: 'conflict_guard',
           targetRef: runId,
-          reasonCodes: ['rotation_fence_blocked_wake', fence.reason],
-          outcome: `Blocked coordinator wake on fenced run ${runId}: ${fence.reason}`,
+          reasonCodes: ['rotation_fence_blocked_wake', blockedReason],
+          outcome: `Blocked coordinator wake on fenced run ${runId}: ${blockedReason}`,
           dryRun: state.config.dryRun,
         });
         return false;
@@ -1641,6 +2546,10 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       latestCoordinators.some((c) => c.runId === runId && c.sessionId !== null),
     provisionVacantRunCaller: async (runId, worktreeId) => {
       if (state.config.autoBindVacantRuns === false) return null;
+      // A retired or rotation-fenced Run never gets a fresh auto-resume caller.
+      if (rotationEngine.isRunRetired(runId) || rotationEngine.checkDispatchFence({ runId })?.fenced) {
+        return null;
+      }
       try {
         const handle = await orchBridge.provisionAndBindVacantRun(runId, worktreeId);
         if (!handle) return null;
@@ -1676,7 +2585,6 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
   let latestWorkers: readonly OrchestrationWorkerSnapshot[] = [];
   let latestCoordinators: readonly PanelCoordinatorView[] = [];
   let latestStandaloneChats: readonly PanelStandaloneChatView[] = [];
-  const coordinatorSessionByRun = new Map<string, string>();
   const runObjectiveCache = new Map<string, string>();
   let claudeRoutedToZai = false;
   let latestLegacyConflict: LegacyConflictCheckResult = {
@@ -1990,6 +2898,85 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       const res = await orchBridge.listRunGatesStrict(runId);
       return res.ok ? { ok: true, items: res.gates } : res;
     },
+    // Option B runtime hooks (real Orca CLI bridge). A thrown error is definitive ONLY when Orca
+    // answered with a JSON error; timeouts / transport errors stay ambiguous and are never retried.
+    sendAgentMessage: async (sessionId, text, options) => {
+      try {
+        return await orchBridge.sendAgentMessage(sessionId, text, options);
+      } catch (err) {
+        return {
+          ok: false,
+          error: redactSensitiveText(err instanceof Error ? err.message : 'agent_send_failed'),
+        };
+      }
+    },
+    launchFreshAgent: async (params) => {
+      try {
+        const receipt = await orchBridge.launchFreshAgent({
+          agent: params.agent,
+          worktreeId: params.worktreeId,
+          surface: params.surface,
+          model: params.model,
+          effort: params.effort,
+          prompt: params.prompt,
+        });
+        const kind = (receipt.kind ?? '').trim().toLowerCase();
+        const sessionId = (receipt.orcaSessionId ?? '').trim();
+        const terminalHandle = (receipt.terminalHandle ?? '').trim();
+        if (sessionId || terminalHandle) {
+          // A verifiable target (chat session, or the handle of a terminal fallback) was started.
+          return {
+            ok: true,
+            sessionId,
+            kind: receipt.kind,
+            terminalHandle,
+            ...(receipt.detail ? { error: receipt.detail } : {}),
+          };
+        }
+        // No target: only an explicit failure outcome is definitive. Everything else (pending,
+        // unknown outcome kind, no outcome at all) may still have started an agent → ambiguous.
+        const definitiveFailure = /fail|error|denied|reject|invalid|not_found|notfound/.test(kind);
+        return {
+          ok: false,
+          sessionId: null,
+          kind: receipt.kind,
+          uncertain: !definitiveFailure,
+          error: receipt.detail ?? (kind || 'launch_outcome_unresolved'),
+        };
+      } catch (err) {
+        const definitive = err instanceof OrchestrationMutationError && !err.isTimeout;
+        return {
+          ok: false,
+          sessionId: null,
+          kind: null,
+          uncertain: !definitive,
+          error: redactSensitiveText(err instanceof Error ? err.message : 'launch_outcome_unresolved'),
+        };
+      }
+    },
+    createRun: async (objective) => {
+      try {
+        const receipt = await orchBridge.createRun(objective);
+        const runId = (receipt.runId ?? '').trim();
+        return runId ? { ok: true, runId } : { ok: false, runId: null, error: 'empty_run_id' };
+      } catch (err) {
+        return {
+          ok: false,
+          runId: null,
+          error: redactSensitiveText(err instanceof Error ? err.message : 'run_create_failed'),
+        };
+      }
+    },
+    registerControlTransaction: (input) => {
+      const id = transactions.register(input);
+      return () => transactions.release(id);
+    },
+    onGenerationActivated: (record) => {
+      // Seed the successor Run ↔ session mapping so wake / standalone logic sees the new coordinator.
+      if (record.newRunId && record.newSessionId) {
+        coordinatorSessionByRun.set(record.newRunId, record.newSessionId);
+      }
+    },
     buildDashboard,
   });
 
@@ -2215,6 +3202,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
             coordinatorGenerations: state.coordinatorGenerations ?? {},
             activeRotations: state.activeRotations ?? {},
             retiredRunIds: state.retiredRunIds ?? [],
+            retiredSessionIds: state.retiredSessionIds ?? [],
           });
           storageHealthy = true;
           storageLoadError = null;
@@ -2408,6 +3396,13 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
             lastLoggedSessionListError = null;
             latestAgentSessions = sessionListRes.sessions;
 
+            // Retired / fenced old coordinator sessions never take part in coordinator matching,
+            // so an old chat tab that stays open is never re-bound or treated as a coordinator.
+            const fencedSessions = collectFencedOrRetiredSessionIds(rotationEngine);
+            for (const [runId, sessionId] of coordinatorSessionByRun) {
+              if (fencedSessions.has(sessionId)) coordinatorSessionByRun.delete(runId);
+            }
+
             const activeByRun = new Map<string, OrchestrationWorkerSnapshot[]>();
             for (const w of latestWorkers) {
               if (!w.runId) continue;
@@ -2426,6 +3421,8 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
             const nextCoordsByRun = new Map<string, PanelCoordinatorView>();
 
             for (const [runId, runWorkers] of activeByRun) {
+              // A retired Run keeps its (retired) binding as is: never re-match another chat to it.
+              if (rotationEngine.isRunRetired(runId)) continue;
               const projectName = runWorkers.find((w) => w.projectName)?.projectName ?? null;
               let sessionId = coordinatorSessionByRun.get(runId) ?? null;
               let matched = sessionId ? sessions.get(sessionId) ?? null : null;
@@ -2436,13 +3433,15 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
 
               if (!matched) {
                 for (const w of runWorkers.slice(0, 2)) {
-                  const candidates = await orchBridge.findCoordinatorSessionIdsForDispatch(w.dispatchId);
+                  const candidates = (
+                    await orchBridge.findCoordinatorSessionIdsForDispatch(w.dispatchId)
+                  ).filter((id) => sessions.has(id) && !fencedSessions.has(id));
                   const sameProject = candidates.find((id) => {
                     const meta = sessions.get(id);
                     return meta && (!projectName || !meta.repo || meta.repo === projectName);
                   });
                   const picked = sameProject ?? candidates[0] ?? null;
-                  if (picked && sessions.has(picked)) {
+                  if (picked) {
                     sessionId = picked;
                     matched = sessions.get(picked) ?? null;
                     coordinatorSessionByRun.set(runId, picked);
@@ -2455,6 +3454,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
                 const mainCandidates = Array.from(sessions.values())
                   .filter(
                     (s) =>
+                      !fencedSessions.has(s.orcaSessionId) &&
                       s.repo === projectName &&
                       (s.workspace === 'main' || s.workspace === 'master'),
                   )
@@ -2556,6 +3556,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
               coordinatorGenerations: exportedEngine.coordinatorGenerations,
               activeRotations: exportedEngine.activeRotations,
               retiredRunIds: [...(exportedEngine.retiredRunIds ?? [])],
+              retiredSessionIds: [...(exportedEngine.retiredSessionIds ?? [])],
             };
           }
         } catch {
@@ -2712,8 +3713,15 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
           for (const sid of coordinatorSessionByRun.values()) {
             excludedSessionIds.add(sid);
           }
+          // Retired / fenced coordinator sessions are never standalone-resumed (anti
+          // dual-execution): drop them from tracking so no resume prompt ever reaches an old
+          // chat tab, even when that tab is still open.
+          const fencedSessionIds = collectFencedOrRetiredSessionIds(rotationEngine);
+          for (const sid of fencedSessionIds) excludedSessionIds.add(sid);
           const standaloneTrackedMap = new Map<string, TrackedStandaloneChat>(
-            Object.entries(state.trackedStandaloneChats ?? {}),
+            Object.entries(state.trackedStandaloneChats ?? {}).filter(
+              ([, rec]) => !fencedSessionIds.has(rec.sessionId),
+            ),
           );
           const standaloneRes = await reconcileStandaloneChats({
             sessions: Array.from(latestAgentSessions.values()),
@@ -2727,7 +3735,13 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
               const id = inferOrchestrationWorkerIdentity(rec.agent, null, claudeRoutedToZai);
               return evaluateProviderPolicy(id.provider, id.harness, rec.sessionId, id, Date.now());
             },
-            sendMessage: (sid, text, opts) => orchBridge.sendAgentMessage(sid, text, opts),
+            sendMessage: async (sid, text, opts) => {
+              // Last-line guard: a session retired / fenced meanwhile is never messaged.
+              if (collectFencedOrRetiredSessionIds(rotationEngine).has(sid)) {
+                return { ok: false, error: 'session_retired_or_fenced' };
+              }
+              return orchBridge.sendAgentMessage(sid, text, opts);
+            },
             dryRun: state.config.dryRun,
             autoResume: state.config.autoResume,
             legacySkillActive: latestLegacyConflict.active,
@@ -2769,9 +3783,14 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         for (const sid of coordinatorSessionByRun.values()) {
           excluded.add(sid);
         }
+        const fencedStandaloneIds = collectFencedOrRetiredSessionIds(rotationEngine);
+        for (const sid of fencedStandaloneIds) {
+          excluded.add(sid);
+        }
         const trackedStandalone = state.trackedStandaloneChats ?? {};
         const views: PanelStandaloneChatView[] = [];
         for (const s of latestAgentSessions.values()) {
+          if (fencedStandaloneIds.has(s.orcaSessionId)) continue;
           const rec = trackedStandalone[s.orcaSessionId];
           if (!rec && (!isEligibleStandaloneChat(s, excluded) || s.state !== 'working')) {
             continue;
@@ -2863,6 +3882,19 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       }
       if (!latestLegacyConflict.active && state.config.autoResume) {
         for (const req of healthEval.coordinatorWakeRequests) {
+          // A retired / rotation-fenced Run (or one whose coordinator session is retired) is never
+          // re-woken: resuming belongs to the successor generation, not to the old chat.
+          const wakeFenceReason = blockedCoordinatorWakeReason(req.runId, req.worktreeId);
+          if (wakeFenceReason !== null) {
+            audit.record({
+              eventKind: 'conflict_guard',
+              targetRef: req.runId,
+              reasonCodes: ['rotation_fence_blocked_wake', wakeFenceReason],
+              outcome: `Skipped post-reset coordinator wake on fenced run ${req.runId}: ${wakeFenceReason}`,
+              dryRun: state.config.dryRun,
+            });
+            continue;
+          }
           const woke = await fencedOrchBridge.wakeRunCoordinator(
             req.runId,
             `Usage Guard: ${req.provider} 5h枠リセット完了 — 停止中Worker確認`,
@@ -2901,7 +3933,11 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         lastSessionListOk &&
         latestAgentSessions.size > 0
       ) {
-        const candidates = Array.from(latestAgentSessions.values()).map((s) => {
+        // Retired / fenced coordinator sessions never get a 429/1302 auto-retry (anti dual-execution).
+        const fencedRetrySessionIds = collectFencedOrRetiredSessionIds(rotationEngine);
+        const candidates = Array.from(latestAgentSessions.values())
+          .filter((s) => !fencedRetrySessionIds.has(s.orcaSessionId))
+          .map((s) => {
           const agent = (s.agent ?? '').trim().toLowerCase();
           const provider =
             agent === 'claude'
@@ -2922,7 +3958,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
             lastAssistantMessage: s.lastAssistantMessage,
             updatedAt: s.updatedAt,
           };
-        });
+          });
         const recovery = rateLimitRecovery.evaluate({
           sessions: candidates,
           isProviderStopped: (provider) => providerPolicyCache.get(provider)?.shouldStop === true,
@@ -2935,10 +3971,16 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
             ? `${session.repo}${session.workspace ? `/${session.workspace}` : ''}`
             : session.orcaSessionId;
           rateLimitRecovery.markRetrySent(session.orcaSessionId, errorUpdatedAt, nowWall);
-          const sent = await orchBridge.sendAgentMessage(
+          // Last-line guard: skip when the target was retired / fenced while this tick ran.
+          const retryTargetFenced = collectFencedOrRetiredSessionIds(rotationEngine).has(
             session.orcaSessionId,
-            'Usage Guard: 一時的なレート制限 (429/1302) からの自動復帰です。中断した直前の処理の続きを再開してください。',
           );
+          const sent = retryTargetFenced
+            ? { ok: false, error: 'session_retired_or_fenced' }
+            : await orchBridge.sendAgentMessage(
+                session.orcaSessionId,
+                'Usage Guard: 一時的なレート制限 (429/1302) からの自動復帰です。中断した直前の処理の続きを再開してください。',
+              );
           audit.record({
             eventKind: 'orchestration_resume',
             targetRef: label,
@@ -2990,13 +4032,21 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       } catch {
         // Context observation is strictly best-effort and never blocks Usage Guard ticks
       }
-      contextGuardRuntime.reconcileRotations(nowWall);
+      // 4d. Drive rotation lifecycle (Option B cooperative retirement / successor launch, safety
+      // holds and resumes). Overlapping ticks are serialized per rotation inside the runtime.
+      try {
+        await contextGuardRuntime.reconcileRotations(nowWall);
+      } catch (err) {
+        lastError = redactSensitiveText(err instanceof Error ? err.message : 'rotation_reconcile_failed');
+      }
 
       const exportedAfterReconcile = rotationEngine.exportState();
       state = {
         ...state,
         coordinatorGenerations: exportedAfterReconcile.coordinatorGenerations,
         activeRotations: exportedAfterReconcile.activeRotations,
+        retiredRunIds: [...(exportedAfterReconcile.retiredRunIds ?? [])],
+        retiredSessionIds: [...(exportedAfterReconcile.retiredSessionIds ?? [])],
       };
 
       lastTickCompletedAt = nowWall;
@@ -3233,10 +4283,15 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
             stoppedItems: Array<{ dispatchId: string; taskId: string | null }>;
           }
         >();
+        // Retired / rotation-fenced Runs and Runs whose coordinator session is retired are skipped:
+        // a force restart must never revive an old generation (anti dual-execution).
+        const isWakeFenced = (runId: string, worktreeId: string | null): boolean =>
+          blockedCoordinatorWakeReason(runId, worktreeId) !== null;
         for (const w of latestWorkers) {
           if (w.role !== 'worker') continue;
           if (w.outcome !== 'in_progress' || w.activity !== 'done') continue;
           if (allowlist.length > 0 && !allowlist.includes(w.runId)) continue;
+          if (isWakeFenced(w.runId, w.worktreeId)) continue;
           const entry = wakeByRun.get(w.runId) ?? {
             worktreeId: w.worktreeId,
             idleDispatchIds: [],
@@ -3249,6 +4304,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         for (const rec of Object.values(state.trackedOrchestration)) {
           if (rec.stopConfirmedAt === null || rec.replacementDispatchId !== null) continue;
           if (allowlist.length > 0 && !allowlist.includes(rec.runId)) continue;
+          if (isWakeFenced(rec.runId, rec.worktreeId)) continue;
           const entry = wakeByRun.get(rec.runId) ?? {
             worktreeId: rec.worktreeId,
             idleDispatchIds: [],

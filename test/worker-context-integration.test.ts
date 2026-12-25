@@ -4,18 +4,24 @@ import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
 import { HookGuard } from '../src/adapters/execution/hook-guard.ts';
+import { OrchestrationMutationError } from '../src/adapters/execution/orchestration.ts';
 import { AGENT_CAPABILITY_MATRIX } from '../src/adapters/usage/types.ts';
 import { AuditLogger } from '../src/core/audit.ts';
 import {
+  COOPERATIVE_RETIREMENT_STOP_RETRY_INTERVAL_MS,
+  COORDINATOR_RETIREMENT_PROMPT,
   evaluateSharedSafetyGate,
   GenerationRotationEngine,
   makeCoordinatorBindingKey,
   type CoordinatorGenerationBinding,
 } from '../src/core/generation-rotation.ts';
+import { TransientRateLimitRecoveryTracker } from '../src/core/rate-limit-recovery.ts';
+import { reconcileStandaloneChats, type TrackedStandaloneChat } from '../src/core/standalone-chat.ts';
 import {
   createDefaultPersistedState,
   hydratePersistedState,
   PersistentGuardStore,
+  STORAGE_KEYS,
   type PersistedGuardState,
   type StorageBackend,
 } from '../src/core/store.ts';
@@ -26,6 +32,7 @@ import { JA_MESSAGES } from '../src/i18n/ja.ts';
 import type { DashboardSnapshot } from '../src/protocol.ts';
 import { MAX_ORCA_TOOLTIP_LENGTH } from '../src/ui/status-bar.ts';
 import {
+  collectFencedOrRetiredSessionIds,
   createContextGuardRuntime,
   evaluateEfficacyComparison,
   extractWorkspacePathFromWorktreeId,
@@ -931,5 +938,555 @@ describe('W3 Worker & Context Guard integration', () => {
       fenceAgent: 'claude',
     });
     assert.equal(launchDeny.action, 'deny');
+  });
+});
+
+function makeOptionBHarness(opts: {
+  projectDir: string;
+  initialClock?: number;
+  oldSessionId?: string;
+  oldRunId?: string;
+  dryRun?: boolean;
+}) {
+  const mem = new Map<string, unknown>();
+  const backend: StorageBackend = {
+    async get(key) {
+      return mem.get(key) ?? null;
+    },
+    async set(key, value) {
+      mem.set(key, structuredClone(value));
+    },
+  };
+  const store = new PersistentGuardStore(backend);
+  const rotationEngine = new GenerationRotationEngine();
+  const audit = new AuditLogger({ nowFn: () => clock });
+  const txs = new ControlTransactionRegistry();
+  let clock = opts.initialClock ?? 1_800_000_000_000;
+  let sessionListResult: { ok: true; items: Array<{ orcaSessionId: string; state: string | null }> } | { ok: false; error: string } = {
+    ok: true,
+    items: [{ orcaSessionId: opts.oldSessionId ?? 'sess_old', state: 'done' }],
+  };
+  const safetyFlags = {
+    manualPaused: false,
+    legacyConflictActive: false,
+    quotaLatched: false,
+    scheduleStopped: false,
+    staleSafetyActive: false,
+    dryRun: opts.dryRun ?? false,
+  };
+  const events: string[] = [];
+  const sentMessages: Array<{ sessionId: string; text: string; options?: { readonly now?: boolean } }> = [];
+  const launchCalls: Array<{ agent: string; worktreeId: string; surface: 'chat' | 'terminal'; prompt: string; retryLaunchId: string }> = [];
+  const activatedRecords: string[] = [];
+  let persistSnapshotAtLaunch: unknown = null;
+  let launchBehavior: (params: {
+    agent: string;
+    worktreeId: string;
+    surface: 'chat' | 'terminal';
+    model: string | null;
+    effort: string | null;
+    prompt: string;
+    retryLaunchId: string;
+  }) => Promise<{ ok: boolean; sessionId: string | null; kind: string | null; uncertain?: boolean; error?: string }> = async () => ({
+    ok: true,
+    sessionId: 'sess_new',
+    kind: 'launched',
+  });
+  let sendBehavior: (
+    sessionId: string,
+    text: string,
+    options?: { readonly now?: boolean },
+  ) => Promise<{ ok: boolean; error?: string }> = async () => ({ ok: true });
+
+  const oldRunId = opts.oldRunId ?? 'run_old';
+  const oldSessionId = opts.oldSessionId ?? 'sess_old';
+  rotationEngine.registerCoordinatorBinding({
+    projectId: 'proj-b',
+    worktreeId: `wt::${opts.projectDir}`,
+    runId: oldRunId,
+    coordinatorSessionId: oldSessionId,
+    coordinatorHandle: null,
+    harness: 'claude',
+    provider: 'zai-glm',
+    accountFingerprint: 'default',
+    model: 'glm-5.4',
+    effort: 'high',
+    surface: 'chat',
+    generation: 1,
+    status: 'active',
+    updatedAt: clock,
+  });
+
+  let state: PersistedGuardState = {
+    ...createDefaultPersistedState(),
+    config: {
+      ...createDefaultPersistedState().config,
+      dryRun: opts.dryRun ?? false,
+      contextGuard: {
+        defaultMode: 'observe_only',
+        softHandoffTokenBudget: 8_000,
+        projectOverrides: {
+          'proj-b': { mode: 'active', approvedMigration: true, allowAutoRotation: true },
+        },
+      },
+    },
+  };
+
+  const buildDashboard = (ts: number): DashboardSnapshot => ({
+    generatedAt: ts,
+    statusKind: 'normal',
+    health: {
+      healthy: true,
+      storageHealthy: true,
+      startedAt: ts,
+      lastTickAt: ts,
+      lastUsageReadAt: ts,
+      lastResetCheckAt: null,
+      lastResetCheckStatus: null,
+      lastResetCheckSummary: null,
+      nextResetCheckAt: null,
+      nextResetCheckProvider: null,
+      scheduledResetChecks: [],
+    },
+    config: state.config,
+    legacyConflict: {
+      active: safetyFlags.legacyConflictActive,
+      legacyStopActive: false,
+      legacyResumeActive: false,
+      launchAgentLoaded: false,
+      heartbeatAgeMs: null,
+      pendingLegacyHolds: [],
+      reason: safetyFlags.legacyConflictActive ? 'legacy_active' : 'inactive',
+    },
+    usage: [],
+    latches: [],
+    workers: [],
+    coordinators: [],
+    overrides: [],
+    manualPausedTargets: [],
+    nextTransitionAt: null,
+    supportMatrix: AGENT_CAPABILITY_MATRIX,
+    auditEntries: audit.list(),
+    lastError: null,
+    contextGuard: runtime.buildSummary(),
+  });
+
+  const runtime = createContextGuardRuntime({
+    getState: () => state,
+    setState: (next) => { state = next; },
+    persistState: async () => {
+      events.push('persistState');
+      state = { ...state, auditEntries: audit.list() };
+      await store.save(state);
+    },
+    getAudit: () => audit,
+    rotationEngine,
+    getAllowedWorkspaceRoots: () => [opts.projectDir],
+    getSafetyFlagsForProject: () => ({ ...safetyFlags }),
+    listWorkersStrict: async () => ({ ok: true, items: [] }),
+    listSessionsStrict: async () => sessionListResult,
+    listRunTasksStrict: async () => ({ ok: true, items: [] }),
+    listRunGatesStrict: async () => ({ ok: true, items: [] }),
+    sendAgentMessage: async (sessionId, text, options) => {
+      events.push(`sendAgentMessage:${sessionId}:now=${options?.now === true}`);
+      sentMessages.push({ sessionId, text, ...(options !== undefined ? { options } : {}) });
+      return sendBehavior(sessionId, text, options);
+    },
+    createRun: async () => ({ ok: true, runId: 'run_new' }),
+    launchFreshAgent: async (params) => {
+      events.push('launchFreshAgent');
+      launchCalls.push({
+        agent: params.agent,
+        worktreeId: params.worktreeId,
+        surface: params.surface,
+        prompt: params.prompt,
+        retryLaunchId: params.retryLaunchId,
+      });
+      persistSnapshotAtLaunch = mem.get(STORAGE_KEYS.state);
+      return launchBehavior(params);
+    },
+    registerControlTransaction: (input) => {
+      const id = txs.register(input);
+      return () => txs.release(id);
+    },
+    onGenerationActivated: (record) => {
+      activatedRecords.push(`${record.newRunId}:${record.newSessionId}`);
+    },
+    buildDashboard,
+    nowFn: () => {
+      clock += 100;
+      return clock;
+    },
+  });
+
+  return {
+    runtime,
+    rotationEngine,
+    store,
+    audit,
+    events,
+    sentMessages,
+    launchCalls,
+    activatedRecords,
+    safetyFlags,
+    getState: () => state,
+    getClock: () => clock,
+    advanceClock: (ms: number) => { clock += ms; },
+    setSessionListResult: (next: typeof sessionListResult) => { sessionListResult = next; },
+    setLaunchBehavior: (fn: typeof launchBehavior) => { launchBehavior = fn; },
+    setSendBehavior: (fn: typeof sendBehavior) => { sendBehavior = fn; },
+    getPersistSnapshotAtLaunch: () => persistSnapshotAtLaunch,
+    getRawSaved: () => mem.get(STORAGE_KEYS.state),
+    setRawSaved: (val: unknown) => { mem.set(STORAGE_KEYS.state, val); },
+  };
+}
+
+describe('Option B Cooperative Auto-Rotation Runtime Integration', () => {
+  it('Case 1: full auto-rotation when old Native Chat is done persists launchState=pending BEFORE launchFreshAgent and commits gen+1', async () => {
+    const projectDir = createTempDir('ug-optb-done-');
+    const h = makeOptionBHarness({ projectDir });
+
+    const req = await h.runtime.handleRequestRotation({
+      projectId: 'proj-b',
+      runId: 'run_old',
+      reason: 'context_pressure',
+    });
+
+    assert.equal(req.ok, true);
+    assert.equal(req.rotation?.phase, 'committed');
+    assert.equal(req.rotation?.toGeneration, 2);
+    assert.equal(req.rotation?.newRunId, 'run_new');
+    assert.equal(req.rotation?.newSessionId, 'sess_new');
+    assert.equal(h.sentMessages.length, 0);
+    assert.equal(h.launchCalls.length, 1);
+    assert.deepEqual(h.activatedRecords, ['run_new:sess_new']);
+
+    // Durable pre-launch persist MUST happen strictly BEFORE launchFreshAgent!
+    const launchIdx = h.events.indexOf('launchFreshAgent');
+    assert.ok(launchIdx > 0);
+    assert.equal(h.events[launchIdx - 1], 'persistState');
+    const snapBeforeLaunch = hydratePersistedState(h.getPersistSnapshotAtLaunch());
+    const rotSnap = snapBeforeLaunch.activeRotations?.[req.rotation!.rotationId];
+    assert.equal(rotSnap?.launchState, 'pending');
+    assert.equal(rotSnap?.launchOutcomeUncertain, true);
+
+    // Permanent retirement fences active and persisted in v2 store.
+    assert.equal(h.rotationEngine.isRunRetired('run_old'), true);
+    assert.equal(h.rotationEngine.isSessionRetired('sess_old'), true);
+    assert.equal(h.rotationEngine.getCoordinatorBinding('proj-b', 'run_new')?.generation, 2);
+    assert.equal(h.rotationEngine.getCoordinatorBinding('proj-b', 'run_new')?.status, 'active');
+    assert.equal(h.rotationEngine.getCoordinatorBinding('proj-b', 'run_old')?.status, 'retired');
+
+    const reloaded = await h.store.loadWithStatus();
+    assert.equal(reloaded.healthy, true);
+    assert.ok(reloaded.state.retiredRunIds?.includes('run_old'));
+    assert.ok(reloaded.state.retiredSessionIds?.includes('sess_old'));
+  });
+
+  it('Case 2: multi-tick rotation sends COORDINATOR_RETIREMENT_PROMPT with now:true while working, waits, then auto-launches on done', async () => {
+    const projectDir = createTempDir('ug-optb-multi-');
+    const h = makeOptionBHarness({ projectDir });
+    h.setSessionListResult({ ok: true, items: [{ orcaSessionId: 'sess_old', state: 'working' }] });
+
+    // Tick 1 (via RPC): working -> sends --now retirement prompt, zero launches.
+    const req = await h.runtime.handleRequestRotation({
+      projectId: 'proj-b',
+      runId: 'run_old',
+      reason: 'context_pressure',
+    });
+    assert.equal(req.ok, true);
+    assert.equal(req.reason, 'retirement_stop_sent_awaiting_verification');
+    assert.equal(req.rotation?.phase, 'candidate_prepared');
+    assert.equal(req.rotation?.retirementStopAttempts, 1);
+    assert.equal(h.sentMessages.length, 1);
+    assert.equal(h.sentMessages[0]?.sessionId, 'sess_old');
+    assert.equal(h.sentMessages[0]?.text, COORDINATOR_RETIREMENT_PROMPT);
+    assert.equal(h.sentMessages[0]?.options?.now, true);
+    assert.equal(h.launchCalls.length, 0);
+
+    // Tick 2 (+30s, still working): waits without re-sending.
+    h.advanceClock(30_000);
+    await h.runtime.reconcileRotations(h.getClock());
+    assert.equal(h.sentMessages.length, 1);
+    assert.equal(h.launchCalls.length, 0);
+
+    // Tick 3 (+10s, old session now done): auto-fences, journals, launches, commits!
+    h.advanceClock(10_000);
+    h.setSessionListResult({ ok: true, items: [{ orcaSessionId: 'sess_old', state: 'done' }] });
+    await h.runtime.reconcileRotations(h.getClock());
+
+    const doneRot = h.rotationEngine.getRotation(req.rotation!.rotationId);
+    assert.equal(doneRot?.phase, 'committed');
+    assert.equal(h.launchCalls.length, 1);
+    assert.equal(h.rotationEngine.isRunRetired('run_old'), true);
+    assert.equal(h.rotationEngine.isSessionRetired('sess_old'), true);
+  });
+
+  it('Case 3: falls back to Option A after 2 --now attempts or listSessionsStrict failure, then confirmOldFence completes launch', async () => {
+    // 3a: stays working after 2 --now attempts -> Option A block -> confirmOldFence completes.
+    const dirA = createTempDir('ug-optb-fb-work-');
+    const hA = makeOptionBHarness({ projectDir: dirA });
+    hA.setSessionListResult({ ok: true, items: [{ orcaSessionId: 'sess_old', state: 'working' }] });
+
+    const reqA = await hA.runtime.handleRequestRotation({ projectId: 'proj-b', runId: 'run_old' });
+    assert.equal(reqA.ok, true);
+    assert.equal(hA.sentMessages.length, 1);
+    assert.equal(hA.launchCalls.length, 0);
+
+    // 2nd attempt after 60s gap.
+    hA.advanceClock(COOPERATIVE_RETIREMENT_STOP_RETRY_INTERVAL_MS + 1_000);
+    await hA.runtime.reconcileRotations(hA.getClock());
+    assert.equal(hA.sentMessages.length, 2);
+    assert.equal(hA.launchCalls.length, 0);
+
+    // After another 60s gap, still working -> falls back to Option A.
+    hA.advanceClock(COOPERATIVE_RETIREMENT_STOP_RETRY_INTERVAL_MS + 1_000);
+    await hA.runtime.reconcileRotations(hA.getClock());
+    const blockedA = hA.rotationEngine.getRotation(reqA.rotation!.rotationId);
+    assert.equal(blockedA?.phase, 'blocked');
+    assert.equal(blockedA?.blockReason, 'native_chat_hard_fence_unavailable');
+    assert.equal(blockedA?.fallbackToManualReason, 'old_session_still_working_after_stop');
+    assert.equal(hA.launchCalls.length, 0);
+
+    // Operator confirms once session is done -> launches successor and commits!
+    hA.setSessionListResult({ ok: true, items: [{ orcaSessionId: 'sess_old', state: 'done' }] });
+    const confirm = await hA.runtime.handleConfirmOldFence({ rotationId: reqA.rotation!.rotationId });
+    assert.equal(confirm.ok, true);
+    assert.equal(confirm.rotation?.phase, 'committed');
+    assert.equal(hA.launchCalls.length, 1);
+    assert.equal(hA.rotationEngine.isSessionRetired('sess_old'), true);
+
+    // 3b: listSessionsStrict fails -> falls back to Option A with zero launches.
+    const dirC = createTempDir('ug-optb-fb-list2-');
+    const hC = makeOptionBHarness({ projectDir: dirC });
+    // First tick: session is working (passes drain, sends stop #1).
+    hC.setSessionListResult({ ok: true, items: [{ orcaSessionId: 'sess_old', state: 'working' }] });
+    const reqC = await hC.runtime.handleRequestRotation({ projectId: 'proj-b', runId: 'run_old' });
+    assert.equal(reqC.rotation?.phase, 'candidate_prepared');
+    // Next tick: strict session list fails -> immediate Option A fallback, zero launches.
+    hC.setSessionListResult({ ok: false, error: 'agent_list_timeout' });
+    await hC.runtime.reconcileRotations(hC.getClock());
+    const blockedC = hC.rotationEngine.getRotation(reqC.rotation!.rotationId);
+    assert.equal(blockedC?.phase, 'blocked');
+    assert.equal(blockedC?.blockReason, 'native_chat_hard_fence_unavailable');
+    assert.equal(blockedC?.fallbackToManualReason, 'old_session_state_unverified');
+    assert.equal(hC.launchCalls.length, 0);
+  });
+
+  it('Case 4: uncertain launch timeout sets launchOutcomeUncertain=true + workspace-wide fence and never relaunches on later ticks', async () => {
+    const projectDir = createTempDir('ug-optb-uncertain-');
+    const h = makeOptionBHarness({ projectDir });
+    h.setLaunchBehavior(async () => {
+      throw new OrchestrationMutationError('launch timed out', 'rot_timeout', true);
+    });
+
+    const req = await h.runtime.handleRequestRotation({ projectId: 'proj-b', runId: 'run_old' });
+    assert.equal(req.ok, false);
+    assert.equal(req.rotation?.phase, 'blocked');
+    assert.equal(req.rotation?.launchOutcomeUncertain, true);
+    assert.equal(req.rotation?.launchState, 'uncertain_failed');
+    assert.equal(h.launchCalls.length, 1);
+
+    // Workspace-wide fence blocks even a different candidate Run ID.
+    assert.equal(
+      h.rotationEngine.checkDispatchFence({
+        workspaceId: `wt::${projectDir}`,
+        runId: 'run_other_candidate',
+        agent: 'claude',
+      })?.fenced,
+      true,
+    );
+
+    // Subsequent reconcileRotations ticks MUST NEVER duplicate launch.
+    h.advanceClock(120_000);
+    await h.runtime.reconcileRotations(h.getClock());
+    h.advanceClock(120_000);
+    await h.runtime.reconcileRotations(h.getClock());
+    assert.equal(h.launchCalls.length, 1);
+  });
+
+  it('Case 5: anti-dual-execution excludes retired/fenced old session across standalone chat, rate-limit recovery, wakeRunCoordinator, and HookGuard', async () => {
+    const projectDir = createTempDir('ug-optb-ade-');
+    const h = makeOptionBHarness({ projectDir });
+    const req = await h.runtime.handleRequestRotation({ projectId: 'proj-b', runId: 'run_old' });
+    assert.equal(req.rotation?.phase, 'committed');
+
+    const fencedIds = collectFencedOrRetiredSessionIds(h.rotationEngine);
+    assert.equal(fencedIds.has('sess_old'), true);
+    assert.equal(fencedIds.has('sess_new'), false);
+
+    // 1. Standalone chat reconciliation excludes retired old session and prunes tracked record.
+    const sentStandalone: string[] = [];
+    const tracked = new Map<string, TrackedStandaloneChat>([
+      [
+        'sess_old',
+        {
+          sessionId: 'sess_old',
+          repo: 'proj-b',
+          workspace: 'main',
+          worktreeId: `wt::${projectDir}`,
+          title: 'Old Coord',
+          agent: 'claude',
+          stopSentAt: h.getClock() - 10_000,
+          stopConfirmedAt: h.getClock() - 5_000,
+          stopAttempts: 1,
+          lastStopAttemptAt: h.getClock() - 10_000,
+          resumeAttempts: 0,
+          lastResumeAttemptAt: null,
+          holdReason: null,
+          lastError: null,
+        },
+      ],
+    ]);
+    const filteredTracked = new Map(
+      Array.from(tracked.entries()).filter(([, rec]) => !fencedIds.has(rec.sessionId)),
+    );
+    const clearPolicy: PolicyEvaluation = {
+      activeStopReasons: [],
+      waivedStopReasons: [],
+      shouldStop: false,
+      eligibleForAutoResume: true,
+      resumeBlockers: [],
+    };
+    const standaloneRes = await reconcileStandaloneChats({
+      sessions: [
+        {
+          orcaSessionId: 'sess_old',
+          kind: 'chat',
+          repo: 'proj-b',
+          workspace: 'main',
+          title: 'Old Coord',
+          worktreeId: `wt::${projectDir}`,
+          agent: 'claude',
+          state: 'working',
+        },
+      ],
+      excludedSessionIds: fencedIds,
+      tracked: filteredTracked,
+      policyForSession: () => clearPolicy,
+      policyForTracked: () => clearPolicy,
+      sendMessage: async (sid) => {
+        sentStandalone.push(sid);
+        return { ok: true };
+      },
+      dryRun: false,
+      autoResume: true,
+      legacySkillActive: false,
+      now: h.getClock(),
+    });
+    assert.deepEqual(sentStandalone, []);
+    assert.equal(standaloneRes.nextTracked.has('sess_old'), false);
+
+    // 2. Rate-limit recovery (429/1302) skips fenced retired session.
+    const tracker = new TransientRateLimitRecoveryTracker();
+    const allRateLimitCandidates = [
+      {
+        orcaSessionId: 'sess_old',
+        repo: 'proj-b',
+        workspace: 'main',
+        title: 'Old Coord',
+        agent: 'claude',
+        provider: 'zai-glm',
+        state: 'done',
+        lastAssistantMessage: 'API Error: Request rejected (429) · [1302][Rate limit reached for requests]',
+        updatedAt: h.getClock() - 120_000,
+      },
+    ];
+    const recovery = tracker.evaluate({
+      sessions: allRateLimitCandidates.filter((s) => !fencedIds.has(s.orcaSessionId)),
+      isProviderStopped: () => false,
+      now: h.getClock(),
+    });
+    assert.equal(recovery.retryTarget, null);
+
+    // 3. wakeRunCoordinator / checkDispatchFence blocks old Run AND old session, allows new.
+    assert.equal(h.rotationEngine.checkDispatchFence({ runId: 'run_old' })?.fenced, true);
+    assert.equal(h.rotationEngine.checkDispatchFence({ sessionId: 'sess_old' })?.fenced, true);
+    assert.equal(h.rotationEngine.checkDispatchFence({ runId: 'run_new' }), null);
+    assert.equal(h.rotationEngine.checkDispatchFence({ sessionId: 'sess_new' }), null);
+
+    // 4. HookGuard denies old retired session even without closing the old chat tab.
+    const guard = new HookGuard({
+      dryRun: false,
+      transactions: new ControlTransactionRegistry(),
+      getPolicyForTerminal: () => clearPolicy,
+      getPolicyForLaunch: () => clearPolicy,
+      getRotationFence: (target) => h.rotationEngine.checkDispatchFence(target),
+    });
+    assert.equal(
+      guard.onAgentToolBefore({ workspaceId: `wt::${projectDir}`, sessionId: 'sess_old', agent: 'claude' }).action,
+      'deny',
+    );
+    assert.equal(
+      guard.onAgentLaunchBefore({ workspaceId: `wt::${projectDir}`, runId: 'run_old', agent: 'claude' }).action,
+      'deny',
+    );
+    assert.equal(
+      guard.onAgentToolBefore({ workspaceId: `wt::${projectDir}`, sessionId: 'sess_new', agent: 'claude' }).action,
+      'allow',
+    );
+  });
+
+  it('Case 6: safety priority holds both generations and blocks --now stop and fresh launch for all stop reasons', async () => {
+    const reasons = [
+      { key: 'dryRun', expected: 'dry_run', holdBoth: false },
+      { key: 'manualPaused', expected: 'manual_pause', holdBoth: true },
+      { key: 'quotaLatched', expected: 'quota_latch', holdBoth: true },
+      { key: 'scheduleStopped', expected: 'schedule_stop', holdBoth: true },
+      { key: 'legacyConflictActive', expected: 'legacy_conflict', holdBoth: true },
+    ] as const;
+
+    for (const item of reasons) {
+      const projectDir = createTempDir(`ug-optb-safe-${item.key}-`);
+      const h = makeOptionBHarness({ projectDir, dryRun: item.key === 'dryRun' });
+      h.setSessionListResult({ ok: true, items: [{ orcaSessionId: 'sess_old', state: 'working' }] });
+      h.safetyFlags[item.key] = true;
+
+      const req = await h.runtime.handleRequestRotation({ projectId: 'proj-b', runId: 'run_old' });
+      assert.equal(req.ok, false, `Expected ${item.key} to block rotation`);
+      assert.equal(h.sentMessages.length, 0, `Expected ${item.key} to block --now stop`);
+      assert.equal(h.launchCalls.length, 0, `Expected ${item.key} to block launch`);
+      assert.match(req.reason, new RegExp(item.expected));
+
+      // Also verify mid-rotation safety hold when flipped AFTER starting (fresh harness).
+      if (item.holdBoth) {
+        const midDir = createTempDir(`ug-optb-mid-${item.key}-`);
+        const hMid = makeOptionBHarness({ projectDir: midDir });
+        hMid.setSessionListResult({ ok: true, items: [{ orcaSessionId: 'sess_old', state: 'working' }] });
+        const midReq = await hMid.runtime.handleRequestRotation({ projectId: 'proj-b', runId: 'run_old' });
+        assert.equal(midReq.rotation?.phase, 'candidate_prepared');
+        assert.equal(hMid.sentMessages.length, 1);
+        hMid.safetyFlags[item.key] = true;
+        hMid.advanceClock(COOPERATIVE_RETIREMENT_STOP_RETRY_INTERVAL_MS + 1_000);
+        hMid.setSessionListResult({ ok: true, items: [{ orcaSessionId: 'sess_old', state: 'done' }] });
+        await hMid.runtime.reconcileRotations(hMid.getClock());
+        const held = hMid.rotationEngine.getRotation(midReq.rotation!.rotationId);
+        assert.equal(held?.phase, 'blocked');
+        assert.equal(held?.holdBothGenerations, true);
+        assert.equal(hMid.launchCalls.length, 0, `Expected ${item.key} mid-rotation hold to block launch`);
+      }
+    }
+  });
+
+  it('Case 7: store v2 round-trips retiredSessionIds and fails closed on corrupt payload', async () => {
+    const projectDir = createTempDir('ug-optb-store-');
+    const h = makeOptionBHarness({ projectDir });
+    const req = await h.runtime.handleRequestRotation({ projectId: 'proj-b', runId: 'run_old' });
+    assert.equal(req.rotation?.phase, 'committed');
+
+    const loaded = await h.store.loadWithStatus();
+    assert.equal(loaded.healthy, true);
+    assert.deepEqual(loaded.state.retiredSessionIds, ['sess_old']);
+
+    // Corrupt retiredSessionIds -> fails closed healthy: false.
+    h.setRawSaved({
+      ...loaded.state,
+      retiredSessionIds: { not: 'an-array' },
+    });
+    const corrupt = await h.store.loadWithStatus();
+    assert.equal(corrupt.healthy, false);
+    assert.equal(corrupt.error, 'storage_schema_mismatch_or_corrupt');
+    assert.equal(corrupt.state.config.dryRun, true);
+    assert.equal(corrupt.state.config.autoResume, false);
   });
 });

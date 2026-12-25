@@ -319,7 +319,7 @@ export const AGENT_CAPABILITY_MATRIX: readonly AgentCapabilityMatrixEntry[] = [
       safeRetirementFence: 'partial',
       documentManagement: 'unknown',
       tier: 'schema-only',
-      notes: 'Fresh launch supported via `orca agent launch --surface chat`; Orca 1.4.321 lacks `orca agent close` / `run-close` CLI so fail-closed retirement fence is required; context observation is partial via JSONL/statusline where available.',
+      notes: 'Option B cooperative auto-rotation: sends `--now` retirement stop, verifies non-working (`done`/etc.) state, permanently fences retired session and Run IDs, and launches a fresh successor via `orca agent launch --surface chat` (closing old tab not required). Falls back automatically to Option A explicit operator confirmation when stop or state safety cannot be verified; context observation is partial via JSONL/statusline where available.',
     },
   },
 ];
