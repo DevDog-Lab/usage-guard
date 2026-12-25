@@ -100,16 +100,97 @@ function sanitizePayload(input, receivedAt) {
   return { receivedAt, accountFingerprint, state: 'ok', buckets };
 }
 
-async function saveAtomic(snapshot, targetDir) {
+async function saveAtomic(snapshot, targetDir, filename = FILENAME) {
   await mkdir(targetDir, { recursive: true, mode: 0o700 });
   await chmod(targetDir, 0o700);
   const tempPath = join(targetDir, `.incoming-${randomUUID()}`);
   try {
     await writeFile(tempPath, JSON.stringify(snapshot), { mode: 0o600, flag: 'wx' });
-    await rename(tempPath, join(targetDir, FILENAME));
+    await rename(tempPath, join(targetDir, filename));
   } finally {
     await unlink(tempPath).catch(() => {});
   }
+}
+
+function toFraction(value, isPercentage = false) {
+  if (!isNonNegativeFinite(value)) return null;
+  if (isPercentage) {
+    return value <= 100 ? value / 100 : null;
+  }
+  return value <= 1 ? value : null;
+}
+
+function extractModelId(rawModel) {
+  if (typeof rawModel === 'string' && rawModel.trim()) {
+    return rawModel.trim();
+  }
+  if (isRecord(rawModel)) {
+    if (typeof rawModel.id === 'string' && rawModel.id.trim()) {
+      return rawModel.id.trim();
+    }
+    if (typeof rawModel.display_name === 'string' && rawModel.display_name.trim()) {
+      return rawModel.display_name.trim();
+    }
+  }
+  return null;
+}
+
+function sanitizeSessionContextPayload(input, receivedAt, accountFingerprint) {
+  if (!isRecord(input)) return null;
+  const rawSessionId =
+    typeof input.session_id === 'string' && input.session_id.trim()
+      ? input.session_id.trim()
+      : null;
+  const model = extractModelId(input.model);
+  const rawCw = isRecord(input.context_window) ? input.context_window : null;
+
+  if (rawSessionId === null && model === null && rawCw === null) {
+    return null;
+  }
+
+  const usedTokens = rawCw
+    ? isNonNegativeFinite(rawCw.used_tokens)
+      ? rawCw.used_tokens
+      : isNonNegativeFinite(rawCw.current_input_tokens)
+        ? rawCw.current_input_tokens
+        : null
+    : null;
+  const totalTokens = rawCw
+    ? isNonNegativeFinite(rawCw.total_tokens) && rawCw.total_tokens > 0
+      ? rawCw.total_tokens
+      : isNonNegativeFinite(rawCw.context_window_size) && rawCw.context_window_size > 0
+        ? rawCw.context_window_size
+        : null
+    : null;
+  const remainingFraction = rawCw
+    ? toFraction(rawCw.remaining_fraction) ?? toFraction(rawCw.remaining_percentage, true)
+    : null;
+  const usedFraction = rawCw
+    ? toFraction(rawCw.used_fraction) ??
+      toFraction(rawCw.used_percentage, true) ??
+      (remainingFraction !== null ? 1 - remainingFraction : null)
+    : null;
+
+  const sessionKey = rawSessionId ?? `anon:${model ?? 'unknown'}:${accountFingerprint ?? 'unknown'}`;
+  const sessionHash = createHash('sha256').update(sessionKey).digest('hex').slice(0, 16);
+  // Strip any path separators or control chars from sessionIdRef; never retain email or transcript_path.
+  const sessionIdRef = rawSessionId
+    ? rawSessionId.replace(/[^A-Za-z0-9._:-]/g, '_').slice(0, 128)
+    : null;
+
+  return {
+    receivedAt,
+    sessionHash,
+    sessionIdRef,
+    model,
+    contextWindow: {
+      usedTokens,
+      totalTokens,
+      remainingFraction,
+      usedFraction,
+    },
+    accountFingerprint: accountFingerprint ?? null,
+  };
 }
 
 const receivedAt = Date.now();
@@ -136,18 +217,28 @@ for await (const chunk of process.stdin) {
 child?.stdin?.end();
 
 let snapshot;
+let sessionContext = null;
 try {
   const parsed = JSON.parse(Buffer.concat(chunks).toString('utf8'));
   snapshot = sanitizePayload(parsed, receivedAt);
+  sessionContext = sanitizeSessionContextPayload(parsed, receivedAt, snapshot.accountFingerprint);
 } catch {
   snapshot = { receivedAt, accountFingerprint: null, state: 'invalid', buckets: [] };
 }
 
+const targetDir = process.env.USAGE_GUARD_AGY_REFRESH_DIR || DEFAULT_DIR;
 try {
-  const targetDir = process.env.USAGE_GUARD_AGY_REFRESH_DIR || DEFAULT_DIR;
   await saveAtomic(snapshot, targetDir);
 } catch {
   if (!child) process.exitCode = 1;
+}
+
+if (sessionContext) {
+  try {
+    await saveAtomic(sessionContext, join(targetDir, 'sessions'), `${sessionContext.sessionHash}.json`);
+  } catch {
+    // Fail softly so quota.json and chained command are never disrupted.
+  }
 }
 
 const [code, signal] = await childOutcome;

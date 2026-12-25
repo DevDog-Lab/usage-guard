@@ -1,0 +1,2187 @@
+/**
+ * Deterministic Project Migration Engine (REQ-03).
+ *
+ * Security & safety invariants:
+ * - Read-only discovery (`scanProjectInventory`) and dry-run planning (`buildMigrationDryRunPlan`)
+ *   never mutate project files and make zero AI calls by default.
+ * - Strictly excludes secrets (`.env*`, `*.pem`, `*.key`, `credentials*`, `*secret*`, `*token*`),
+ *   generated directories (`node_modules`, `.git`, `dist`, `dist-pkg`, `build`, `coverage`,
+ *   `.usage-guard`), binary files, user-configured ignore patterns, and any symlink whose realpath
+ *   escapes `projectRoot`.
+ * - Never recommends deleting or archiving solely based on file `mtime`.
+ * - `applyMigrationPlan` fails closed unless `approved === true`, re-checks SHA-256 hashes before
+ *   writing to detect concurrent edits, stages outputs and verifies critical sections, writes a
+ *   reversible backup manifest, and never invokes destructive git commands.
+ * - `rollbackMigration` restores modified files byte-for-byte and removes newly created files,
+ *   verifying SHA-256 integrity.
+ */
+import { createHash, randomUUID } from 'node:crypto';
+import { constants as fsConstants } from 'node:fs';
+import {
+  lstat,
+  mkdir,
+  open,
+  readdir,
+  realpath,
+  rename,
+  rm,
+  unlink,
+} from 'node:fs/promises';
+import path from 'node:path';
+
+export const GENERATED_HANDOFF_MARKER = '<!-- usage-guard:generated-handoff -->';
+export const GENERATED_INDEX_MARKER = '<!-- usage-guard:generated-index -->';
+
+const O_NOFOLLOW_FLAG = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+
+// In-process per-canonical-projectRoot async mutex map to serialize apply/rollback.
+const projectMutexChains = new Map<string, Promise<void>>();
+
+async function withProjectMutex<T>(realProjectRoot: string, fn: () => Promise<T>): Promise<T> {
+  const prev = projectMutexChains.get(realProjectRoot) ?? Promise.resolve();
+  let release!: () => void;
+  const gate = new Promise<void>((resolve) => {
+    release = resolve;
+  });
+  const chained = prev.then(() => gate);
+  projectMutexChains.set(realProjectRoot, chained);
+  await prev;
+  try {
+    return await fn();
+  } finally {
+    release();
+    if (projectMutexChains.get(realProjectRoot) === chained) {
+      projectMutexChains.delete(realProjectRoot);
+    }
+  }
+}
+
+export const DEFAULT_EXCLUDED_DIRS = new Set([
+  'node_modules',
+  '.git',
+  'dist',
+  'dist-pkg',
+  'build',
+  'coverage',
+  '.usage-guard',
+]);
+
+const BINARY_EXTENSIONS = new Set([
+  '.png',
+  '.jpg',
+  '.jpeg',
+  '.gif',
+  '.webp',
+  '.ico',
+  '.bmp',
+  '.tiff',
+  '.pdf',
+  '.zip',
+  '.tar',
+  '.gz',
+  '.tgz',
+  '.7z',
+  '.woff',
+  '.woff2',
+  '.ttf',
+  '.otf',
+  '.eot',
+  '.mp3',
+  '.wav',
+  '.mp4',
+  '.mov',
+  '.webm',
+  '.exe',
+  '.dll',
+  '.dylib',
+  '.so',
+  '.node',
+  '.sqlite',
+  '.sqlite3',
+  '.db',
+  '.wasm',
+]);
+
+const CODE_EXTENSIONS = new Set([
+  '.ts',
+  '.tsx',
+  '.js',
+  '.jsx',
+  '.mjs',
+  '.cjs',
+  '.json',
+  '.md',
+  '.yaml',
+  '.yml',
+  '.toml',
+  '.sh',
+  '.py',
+  '.go',
+  '.rs',
+  '.sql',
+]);
+
+const BOOT_CONTEXT_FILENAMES = new Set(['AGENTS.md', 'CLAUDE.md', 'GEMINI.md']);
+
+const CRITICAL_SECTION_PATTERNS: readonly RegExp[] = [
+  /requirement|要件/i,
+  /decision|rationale|判断|理由|ADR/i,
+  /prohibition|forbidden|never|do not|禁止|制約|安全/i,
+  /open item|unresolved|todo|未解決|残作業|open question/i,
+  /approval|approved|承認/i,
+  /uncertain|unknown|unverified|未検証|不明/i,
+];
+
+export type MigrationWarningKind =
+  | 'skipped_symlink_escape'
+  | 'skipped_symlink_broken'
+  | 'skipped_symlink_cycle'
+  | 'skipped_secret'
+  | 'skipped_unreadable'
+  | 'skipped_binary'
+  | 'skipped_ignore_pattern';
+
+export interface MigrationWarning {
+  readonly kind: MigrationWarningKind;
+  readonly path: string;
+  readonly detail: string;
+}
+
+export type DocCategory =
+  | 'instruction'
+  | 'status'
+  | 'plan'
+  | 'adr'
+  | 'handoff'
+  | 'spec'
+  | 'readme'
+  | 'archive'
+  | 'doc';
+
+export interface MarkdownHeading {
+  readonly level: number;
+  readonly text: string;
+  readonly slug: string;
+  readonly line: number;
+}
+
+export interface MarkdownReference {
+  readonly kind: 'markdown_link' | 'backtick_path';
+  readonly raw: string;
+  readonly targetPath: string;
+  readonly anchor: string | null;
+  readonly line: number;
+  readonly existsInRepo: boolean | null;
+  readonly escapedRoot: boolean;
+}
+
+export interface DuplicateBlock {
+  readonly hash: string;
+  readonly normalizedLength: number;
+  readonly approxTokens: number;
+  readonly preview: string;
+  readonly locations: readonly {
+    readonly path: string;
+    readonly startLine: number;
+    readonly endLine: number;
+  }[];
+}
+
+export interface CompletedSectionInfo {
+  readonly heading: string;
+  readonly slug: string;
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly approxTokens: number;
+  readonly completedTaskCount: number;
+}
+
+export interface InventoryFileEntry {
+  readonly path: string;
+  readonly category: DocCategory;
+  readonly bytes: number;
+  readonly approxTokens: number;
+  readonly sha256: string;
+  readonly mtimeMs: number;
+  readonly headings: readonly MarkdownHeading[];
+  readonly references: readonly MarkdownReference[];
+  readonly completedSections: readonly CompletedSectionInfo[];
+  readonly completedCheckboxCount: number;
+  readonly criticalSections: readonly string[];
+  readonly brokenRepoReferences: readonly string[];
+  readonly liveRepoReferences: readonly string[];
+  readonly isBootContext: boolean;
+}
+
+export interface BootContextFileEntry {
+  readonly path: string;
+  readonly bytes: number;
+  readonly approxTokens: number;
+  readonly sha256: string;
+}
+
+export interface GitMetadata {
+  readonly currentCommit?: string;
+  readonly trackedFiles?: readonly string[];
+  readonly lastCommitByPath?: Readonly<Record<string, string>>;
+}
+
+export interface ProjectInventory {
+  readonly projectRoot: string;
+  readonly realProjectRoot: string;
+  readonly scannedAt: string;
+  readonly files: readonly InventoryFileEntry[];
+  readonly existingRepoPaths: readonly string[];
+  readonly bootContextFiles: readonly BootContextFileEntry[];
+  readonly bootContextTotalBytes: number;
+  readonly bootContextTotalTokens: number;
+  readonly duplicateBlocks: readonly DuplicateBlock[];
+  readonly totalDocBytes: number;
+  readonly totalDocTokens: number;
+  readonly warnings: readonly MigrationWarning[];
+  readonly gitMetadata?: GitMetadata;
+}
+
+export type MigrationActionKind =
+  | 'archive_completed'
+  | 'generate_index'
+  | 'generate_handoff'
+  | 'deduplicate_reference';
+
+export interface MigrationAction {
+  readonly id: string;
+  readonly kind: MigrationActionKind;
+  readonly sourcePaths: readonly string[];
+  readonly targetPath: string;
+  readonly reason: string;
+  readonly estimatedTokenSavings: number;
+  readonly reversible: true;
+  readonly preservesOriginals: true;
+  readonly referencesToPreserve: readonly string[];
+  readonly plannedContent?: string;
+}
+
+export interface ConflictOrAmbiguousItem {
+  readonly id: string;
+  readonly kind:
+    | 'potentially_stale_doc'
+    | 'duplicate_divergence'
+    | 'semantic_conflict'
+    | 'symlink_warning'
+    | 'unowned_target_conflict';
+  readonly paths: readonly string[];
+  readonly message: string;
+  readonly evidence: readonly string[];
+  readonly resolvedBySemanticClassifier: boolean;
+  readonly classifierVerdict?: string;
+}
+
+export interface SemanticConflictInput {
+  readonly id: string;
+  readonly paths: readonly string[];
+  readonly reason: string;
+  readonly snippets: readonly string[];
+}
+
+export interface SemanticConflictVerdict {
+  readonly decision: 'preserve_both' | 'prefer_first' | 'prefer_second' | 'needs_user_review';
+  readonly rationale: string;
+}
+
+/**
+ * Optional pluggable callback for resolving ambiguous semantic conflicts ONLY when
+ * explicitly authorized by the caller. Default migration runs make zero AI calls.
+ */
+export interface SemanticClassifier {
+  readonly name: string;
+  classifyConflict(input: SemanticConflictInput): Promise<SemanticConflictVerdict>;
+}
+
+export interface ScanProjectOptions {
+  readonly ignorePatterns?: readonly string[];
+  readonly gitMetadata?: GitMetadata;
+  readonly maxFileBytes?: number;
+  readonly now?: () => number;
+  readonly minDuplicateChars?: number;
+}
+
+export interface BuildPlanOptions {
+  readonly indexPath?: string;
+  readonly handoffPath?: string;
+  readonly archiveDir?: string;
+  readonly semanticClassifier?: SemanticClassifier;
+  readonly now?: () => number;
+  readonly minArchiveTokens?: number;
+}
+
+export interface ExpectedFilePrecondition {
+  readonly exists: boolean;
+  readonly sha256: string | null;
+}
+
+export interface MigrationDryRunPlan {
+  readonly planId: string;
+  readonly projectRoot: string;
+  readonly realProjectRoot: string;
+  readonly generatedAt: string;
+  readonly inventory: ProjectInventory;
+  readonly actions: readonly MigrationAction[];
+  readonly estimatedTokenSavings: number;
+  readonly irreversibleOperations: readonly string[];
+  readonly conflictsOrAmbiguous: readonly ConflictOrAmbiguousItem[];
+  readonly preservedExistingConventions: readonly string[];
+  readonly usedSemanticClassifier: boolean;
+  readonly aiCallsMade: number;
+  readonly expectedHashes: Readonly<Record<string, string>>;
+  readonly expectedFiles: Readonly<Record<string, ExpectedFilePrecondition>>;
+}
+
+export interface BackupFileRecord {
+  readonly path: string;
+  readonly existed: boolean;
+  readonly originalSha256: string | null;
+  readonly backupFile: string | null;
+  readonly newSha256: string;
+}
+
+export interface MigrationBackupManifest {
+  readonly manifestVersion: 1;
+  readonly status?: 'in_progress' | 'applied' | 'aborted';
+  readonly migrationId: string;
+  readonly planId: string;
+  readonly projectRoot: string;
+  readonly realProjectRoot: string;
+  readonly backupRoot?: string;
+  readonly appliedAt: string;
+  readonly backupDir: string;
+  readonly files: readonly BackupFileRecord[];
+  readonly createdPaths: readonly string[];
+  readonly modifiedPaths: readonly string[];
+}
+
+export interface ApplyMigrationOptions {
+  readonly approved: boolean;
+  readonly backupRoot?: string;
+  readonly now?: () => number;
+  readonly onManifestCreated?: (manifestPath: string) => Promise<void> | void;
+}
+
+export interface ApplyMigrationResult {
+  readonly ok: boolean;
+  readonly status: 'applied' | 'rejected_unapproved' | 'aborted_conflict' | 'aborted_security' | 'aborted_verification';
+  readonly migrationId: string | null;
+  readonly backupManifestPath: string | null;
+  readonly modifiedPaths: readonly string[];
+  readonly createdPaths: readonly string[];
+  readonly conflicts: readonly string[];
+  readonly error: string | null;
+}
+
+export interface RollbackMigrationResult {
+  readonly ok: boolean;
+  readonly restoredPaths: readonly string[];
+  readonly removedPaths: readonly string[];
+  readonly verifiedHashes: number;
+  readonly errors: readonly string[];
+}
+
+export function sha256Hex(content: Buffer | string): string {
+  return createHash('sha256').update(content).digest('hex');
+}
+
+/**
+ * Deterministic token approximation that handles both ASCII and CJK/non-ASCII text reasonably.
+ */
+export function estimateTokens(text: string): number {
+  if (!text) return 0;
+  let ascii = 0;
+  let nonAscii = 0;
+  for (let i = 0; i < text.length; i += 1) {
+    if (text.charCodeAt(i) < 128) ascii += 1;
+    else nonAscii += 1;
+  }
+  return Math.ceil(ascii / 4 + nonAscii * 1.15);
+}
+
+export function slugifyHeading(heading: string): string {
+  return heading
+    .trim()
+    .toLowerCase()
+    .replace(/[`*_~]/g, '')
+    .replace(/[^\p{L}\p{N}\s-]/gu, '')
+    .replace(/\s+/g, '-')
+    .replace(/-+/g, '-')
+    .replace(/^-|-$/g, '');
+}
+
+function toPosixRelative(root: string, target: string): string {
+  return path.relative(root, target).split(path.sep).join('/');
+}
+
+function isPathInsideRoot(realRoot: string, candidateRealPath: string): boolean {
+  const rel = path.relative(realRoot, candidateRealPath);
+  if (rel === '') return true;
+  if (rel.startsWith('..') || path.isAbsolute(rel)) return false;
+  return true;
+}
+
+export function isSecretFilename(fileName: string): boolean {
+  const lower = fileName.toLowerCase();
+  if (lower === '.env' || lower.startsWith('.env.')) return true;
+  if (lower.endsWith('.pem') || lower.endsWith('.key') || lower.endsWith('.p12') || lower.endsWith('.pfx')) return true;
+  if (lower.startsWith('credentials')) return true;
+  if (lower.includes('secret')) return true;
+  if (lower.includes('token') && !lower.endsWith('.md') && !lower.endsWith('.ts') && !lower.endsWith('.js')) {
+    return true;
+  }
+  if (lower.includes('token') && (lower.endsWith('.json') || lower.endsWith('.txt') || lower.endsWith('.env') || lower.endsWith('.yaml') || lower.endsWith('.yml'))) {
+    return true;
+  }
+  if (lower === 'id_rsa' || lower === 'id_ed25519') return true;
+  return false;
+}
+
+function isSecretRelativePath(relPath: string): boolean {
+  const parts = relPath.split('/').filter(Boolean);
+  return parts.some((part) => isSecretFilename(part));
+}
+
+async function assertNoSymlinkInChain(
+  realRoot: string,
+  targetAbs: string,
+  options: { readonly allowMissingLeaf?: boolean } = {},
+): Promise<void> {
+  const rel = path.relative(realRoot, targetAbs);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`Path escapes allowed root: ${targetAbs}`);
+  }
+  if (rel === '') {
+    const ls = await lstat(realRoot);
+    if (ls.isSymbolicLink()) {
+      throw new Error(`Root path is a symlink: ${realRoot}`);
+    }
+    return;
+  }
+  const parts = rel.split(path.sep).filter(Boolean);
+  let cursor = realRoot;
+  for (let i = 0; i < parts.length; i += 1) {
+    cursor = path.join(cursor, parts[i]!);
+    try {
+      const ls = await lstat(cursor);
+      if (ls.isSymbolicLink()) {
+        throw new Error(`Symlink rejected in path chain: ${cursor}`);
+      }
+      if (i < parts.length - 1 && !ls.isDirectory()) {
+        throw new Error(`Parent path component is not a directory: ${cursor}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT' && options.allowMissingLeaf) {
+        return;
+      }
+      throw err;
+    }
+  }
+}
+
+async function readFileNoFollow(realRoot: string, targetAbs: string): Promise<Buffer> {
+  await assertNoSymlinkInChain(realRoot, targetAbs, { allowMissingLeaf: false });
+  const handle = await open(targetAbs, fsConstants.O_RDONLY | O_NOFOLLOW_FLAG);
+  try {
+    const st = await handle.stat();
+    if (!st.isFile()) {
+      throw new Error(`Target is not a regular file: ${targetAbs}`);
+    }
+    return await handle.readFile();
+  } finally {
+    await handle.close();
+  }
+}
+
+async function ensureRealDirNoFollow(realRoot: string, dirAbs: string): Promise<void> {
+  const rel = path.relative(realRoot, dirAbs);
+  if (rel.startsWith('..') || path.isAbsolute(rel)) {
+    throw new Error(`Directory escapes allowed root: ${dirAbs}`);
+  }
+  if (rel === '') return;
+  const parts = rel.split(path.sep).filter(Boolean);
+  let cursor = realRoot;
+  for (const part of parts) {
+    cursor = path.join(cursor, part);
+    try {
+      const ls = await lstat(cursor);
+      if (ls.isSymbolicLink()) {
+        throw new Error(`Symlink rejected in directory chain: ${cursor}`);
+      }
+      if (!ls.isDirectory()) {
+        throw new Error(`Path component is not a directory: ${cursor}`);
+      }
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        await mkdir(cursor);
+        const created = await lstat(cursor);
+        if (created.isSymbolicLink() || !created.isDirectory()) {
+          throw new Error(`Created path component is unsafe: ${cursor}`);
+        }
+      } else {
+        throw err;
+      }
+    }
+  }
+}
+
+async function writeFileAtomicNoFollow(
+  realRoot: string,
+  targetAbs: string,
+  content: Buffer,
+  tag: string,
+): Promise<void> {
+  const parentDir = path.dirname(targetAbs);
+  await ensureRealDirNoFollow(realRoot, parentDir);
+  await assertNoSymlinkInChain(realRoot, targetAbs, { allowMissingLeaf: true });
+  try {
+    const existing = await lstat(targetAbs);
+    if (existing.isSymbolicLink() || !existing.isFile()) {
+      throw new Error(`Refusing to overwrite non-regular file: ${targetAbs}`);
+    }
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+      throw err;
+    }
+  }
+  const tmpAbs = path.join(parentDir, `.${path.basename(targetAbs)}.${tag}.${randomUUID().slice(0, 8)}.tmp`);
+  const flags =
+    fsConstants.O_WRONLY | fsConstants.O_CREAT | fsConstants.O_EXCL | O_NOFOLLOW_FLAG;
+  let handle;
+  try {
+    handle = await open(tmpAbs, flags, 0o600);
+    await handle.writeFile(content);
+    await handle.sync();
+    await handle.close();
+    handle = undefined;
+    await assertNoSymlinkInChain(realRoot, parentDir, { allowMissingLeaf: false });
+    await rename(tmpAbs, targetAbs);
+  } catch (err) {
+    if (handle) {
+      await handle.close().catch(() => {});
+    }
+    await unlink(tmpAbs).catch(() => {});
+    throw err;
+  }
+}
+
+async function unlinkNoFollow(realRoot: string, targetAbs: string): Promise<void> {
+  await assertNoSymlinkInChain(realRoot, targetAbs, { allowMissingLeaf: false });
+  const ls = await lstat(targetAbs);
+  if (ls.isSymbolicLink() || !ls.isFile()) {
+    throw new Error(`Refusing to unlink non-regular file: ${targetAbs}`);
+  }
+  await unlink(targetAbs);
+}
+
+function makeArchiveFileName(relPath: string): string {
+  const withoutExt = relPath.replace(/\.md$/i, '');
+  const slug = withoutExt
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64) || 'doc';
+  const shortHash = sha256Hex(relPath).slice(0, 8);
+  return `${slug}-${shortHash}.completed.md`;
+}
+
+function compileIgnorePattern(pattern: string): RegExp {
+  const normalized = pattern.trim().split(path.sep).join('/').replace(/^\/+/, '');
+  let regex = '^';
+  let i = 0;
+  while (i < normalized.length) {
+    const ch = normalized[i]!;
+    const next = normalized[i + 1];
+    if (ch === '*' && next === '*') {
+      regex += '.*';
+      i += 2;
+      if (normalized[i] === '/') i += 1;
+      continue;
+    }
+    if (ch === '*') {
+      regex += '[^/]*';
+      i += 1;
+      continue;
+    }
+    if (ch === '?') {
+      regex += '[^/]';
+      i += 1;
+      continue;
+    }
+    regex += ch.replace(/[.+^${}()|[\]\\]/g, '\\$&');
+    i += 1;
+  }
+  regex += '(/.*)?$';
+  return new RegExp(regex, 'i');
+}
+
+function matchesAnyPattern(relPath: string, compiledPatterns: readonly RegExp[]): boolean {
+  const base = path.posix.basename(relPath);
+  return compiledPatterns.some((re) => re.test(relPath) || re.test(base));
+}
+
+function classifyDocCategory(relPath: string): DocCategory {
+  const base = path.posix.basename(relPath);
+  const upper = base.toUpperCase();
+  const lowerPath = relPath.toLowerCase();
+
+  if (BOOT_CONTEXT_FILENAMES.has(base)) return 'instruction';
+  if (lowerPath.includes('/archive/') || upper.includes('ARCHIVE')) return 'archive';
+  if (upper.includes('HANDOFF')) return 'handoff';
+  if (upper.includes('DEV_STATUS') || upper.includes('STATUS') || upper.includes('PROGRESS')) return 'status';
+  if (upper.includes('IMPLEMENTATION_PLAN') || upper.includes('ROADMAP') || /(^|[_-])PLAN([_.-]|$)/.test(upper)) {
+    return 'plan';
+  }
+  if (lowerPath.includes('/adr/') || /(^|[_-])ADR([_.-]|$)/.test(upper)) return 'adr';
+  if (upper.includes('REQUIREMENT') || upper.includes('SPEC') || upper.includes('DESIGN') || upper.includes('ARCHITECTURE')) {
+    return 'spec';
+  }
+  if (upper.startsWith('README')) return 'readme';
+  return 'doc';
+}
+
+function parseMarkdownStructure(content: string): {
+  headings: MarkdownHeading[];
+  rawLinks: { kind: 'markdown_link' | 'backtick_path'; raw: string; target: string; anchor: string | null; line: number }[];
+  completedSections: CompletedSectionInfo[];
+  completedCheckboxCount: number;
+  criticalSections: string[];
+  blocks: { hash: string; normalizedLength: number; approxTokens: number; preview: string; startLine: number; endLine: number }[];
+} {
+  const lines = content.split(/\r?\n/);
+  const headings: MarkdownHeading[] = [];
+  const rawLinks: { kind: 'markdown_link' | 'backtick_path'; raw: string; target: string; anchor: string | null; line: number }[] = [];
+  const criticalSections: string[] = [];
+  const blocks: { hash: string; normalizedLength: number; approxTokens: number; preview: string; startLine: number; endLine: number }[] = [];
+
+  let inFence = false;
+  let completedCheckboxCount = 0;
+
+  let paraLines: string[] = [];
+  let paraStart = 1;
+
+  const flushParagraph = (endLine: number): void => {
+    if (paraLines.length === 0) return;
+    const raw = paraLines.join('\n').trim();
+    const normalized = raw.replace(/\s+/g, ' ').trim();
+    if (normalized.length >= 120 && !/^[-|:\s]+$/.test(normalized)) {
+      blocks.push({
+        hash: sha256Hex(normalized),
+        normalizedLength: normalized.length,
+        approxTokens: estimateTokens(raw),
+        preview: normalized.slice(0, 120),
+        startLine: paraStart,
+        endLine,
+      });
+    }
+    paraLines = [];
+  };
+
+  for (let i = 0; i < lines.length; i += 1) {
+    const line = lines[i]!;
+    const lineNo = i + 1;
+
+    if (/^\s*```|^\s*~~~/.test(line)) {
+      flushParagraph(lineNo - 1);
+      inFence = !inFence;
+      continue;
+    }
+
+    if (inFence) {
+      continue;
+    }
+
+    const headingMatch = /^(#{1,6})\s+(.+?)\s*$/.exec(line);
+    if (headingMatch) {
+      flushParagraph(lineNo - 1);
+      const text = headingMatch[2]!.trim();
+      const slug = slugifyHeading(text);
+      headings.push({
+        level: headingMatch[1]!.length,
+        text,
+        slug,
+        line: lineNo,
+      });
+      if (CRITICAL_SECTION_PATTERNS.some((re) => re.test(text))) {
+        criticalSections.push(text);
+      }
+      continue;
+    }
+
+    if (/^\s*[-*]\s+\[[xX]\]\s+/.test(line)) {
+      completedCheckboxCount += 1;
+    }
+
+    // Markdown links [text](url)
+    const linkRe = /\[[^\]]*\]\(([^)\s]+)(?:\s+"[^"]*")?\)/g;
+    let m: RegExpExecArray | null;
+    while ((m = linkRe.exec(line)) !== null) {
+      const target = m[1]!.trim();
+      if (/^(https?:|mailto:|data:|tel:|conversation:|sidecar:)/i.test(target) || target.startsWith('#')) {
+        continue;
+      }
+      const [filePart, anchorPart] = target.split('#');
+      if (!filePart) continue;
+      rawLinks.push({
+        kind: 'markdown_link',
+        raw: target,
+        target: filePart,
+        anchor: anchorPart ?? null,
+        line: lineNo,
+      });
+    }
+
+    // Backtick file path references e.g. `src/core/foo.ts`
+    const btRe = /`([A-Za-z0-9._/-]+)`/g;
+    while ((m = btRe.exec(line)) !== null) {
+      const candidate = m[1]!.trim();
+      if (candidate.startsWith('http') || candidate.startsWith('-')) continue;
+      if (candidate.includes('://') || candidate.includes('*')) continue;
+      const ext = path.posix.extname(candidate).toLowerCase();
+      if ((candidate.includes('/') && !candidate.endsWith('/')) || CODE_EXTENSIONS.has(ext)) {
+        if (candidate.length >= 4 && !candidate.startsWith('/')) {
+          rawLinks.push({
+            kind: 'backtick_path',
+            raw: candidate,
+            target: candidate,
+            anchor: null,
+            line: lineNo,
+          });
+        }
+      }
+    }
+
+    if (line.trim() === '') {
+      flushParagraph(lineNo - 1);
+    } else {
+      if (paraLines.length === 0) paraStart = lineNo;
+      paraLines.push(line);
+    }
+  }
+  flushParagraph(lines.length);
+
+  // Detect completed sections
+  const completedSections: CompletedSectionInfo[] = [];
+  for (let i = 0; i < headings.length; i += 1) {
+    const h = headings[i]!;
+    if (h.level < 2) continue;
+    const isCompletedHeading = /\[[xX]\]|完了|✅|\bdone\b|\bcompleted\b|\barchived\b|\bsettled\b/i.test(h.text);
+    if (!isCompletedHeading) continue;
+    let endLine = lines.length;
+    for (let j = i + 1; j < headings.length; j += 1) {
+      if (headings[j]!.level <= h.level) {
+        endLine = headings[j]!.line - 1;
+        break;
+      }
+    }
+    const sectionText = lines.slice(h.line - 1, endLine).join('\n');
+    const taskCount = (sectionText.match(/^\s*[-*]\s+\[[xX]\]/gm) ?? []).length || 1;
+    completedSections.push({
+      heading: h.text,
+      slug: h.slug,
+      startLine: h.line,
+      endLine,
+      approxTokens: estimateTokens(sectionText),
+      completedTaskCount: taskCount,
+    });
+  }
+
+  return {
+    headings,
+    rawLinks,
+    completedSections,
+    completedCheckboxCount,
+    criticalSections,
+    blocks,
+  };
+}
+
+/**
+ * Performs read-only discovery of a project directory, respecting secrets, build dirs,
+ * user ignore patterns, and symlink escape protection.
+ */
+export async function scanProjectInventory(
+  projectRoot: string,
+  options: ScanProjectOptions = {},
+): Promise<ProjectInventory> {
+  const realProjectRoot = await realpath(projectRoot);
+  const maxFileBytes = options.maxFileBytes ?? 2 * 1024 * 1024;
+  const minDuplicateChars = options.minDuplicateChars ?? 120;
+  const nowMs = (options.now ?? Date.now)();
+  const compiledIgnore = (options.ignorePatterns ?? []).map(compileIgnorePattern);
+
+  const warnings: MigrationWarning[] = [];
+  const visitedDirs = new Set<string>([realProjectRoot]);
+  const allRepoPaths = new Set<string>();
+  const markdownCandidates: { relPath: string; absPath: string; mtimeMs: number; size: number }[] = [];
+
+  if (options.gitMetadata?.trackedFiles) {
+    for (const p of options.gitMetadata.trackedFiles) {
+      allRepoPaths.add(p.split(path.sep).join('/'));
+    }
+  }
+
+  const walk = async (dirAbs: string): Promise<void> => {
+    let entries;
+    try {
+      entries = await readdir(dirAbs, { withFileTypes: true });
+    } catch (err) {
+      warnings.push({
+        kind: 'skipped_unreadable',
+        path: toPosixRelative(realProjectRoot, dirAbs) || '.',
+        detail: err instanceof Error ? err.message : String(err),
+      });
+      return;
+    }
+
+    entries.sort((a, b) => a.name.localeCompare(b.name));
+
+    for (const entry of entries) {
+      const entryAbs = path.join(dirAbs, entry.name);
+      const relPath = toPosixRelative(realProjectRoot, entryAbs);
+
+      if (DEFAULT_EXCLUDED_DIRS.has(entry.name)) {
+        continue;
+      }
+
+      if (isSecretFilename(entry.name)) {
+        warnings.push({
+          kind: 'skipped_secret',
+          path: relPath,
+          detail: 'Excluded secret/credential file pattern',
+        });
+        continue;
+      }
+
+      if (matchesAnyPattern(relPath, compiledIgnore)) {
+        warnings.push({
+          kind: 'skipped_ignore_pattern',
+          path: relPath,
+          detail: 'Matched user ignore pattern',
+        });
+        continue;
+      }
+
+      let ls;
+      try {
+        ls = await lstat(entryAbs);
+      } catch (err) {
+        warnings.push({
+          kind: 'skipped_unreadable',
+          path: relPath,
+          detail: err instanceof Error ? err.message : String(err),
+        });
+        continue;
+      }
+
+      let effectiveAbs = entryAbs;
+      let isDir = ls.isDirectory();
+      let isFile = ls.isFile();
+      const mtimeMs = ls.mtimeMs;
+      const size = ls.size;
+
+      if (ls.isSymbolicLink()) {
+        let targetReal: string;
+        try {
+          targetReal = await realpath(entryAbs);
+        } catch (err) {
+          warnings.push({
+            kind: 'skipped_symlink_broken',
+            path: relPath,
+            detail: err instanceof Error ? err.message : String(err),
+          });
+          continue;
+        }
+        if (!isPathInsideRoot(realProjectRoot, targetReal)) {
+          warnings.push({
+            kind: 'skipped_symlink_escape',
+            path: relPath,
+            detail: `Symlink target escapes project root: ${targetReal}`,
+          });
+          continue;
+        }
+        const resolvedRel = toPosixRelative(realProjectRoot, targetReal);
+        if (isSecretRelativePath(resolvedRel)) {
+          warnings.push({
+            kind: 'skipped_secret',
+            path: relPath,
+            detail: `Symlink resolves to excluded secret path: ${resolvedRel}`,
+          });
+          continue;
+        }
+        // Reject following symlinks even inside projectRoot to maintain strict no-follow confinement.
+        warnings.push({
+          kind: 'skipped_symlink_escape',
+          path: relPath,
+          detail: 'Symlink targets are not followed during migration scan',
+        });
+        continue;
+      }
+
+      if (isDir) {
+        if (visitedDirs.has(effectiveAbs)) {
+          warnings.push({
+            kind: 'skipped_symlink_cycle',
+            path: relPath,
+            detail: 'Skipped directory cycle',
+          });
+          continue;
+        }
+        visitedDirs.add(effectiveAbs);
+        await walk(effectiveAbs);
+        continue;
+      }
+
+      if (!isFile) continue;
+
+      const ext = path.extname(entry.name).toLowerCase();
+      if (BINARY_EXTENSIONS.has(ext)) {
+        warnings.push({
+          kind: 'skipped_binary',
+          path: relPath,
+          detail: `Skipped binary extension ${ext}`,
+        });
+        continue;
+      }
+
+      allRepoPaths.add(relPath);
+
+      if (ext === '.md' && size <= maxFileBytes) {
+        markdownCandidates.push({ relPath, absPath: effectiveAbs, mtimeMs, size });
+      }
+    }
+  };
+
+  await walk(realProjectRoot);
+
+  const files: InventoryFileEntry[] = [];
+  const bootContextFiles: BootContextFileEntry[] = [];
+  const blockMap = new Map<
+    string,
+    {
+      normalizedLength: number;
+      approxTokens: number;
+      preview: string;
+      locations: { path: string; startLine: number; endLine: number }[];
+    }
+  >();
+
+  let totalDocBytes = 0;
+  let totalDocTokens = 0;
+
+  for (const candidate of markdownCandidates) {
+    let rawBuf: Buffer;
+    try {
+      rawBuf = await readFileNoFollow(realProjectRoot, candidate.absPath);
+    } catch (err) {
+      warnings.push({
+        kind: 'skipped_unreadable',
+        path: candidate.relPath,
+        detail: err instanceof Error ? err.message : String(err),
+      });
+      continue;
+    }
+
+    const content = rawBuf.toString('utf8');
+    const sha256 = sha256Hex(rawBuf);
+    const bytes = rawBuf.byteLength;
+    const approxTokens = estimateTokens(content);
+    const parsed = parseMarkdownStructure(content);
+
+    const docDir = path.posix.dirname(candidate.relPath);
+    const resolvedRefs: MarkdownReference[] = [];
+    const brokenRepoReferences: string[] = [];
+    const liveRepoReferences: string[] = [];
+
+    for (const rl of parsed.rawLinks) {
+      // Resolve relative to doc dir for markdown_link, and try both doc dir and repo root for backtick_path
+      const joinedFromDoc = path.posix.normalize(
+        docDir === '.' ? rl.target : path.posix.join(docDir, rl.target),
+      );
+      const joinedFromRoot = path.posix.normalize(rl.target);
+
+      const escapedRoot =
+        rl.kind === 'markdown_link'
+          ? joinedFromDoc.startsWith('../') || joinedFromDoc === '..'
+          : joinedFromRoot.startsWith('../') || joinedFromRoot === '..';
+
+      let existsInRepo: boolean | null = null;
+      if (!escapedRoot) {
+        if (allRepoPaths.has(joinedFromDoc) || (rl.kind === 'backtick_path' && allRepoPaths.has(joinedFromRoot))) {
+          existsInRepo = true;
+          const liveTarget = allRepoPaths.has(joinedFromDoc) ? joinedFromDoc : joinedFromRoot;
+          if (!liveRepoReferences.includes(liveTarget)) liveRepoReferences.push(liveTarget);
+        } else {
+          // Only mark as broken when target looks like an explicit repo path (has slash or extension)
+          const targetExt = path.posix.extname(rl.target).toLowerCase();
+          if (rl.kind === 'markdown_link' || rl.target.includes('/') || CODE_EXTENSIONS.has(targetExt)) {
+            existsInRepo = false;
+            const brokenKey = rl.kind === 'markdown_link' ? joinedFromDoc : joinedFromRoot;
+            if (!brokenRepoReferences.includes(brokenKey)) brokenRepoReferences.push(brokenKey);
+          }
+        }
+      }
+
+      resolvedRefs.push({
+        kind: rl.kind,
+        raw: rl.raw,
+        targetPath: rl.kind === 'markdown_link' ? joinedFromDoc : joinedFromRoot,
+        anchor: rl.anchor,
+        line: rl.line,
+        existsInRepo,
+        escapedRoot,
+      });
+    }
+
+    for (const block of parsed.blocks) {
+      if (block.normalizedLength < minDuplicateChars) continue;
+      const existing = blockMap.get(block.hash);
+      if (existing) {
+        existing.locations.push({
+          path: candidate.relPath,
+          startLine: block.startLine,
+          endLine: block.endLine,
+        });
+      } else {
+        blockMap.set(block.hash, {
+          normalizedLength: block.normalizedLength,
+          approxTokens: block.approxTokens,
+          preview: block.preview,
+          locations: [{ path: candidate.relPath, startLine: block.startLine, endLine: block.endLine }],
+        });
+      }
+    }
+
+    const baseName = path.posix.basename(candidate.relPath);
+    const isBootContext =
+      BOOT_CONTEXT_FILENAMES.has(baseName) ||
+      /^\.(claude|agents)\/rules\/.*\.md$/i.test(candidate.relPath);
+
+    if (isBootContext) {
+      bootContextFiles.push({
+        path: candidate.relPath,
+        bytes,
+        approxTokens,
+        sha256,
+      });
+    }
+
+    totalDocBytes += bytes;
+    totalDocTokens += approxTokens;
+
+    files.push({
+      path: candidate.relPath,
+      category: classifyDocCategory(candidate.relPath),
+      bytes,
+      approxTokens,
+      sha256,
+      mtimeMs: candidate.mtimeMs,
+      headings: parsed.headings,
+      references: resolvedRefs,
+      completedSections: parsed.completedSections,
+      completedCheckboxCount: parsed.completedCheckboxCount,
+      criticalSections: parsed.criticalSections,
+      brokenRepoReferences,
+      liveRepoReferences,
+      isBootContext,
+    });
+  }
+
+  const duplicateBlocks: DuplicateBlock[] = [];
+  for (const [hash, value] of blockMap) {
+    if (value.locations.length >= 2) {
+      duplicateBlocks.push({
+        hash,
+        normalizedLength: value.normalizedLength,
+        approxTokens: value.approxTokens,
+        preview: value.preview,
+        locations: value.locations,
+      });
+    }
+  }
+  duplicateBlocks.sort((a, b) => b.approxTokens - a.approxTokens);
+
+  const bootContextTotalBytes = bootContextFiles.reduce((s, f) => s + f.bytes, 0);
+  const bootContextTotalTokens = bootContextFiles.reduce((s, f) => s + f.approxTokens, 0);
+
+  const baseInventory: ProjectInventory = {
+    projectRoot,
+    realProjectRoot,
+    scannedAt: new Date(nowMs).toISOString(),
+    files,
+    existingRepoPaths: Array.from(allRepoPaths).sort(),
+    bootContextFiles,
+    bootContextTotalBytes,
+    bootContextTotalTokens,
+    duplicateBlocks,
+    totalDocBytes,
+    totalDocTokens,
+    warnings,
+    ...(options.gitMetadata !== undefined ? { gitMetadata: options.gitMetadata } : {}),
+  };
+
+  return baseInventory;
+}
+
+function renderIndexMarkdown(
+  inventory: ProjectInventory,
+  allowedTargets: ReadonlySet<string>,
+): string {
+  const lines: string[] = [
+    '# Project Documentation Index',
+    '',
+    GENERATED_INDEX_MARKER,
+    `Generated: ${inventory.scannedAt}`,
+    '',
+    '| Path | Category | Approx Tokens | Headings |',
+    '|---|---|---:|---|',
+  ];
+  for (const f of inventory.files) {
+    const headingSummary = f.headings
+      .slice(0, 4)
+      .map((h) => h.text.replace(/\|/g, '\\|'))
+      .join('; ');
+    const label = allowedTargets.has(f.path) ? `[${f.path}](${f.path})` : `\`${f.path}\``;
+    lines.push(`| ${label} | ${f.category} | ${f.approxTokens} | ${headingSummary || '-'} |`);
+  }
+  lines.push('');
+  lines.push('## Boot-Context Overhead Summary');
+  lines.push(`- Auto-injected files: ${inventory.bootContextFiles.length}`);
+  lines.push(`- Total boot-context tokens (approx): ${inventory.bootContextTotalTokens}`);
+  lines.push('');
+  return lines.join('\n');
+}
+
+function renderStartupHandoffMarkdown(
+  inventory: ProjectInventory,
+  archivePaths: readonly string[],
+  conflicts: readonly ConflictOrAmbiguousItem[],
+  allowedTargets: ReadonlySet<string>,
+): string {
+  const criticalLines: string[] = [];
+  for (const f of inventory.files) {
+    if (!allowedTargets.has(f.path)) continue;
+    for (const heading of f.criticalSections) {
+      criticalLines.push(`- [${heading}](${f.path}#${slugifyHeading(heading)})`);
+    }
+  }
+
+  const validArchivePaths = archivePaths.filter((p) => allowedTargets.has(p));
+
+  const lines: string[] = [
+    '# Startup Handoff',
+    '',
+    GENERATED_HANDOFF_MARKER,
+    '<!-- usage-guard:static-prefix:start -->',
+    '## Stable Operating Rules',
+    '- Preserve all existing `AGENTS.md`, `CLAUDE.md`, `GEMINI.md`, prohibitions, decisions, and approvals.',
+    '- Never delete or archive documents solely based on file `mtime`.',
+    '<!-- usage-guard:static-prefix:end -->',
+    '',
+    '## Current Inventory Snapshot',
+    `- Documents scanned: ${inventory.files.length}`,
+    `- Total doc tokens (approx): ${inventory.totalDocTokens}`,
+    `- Boot-context tokens (approx): ${inventory.bootContextTotalTokens}`,
+    '',
+    '## Critical Sections & References',
+    ...(criticalLines.length > 0 ? criticalLines : ['- (none detected)']),
+    '',
+    '## Archived History References',
+    ...(validArchivePaths.length > 0
+      ? validArchivePaths.map((p) => `- [${p}](${p})`)
+      : ['- (none scheduled)']),
+    '',
+    '## Conflicts & Ambiguous Items Requiring Notice',
+    ...(conflicts.length > 0
+      ? conflicts.map((c) => `- [${c.kind}] ${c.message} (${c.paths.join(', ')})`)
+      : ['- (none)']),
+    '',
+  ];
+  return lines.join('\n');
+}
+
+function buildArchiveExtract(
+  file: InventoryFileEntry,
+  originalContent: string,
+  archiveTarget: string,
+): { archiveContent: string; compactedSource: string; savedTokens: number } | null {
+  if (file.completedSections.length === 0) return null;
+  const lines = originalContent.split(/\r?\n/);
+  const toArchiveLines = new Set<number>();
+  const archiveDir = path.posix.dirname(archiveTarget);
+  const relBackToSource = path.posix.relative(archiveDir, file.path);
+  const relToArchive = path.posix.relative(path.posix.dirname(file.path), archiveTarget);
+  const archiveBlocks: string[] = [
+    `# Archive: ${file.path}`,
+    '',
+    `Original source: [${file.path}](${relBackToSource})`,
+    '',
+  ];
+  const pointers: string[] = [];
+
+  for (const sec of file.completedSections) {
+    for (let ln = sec.startLine; ln <= sec.endLine; ln += 1) {
+      toArchiveLines.add(ln);
+    }
+    const secBody = lines.slice(sec.startLine - 1, sec.endLine).join('\n').trim();
+    archiveBlocks.push(secBody, '');
+    pointers.push(`- [${sec.heading}](${relToArchive}#${sec.slug})`);
+  }
+
+  const keptLines: string[] = [];
+  let insertedPointer = false;
+  for (let i = 0; i < lines.length; i += 1) {
+    const ln = i + 1;
+    if (toArchiveLines.has(ln)) {
+      if (!insertedPointer) {
+        keptLines.push('## Archived Completed Sections', ...pointers, '');
+        insertedPointer = true;
+      }
+      continue;
+    }
+    keptLines.push(lines[i]!);
+  }
+
+  const archiveContent = archiveBlocks.join('\n');
+  const compactedSource = keptLines.join('\n').replace(/\n{3,}/g, '\n\n');
+  const savedTokens = Math.max(0, estimateTokens(originalContent) - estimateTokens(compactedSource));
+  if (savedTokens <= 0) return null;
+  return { archiveContent, compactedSource, savedTokens };
+}
+
+/**
+ * Generates a read-only, deterministic dry-run migration plan from a scanned inventory.
+ * Never forces renaming existing `AGENTS.md`/`CLAUDE.md`/directory layouts.
+ * Zero AI calls unless an explicit `semanticClassifier` is provided.
+ */
+export async function buildMigrationDryRunPlan(
+  inventory: ProjectInventory,
+  options: BuildPlanOptions = {},
+): Promise<MigrationDryRunPlan> {
+  const nowMs = (options.now ?? Date.now)();
+  let indexPath = options.indexPath ?? 'docs/DOC_INDEX.md';
+  let handoffPath = options.handoffPath ?? 'docs/HANDOFF.md';
+  const archiveDir = options.archiveDir ?? 'docs/archive';
+  const minArchiveTokens = options.minArchiveTokens ?? 80;
+
+  const actions: MigrationAction[] = [];
+  const conflicts: ConflictOrAmbiguousItem[] = [];
+  const preservedExistingConventions: string[] = [];
+  const expectedHashes: Record<string, string> = {};
+  const expectedFiles: Record<string, ExpectedFilePrecondition> = {};
+  const archiveTargetPaths: string[] = [];
+
+  let estimatedTokenSavings = 0;
+  let aiCallsMade = 0;
+
+  for (const f of inventory.files) {
+    expectedHashes[f.path] = f.sha256;
+    expectedFiles[f.path] = { exists: true, sha256: f.sha256 };
+    if (f.category === 'instruction') {
+      preservedExistingConventions.push(`Preserved existing instruction file: ${f.path}`);
+    }
+  }
+
+  // Ownership check: never overwrite an existing unowned handoff or index file.
+  const checkOwnedTarget = async (
+    requestedPath: string,
+    marker: string,
+    fallbackPath: string,
+    label: string,
+  ): Promise<string> => {
+    const abs = assertSafeRelativeTarget(inventory.realProjectRoot, requestedPath);
+    try {
+      const existingBuf = await readFileNoFollow(inventory.realProjectRoot, abs);
+      const existingText = existingBuf.toString('utf8');
+      const existingSha = sha256Hex(existingBuf);
+      expectedHashes[requestedPath] = existingSha;
+      expectedFiles[requestedPath] = { exists: true, sha256: existingSha };
+      if (!existingText.includes(marker)) {
+        conflicts.push({
+          id: `unowned_${sha256Hex(requestedPath).slice(0, 8)}`,
+          kind: 'unowned_target_conflict',
+          paths: [requestedPath, fallbackPath],
+          message: `Existing ${label} at ${requestedPath} is not Usage Guard owned; preserving it untouched and routing generated output to ${fallbackPath}.`,
+          evidence: [`missing marker: ${marker}`],
+          resolvedBySemanticClassifier: false,
+        });
+        return fallbackPath;
+      }
+      return requestedPath;
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        return requestedPath;
+      }
+      // Symlink or unreadable target — flag conflict and route to fallback path safely.
+      conflicts.push({
+        id: `unowned_err_${sha256Hex(requestedPath).slice(0, 8)}`,
+        kind: 'unowned_target_conflict',
+        paths: [requestedPath, fallbackPath],
+        message: `Target ${requestedPath} could not be safely verified as Usage Guard owned; routing generated output to ${fallbackPath}.`,
+        evidence: [err instanceof Error ? err.message : String(err)],
+        resolvedBySemanticClassifier: false,
+      });
+      return fallbackPath;
+    }
+  };
+
+  indexPath = await checkOwnedTarget(indexPath, GENERATED_INDEX_MARKER, 'docs/USAGE_GUARD_DOC_INDEX.md', 'index');
+  handoffPath = await checkOwnedTarget(handoffPath, GENERATED_HANDOFF_MARKER, 'docs/USAGE_GUARD_HANDOFF.md', 'handoff');
+
+  // Record symlink warnings transparently
+  for (const w of inventory.warnings) {
+    if (w.kind === 'skipped_symlink_escape' || w.kind === 'skipped_symlink_broken') {
+      conflicts.push({
+        id: `symlink_${sha256Hex(w.path).slice(0, 8)}`,
+        kind: 'symlink_warning',
+        paths: [w.path],
+        message: `${w.kind}: ${w.path}`,
+        evidence: [w.detail],
+        resolvedBySemanticClassifier: false,
+      });
+    }
+  }
+
+  // Cross-check potentially stale docs by actual broken vs live repo references (NEVER mtime alone!)
+  for (const f of inventory.files) {
+    if (f.brokenRepoReferences.length > 0 && f.liveRepoReferences.length === 0) {
+      conflicts.push({
+        id: `stale_${sha256Hex(f.path).slice(0, 8)}`,
+        kind: 'potentially_stale_doc',
+        paths: [f.path],
+        message: `Document references missing repo paths (${f.brokenRepoReferences.length} broken, 0 live). Review before archiving.`,
+        evidence: f.brokenRepoReferences.map((p) => `missing: ${p}`),
+        resolvedBySemanticClassifier: false,
+      });
+    } else if (f.brokenRepoReferences.length > 0 && f.liveRepoReferences.length > 0) {
+      conflicts.push({
+        id: `mixed_refs_${sha256Hex(f.path).slice(0, 8)}`,
+        kind: 'potentially_stale_doc',
+        paths: [f.path],
+        message: `Document has mixed live (${f.liveRepoReferences.length}) and missing (${f.brokenRepoReferences.length}) path references.`,
+        evidence: [
+          ...f.brokenRepoReferences.map((p) => `missing: ${p}`),
+          ...f.liveRepoReferences.slice(0, 5).map((p) => `live: ${p}`),
+        ],
+        resolvedBySemanticClassifier: false,
+      });
+    }
+  }
+
+  // Archive completed sections from bloated status/plan/handoff docs (preserve originals via archive file + links)
+  for (const f of inventory.files) {
+    if (f.category === 'archive' || f.category === 'instruction') continue;
+    const completedTokens = f.completedSections.reduce((s, sec) => s + sec.approxTokens, 0);
+    if (f.completedSections.length === 0 || completedTokens < minArchiveTokens) continue;
+
+    const sourceAbs = assertSafeRelativeTarget(inventory.realProjectRoot, f.path);
+    const originalBuf = await readFileNoFollow(inventory.realProjectRoot, sourceAbs);
+    const originalContent = originalBuf.toString('utf8');
+    const archiveName = makeArchiveFileName(f.path);
+    const archiveTarget = path.posix.join(archiveDir, archiveName);
+
+    const extracted = buildArchiveExtract(f, originalContent, archiveTarget);
+    if (!extracted) continue;
+
+    archiveTargetPaths.push(archiveTarget);
+    estimatedTokenSavings += extracted.savedTokens;
+
+    actions.push({
+      id: `archive_${sha256Hex(f.path).slice(0, 8)}`,
+      kind: 'archive_completed',
+      sourcePaths: [f.path],
+      targetPath: archiveTarget,
+      reason: `Move ${f.completedSections.length} completed section(s) from ${f.path} into ${archiveTarget} while keeping links and critical sections intact.`,
+      estimatedTokenSavings: extracted.savedTokens,
+      reversible: true,
+      preservesOriginals: true,
+      referencesToPreserve: f.criticalSections.map((h) => `${f.path}#${slugifyHeading(h)}`),
+      plannedContent: extracted.archiveContent,
+    });
+  }
+
+  // Duplicate blocks: recommend deduplication while preserving originals & references
+  for (const dup of inventory.duplicateBlocks) {
+    const locPaths = Array.from(new Set(dup.locations.map((l) => l.path)));
+    const savings = dup.approxTokens * (dup.locations.length - 1);
+    estimatedTokenSavings += savings;
+
+    actions.push({
+      id: `dedup_${dup.hash.slice(0, 8)}`,
+      kind: 'deduplicate_reference',
+      sourcePaths: locPaths,
+      targetPath: locPaths[0]!,
+      reason: `Exact duplicate block (${dup.locations.length} occurrences, ~${dup.approxTokens} tokens each) can reference a single canonical section.`,
+      estimatedTokenSavings: savings,
+      reversible: true,
+      preservesOriginals: true,
+      referencesToPreserve: dup.locations.map((l) => `${l.path}:${l.startLine}-${l.endLine}`),
+    });
+
+    if (options.semanticClassifier && locPaths.length >= 2) {
+      aiCallsMade += 1;
+      const verdict = await options.semanticClassifier.classifyConflict({
+        id: `dup_${dup.hash.slice(0, 8)}`,
+        paths: locPaths,
+        reason: 'Exact duplicate block detected across multiple documents',
+        snippets: [dup.preview],
+      });
+      conflicts.push({
+        id: `semantic_dup_${dup.hash.slice(0, 8)}`,
+        kind: 'semantic_conflict',
+        paths: locPaths,
+        message: `Semantic classifier (${options.semanticClassifier.name}) reviewed duplicate block: ${verdict.decision}`,
+        evidence: [verdict.rationale],
+        resolvedBySemanticClassifier: true,
+        classifierVerdict: `${verdict.decision}: ${verdict.rationale}`,
+      });
+    } else if (locPaths.length >= 2) {
+      conflicts.push({
+        id: `dup_notice_${dup.hash.slice(0, 8)}`,
+        kind: 'duplicate_divergence',
+        paths: locPaths,
+        message: `Duplicate block found across ${locPaths.length} files; originals preserved until user confirms canonical source.`,
+        evidence: dup.locations.map((l) => `${l.path}:${l.startLine}-${l.endLine}`),
+        resolvedBySemanticClassifier: false,
+      });
+    }
+  }
+
+  const allowedTargets = new Set<string>([
+    ...inventory.existingRepoPaths,
+    ...inventory.files.map((f) => f.path),
+    ...archiveTargetPaths,
+    indexPath,
+    handoffPath,
+  ]);
+
+  // Generate concise local doc index
+  actions.push({
+    id: 'generate_index',
+    kind: 'generate_index',
+    sourcePaths: inventory.files.map((f) => f.path),
+    targetPath: indexPath,
+    reason: 'Generate concise local documentation search index (path, category, tokens, headings).',
+    estimatedTokenSavings: 0,
+    reversible: true,
+    preservesOriginals: true,
+    referencesToPreserve: inventory.files.map((f) => f.path),
+    plannedContent: renderIndexMarkdown(inventory, allowedTargets),
+  });
+
+  // Generate concise startup handoff
+  actions.push({
+    id: 'generate_handoff',
+    kind: 'generate_handoff',
+    sourcePaths: inventory.files.map((f) => f.path),
+    targetPath: handoffPath,
+    reason: 'Generate concise startup handoff with stable static prefix and links to critical sections.',
+    estimatedTokenSavings: 0,
+    reversible: true,
+    preservesOriginals: true,
+    referencesToPreserve: inventory.files.flatMap((f) =>
+      f.criticalSections.map((h) => `${f.path}#${slugifyHeading(h)}`),
+    ),
+    plannedContent: renderStartupHandoffMarkdown(inventory, archiveTargetPaths, conflicts, allowedTargets),
+  });
+
+  // Record explicit presence + SHA-256 preconditions for ALL target paths (including absent files!)
+  for (const targetRel of [indexPath, handoffPath, ...archiveTargetPaths]) {
+    if (expectedFiles[targetRel] !== undefined) continue;
+    const abs = assertSafeRelativeTarget(inventory.realProjectRoot, targetRel);
+    try {
+      const buf = await readFileNoFollow(inventory.realProjectRoot, abs);
+      const sha = sha256Hex(buf);
+      expectedHashes[targetRel] = sha;
+      expectedFiles[targetRel] = { exists: true, sha256: sha };
+    } catch (err) {
+      if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+        expectedFiles[targetRel] = { exists: false, sha256: null };
+      } else {
+        throw err;
+      }
+    }
+  }
+
+  return {
+    planId: `migplan_${randomUUID().slice(0, 12)}`,
+    projectRoot: inventory.projectRoot,
+    realProjectRoot: inventory.realProjectRoot,
+    generatedAt: new Date(nowMs).toISOString(),
+    inventory,
+    actions,
+    estimatedTokenSavings,
+    irreversibleOperations: [],
+    conflictsOrAmbiguous: conflicts,
+    preservedExistingConventions,
+    usedSemanticClassifier: Boolean(options.semanticClassifier),
+    aiCallsMade,
+    expectedHashes,
+    expectedFiles,
+  };
+}
+
+function assertSafeRelativeTarget(realProjectRoot: string, relTarget: string): string {
+  if (path.isAbsolute(relTarget)) {
+    throw new Error(`Refusing absolute target path: ${relTarget}`);
+  }
+  const normalized = path.posix.normalize(relTarget.split(path.sep).join('/'));
+  if (normalized.startsWith('../') || normalized === '..' || normalized === '.') {
+    throw new Error(`Refusing target path outside project root: ${relTarget}`);
+  }
+  if (isSecretRelativePath(normalized)) {
+    throw new Error(`Refusing to write secret file path: ${relTarget}`);
+  }
+  const abs = path.resolve(realProjectRoot, normalized);
+  if (!isPathInsideRoot(realProjectRoot, abs)) {
+    throw new Error(`Resolved target escapes project root: ${relTarget}`);
+  }
+  return abs;
+}
+
+function buildExpectedPreconditions(
+  plan: MigrationDryRunPlan,
+): Map<string, ExpectedFilePrecondition> {
+  const map = new Map<string, ExpectedFilePrecondition>();
+  if (plan.expectedFiles) {
+    for (const [k, v] of Object.entries(plan.expectedFiles)) {
+      map.set(k, v);
+    }
+  }
+  for (const [k, sha] of Object.entries(plan.expectedHashes)) {
+    if (!map.has(k)) {
+      map.set(k, { exists: true, sha256: sha });
+    }
+  }
+  return map;
+}
+
+async function verifyPreconditionNoFollow(
+  realProjectRoot: string,
+  relPath: string,
+  expected: ExpectedFilePrecondition,
+): Promise<{ readonly ok: true } | { readonly ok: false; readonly kind: 'security' | 'conflict'; readonly message: string }> {
+  let abs: string;
+  try {
+    abs = assertSafeRelativeTarget(realProjectRoot, relPath);
+  } catch (err) {
+    return {
+      ok: false,
+      kind: 'security',
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+  try {
+    await assertNoSymlinkInChain(realProjectRoot, abs, { allowMissingLeaf: true });
+  } catch (err) {
+    return {
+      ok: false,
+      kind: 'security',
+      message: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  try {
+    const buf = await readFileNoFollow(realProjectRoot, abs);
+    const currentSha = sha256Hex(buf);
+    if (!expected.exists) {
+      return {
+        ok: false,
+        kind: 'conflict',
+        message: `${relPath} (expected absent, newly created file found ${currentSha.slice(0, 10)})`,
+      };
+    }
+    if (expected.sha256 !== null && currentSha !== expected.sha256) {
+      return {
+        ok: false,
+        kind: 'conflict',
+        message: `${relPath} (expected ${expected.sha256.slice(0, 10)}, found ${currentSha.slice(0, 10)})`,
+      };
+    }
+    return { ok: true };
+  } catch (err) {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      if (expected.exists) {
+        return {
+          ok: false,
+          kind: 'conflict',
+          message: `${relPath} (expected existing file, now missing)`,
+        };
+      }
+      return { ok: true };
+    }
+    const msg = err instanceof Error ? err.message : String(err);
+    if (msg.includes('Symlink') || msg.includes('escapes') || msg.includes('non-regular')) {
+      return { ok: false, kind: 'security', message: `${relPath}: ${msg}` };
+    }
+    return { ok: false, kind: 'conflict', message: `${relPath} (unreadable: ${msg})` };
+  }
+}
+
+async function resolveAndValidateBackupRoot(
+  realProjectRoot: string,
+  backupRootOpt?: string,
+): Promise<string> {
+  if (!backupRootOpt) {
+    const defaultBackup = path.join(realProjectRoot, '.usage-guard', 'backups');
+    await ensureRealDirNoFollow(realProjectRoot, defaultBackup);
+    return await realpath(defaultBackup);
+  }
+  const abs = path.resolve(backupRootOpt);
+  const lsRoot = await lstat(abs).catch((err) => {
+    if ((err as NodeJS.ErrnoException).code === 'ENOENT') return null;
+    throw err;
+  });
+  if (lsRoot === null) {
+    await mkdir(abs, { recursive: true });
+  } else if (lsRoot.isSymbolicLink() || !lsRoot.isDirectory()) {
+    throw new Error(`Backup root must be a real directory (not a symlink): ${abs}`);
+  }
+  return await realpath(abs);
+}
+
+/**
+ * Applies a dry-run migration plan atomically and reversibly.
+ * - Serialized per canonical `realProjectRoot`.
+ * - Fails closed unless `options.approved === true`.
+ * - Rejects symlinks anywhere in parent or target chains with `O_NOFOLLOW`.
+ * - Verifies presence + SHA-256 preconditions (`expectedFiles` & `expectedHashes`) before staging
+ *   AND immediately before each individual file swap.
+ * - Persists backup manifest durably with `status: 'in_progress'` BEFORE swapping the first file
+ *   and invokes `onManifestCreated(manifestPath)` before any mutation.
+ */
+export async function applyMigrationPlan(
+  plan: MigrationDryRunPlan,
+  options: ApplyMigrationOptions,
+): Promise<ApplyMigrationResult> {
+  if (options.approved !== true) {
+    return {
+      ok: false,
+      status: 'rejected_unapproved',
+      migrationId: null,
+      backupManifestPath: null,
+      modifiedPaths: [],
+      createdPaths: [],
+      conflicts: [],
+      error: 'Migration rejected: explicit opt-in approval (approved: true) is required.',
+    };
+  }
+
+  let realProjectRoot: string;
+  try {
+    realProjectRoot = await realpath(plan.projectRoot);
+  } catch (err) {
+    return {
+      ok: false,
+      status: 'aborted_security',
+      migrationId: null,
+      backupManifestPath: null,
+      modifiedPaths: [],
+      createdPaths: [],
+      conflicts: [],
+      error: err instanceof Error ? err.message : String(err),
+    };
+  }
+
+  return withProjectMutex(realProjectRoot, async () => {
+    const nowMs = (options.now ?? Date.now)();
+    const migrationId = `mig_${nowMs}_${randomUUID().slice(0, 8)}`;
+
+    // Determine exact file writes from planned actions
+    const plannedWrites = new Map<string, string>();
+    for (const action of plan.actions) {
+      if (action.plannedContent !== undefined) {
+        plannedWrites.set(action.targetPath, action.plannedContent);
+      }
+    }
+
+    // 1. Validate all target paths & strict no-follow symlink safety
+    const validatedTargets = new Map<string, string>();
+    for (const relTarget of plannedWrites.keys()) {
+      try {
+        const abs = assertSafeRelativeTarget(realProjectRoot, relTarget);
+        await assertNoSymlinkInChain(realProjectRoot, abs, { allowMissingLeaf: true });
+        validatedTargets.set(relTarget, abs);
+      } catch (err) {
+        return {
+          ok: false,
+          status: 'aborted_security',
+          migrationId: null,
+          backupManifestPath: null,
+          modifiedPaths: [],
+          createdPaths: [],
+          conflicts: [],
+          error: err instanceof Error ? err.message : String(err),
+        };
+      }
+    }
+
+    // 2. Re-check presence & SHA-256 preconditions for ALL expected files (incl. absent targets)
+    const preconditions = buildExpectedPreconditions(plan);
+    const conflicts: string[] = [];
+    for (const [relPath, expected] of preconditions) {
+      const check = await verifyPreconditionNoFollow(realProjectRoot, relPath, expected);
+      if (!check.ok) {
+        if (check.kind === 'security') {
+          return {
+            ok: false,
+            status: 'aborted_security',
+            migrationId: null,
+            backupManifestPath: null,
+            modifiedPaths: [],
+            createdPaths: [],
+            conflicts: [],
+            error: check.message,
+          };
+        }
+        conflicts.push(check.message);
+      }
+    }
+
+    if (conflicts.length > 0) {
+      return {
+        ok: false,
+        status: 'aborted_conflict',
+        migrationId: null,
+        backupManifestPath: null,
+        modifiedPaths: [],
+        createdPaths: [],
+        conflicts,
+        error: `Concurrent edit conflict detected on ${conflicts.length} file(s); aborted without overwriting.`,
+      };
+    }
+
+    // 3. Validate backup root, create staging & originals directories with no-follow checks
+    let realBackupRoot: string;
+    try {
+      realBackupRoot = await resolveAndValidateBackupRoot(realProjectRoot, options.backupRoot);
+    } catch (err) {
+      return {
+        ok: false,
+        status: 'aborted_security',
+        migrationId: null,
+        backupManifestPath: null,
+        modifiedPaths: [],
+        createdPaths: [],
+        conflicts: [],
+        error: err instanceof Error ? err.message : String(err),
+      };
+    }
+
+    const backupDir = path.join(realBackupRoot, migrationId);
+    const stagingDir = path.join(backupDir, 'staging');
+    const originalsDir = path.join(backupDir, 'originals');
+    await ensureRealDirNoFollow(realBackupRoot, stagingDir);
+    await ensureRealDirNoFollow(realBackupRoot, originalsDir);
+
+    const backupRecords: BackupFileRecord[] = [];
+    const modifiedPaths: string[] = [];
+    const createdPaths: string[] = [];
+    const stagedFiles = new Map<string, { buf: Buffer; sha: string }>();
+
+    for (const [relTarget, content] of plannedWrites) {
+      const targetAbs = validatedTargets.get(relTarget)!;
+      const safeName = `${sha256Hex(relTarget).slice(0, 12)}__${path.posix.basename(relTarget)}`;
+      const stagedAbs = path.join(stagingDir, safeName);
+      const newBuf = Buffer.from(content, 'utf8');
+      const newSha = sha256Hex(newBuf);
+      await writeFileAtomicNoFollow(realBackupRoot, stagedAbs, newBuf, migrationId);
+      stagedFiles.set(relTarget, { buf: newBuf, sha: newSha });
+
+      let existed = false;
+      let originalSha256: string | null = null;
+      let backupFile: string | null = null;
+
+      try {
+        const origBuf = await readFileNoFollow(realProjectRoot, targetAbs);
+        existed = true;
+        originalSha256 = sha256Hex(origBuf);
+        const origBackupAbs = path.join(originalsDir, safeName);
+        await writeFileAtomicNoFollow(realBackupRoot, origBackupAbs, origBuf, migrationId);
+        backupFile = origBackupAbs;
+        modifiedPaths.push(relTarget);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          return {
+            ok: false,
+            status: 'aborted_security',
+            migrationId: null,
+            backupManifestPath: null,
+            modifiedPaths: [],
+            createdPaths: [],
+            conflicts: [],
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+        createdPaths.push(relTarget);
+      }
+
+      backupRecords.push({
+        path: relTarget,
+        existed,
+        originalSha256,
+        backupFile,
+        newSha256: newSha,
+      });
+    }
+
+    // 4. Write durable backup manifest with status='in_progress' BEFORE swapping the first file
+    const backupManifestPath = path.join(backupDir, 'manifest.json');
+    const inProgressManifest: MigrationBackupManifest = {
+      manifestVersion: 1,
+      status: 'in_progress',
+      migrationId,
+      planId: plan.planId,
+      projectRoot: plan.projectRoot,
+      realProjectRoot,
+      backupRoot: realBackupRoot,
+      appliedAt: new Date(nowMs).toISOString(),
+      backupDir,
+      files: backupRecords,
+      createdPaths,
+      modifiedPaths,
+    };
+    await writeFileAtomicNoFollow(
+      realBackupRoot,
+      backupManifestPath,
+      Buffer.from(JSON.stringify(inProgressManifest, null, 2), 'utf8'),
+      migrationId,
+    );
+
+    if (options.onManifestCreated) {
+      await options.onManifestCreated(backupManifestPath);
+    }
+
+    // 5. Swap staged files into place atomically, re-verifying precondition immediately before EACH swap
+    const swappedModified: string[] = [];
+    const swappedCreated: string[] = [];
+    for (const rec of backupRecords) {
+      const targetAbs = validatedTargets.get(rec.path)!;
+      const expected = preconditions.get(rec.path) ?? {
+        exists: rec.existed,
+        sha256: rec.originalSha256,
+      };
+      const preSwap = await verifyPreconditionNoFollow(realProjectRoot, rec.path, expected);
+      if (!preSwap.ok) {
+        const abortedManifest: MigrationBackupManifest = {
+          ...inProgressManifest,
+          status: 'aborted',
+        };
+        await writeFileAtomicNoFollow(
+          realBackupRoot,
+          backupManifestPath,
+          Buffer.from(JSON.stringify(abortedManifest, null, 2), 'utf8'),
+          migrationId,
+        );
+        return {
+          ok: false,
+          status: preSwap.kind === 'security' ? 'aborted_security' : 'aborted_conflict',
+          migrationId,
+          backupManifestPath,
+          modifiedPaths: swappedModified,
+          createdPaths: swappedCreated,
+          conflicts: preSwap.kind === 'conflict' ? [preSwap.message] : [],
+          error: `Pre-swap verification failed for ${rec.path}: ${preSwap.message}`,
+        };
+      }
+
+      const staged = stagedFiles.get(rec.path)!;
+      try {
+        await writeFileAtomicNoFollow(realProjectRoot, targetAbs, staged.buf, migrationId);
+      } catch (err) {
+        const abortedManifest: MigrationBackupManifest = {
+          ...inProgressManifest,
+          status: 'aborted',
+        };
+        await writeFileAtomicNoFollow(
+          realBackupRoot,
+          backupManifestPath,
+          Buffer.from(JSON.stringify(abortedManifest, null, 2), 'utf8'),
+          migrationId,
+        );
+        return {
+          ok: false,
+          status: 'aborted_security',
+          migrationId,
+          backupManifestPath,
+          modifiedPaths: swappedModified,
+          createdPaths: swappedCreated,
+          conflicts: [],
+          error: `Swap failed for ${rec.path}: ${err instanceof Error ? err.message : String(err)}`,
+        };
+      }
+
+      if (rec.existed) swappedModified.push(rec.path);
+      else swappedCreated.push(rec.path);
+    }
+
+    // 6. Mark manifest applied durably after all swaps succeed
+    const appliedManifest: MigrationBackupManifest = {
+      ...inProgressManifest,
+      status: 'applied',
+    };
+    await writeFileAtomicNoFollow(
+      realBackupRoot,
+      backupManifestPath,
+      Buffer.from(JSON.stringify(appliedManifest, null, 2), 'utf8'),
+      migrationId,
+    );
+
+    // Clean staging folder after successful swap (originals & manifest remain for rollback)
+    await rm(stagingDir, { recursive: true, force: true });
+
+    return {
+      ok: true,
+      status: 'applied',
+      migrationId,
+      backupManifestPath,
+      modifiedPaths: swappedModified,
+      createdPaths: swappedCreated,
+      conflicts: [],
+      error: null,
+    };
+  });
+}
+
+/**
+ * Restores all modified files byte-for-byte and removes newly created migration files.
+ * - Serialized per canonical `realProjectRoot`.
+ * - Strictly confines `backupManifestPath` and EVERY backup blob inside `realBackupRoot` (no symlinks).
+ * - Rejects symlinks anywhere in target parent or leaf chains with `O_NOFOLLOW`.
+ * - Verifies current target SHA-256 strictly matches `rec.newSha256` before restoring/unlinking
+ *   so post-migration user edits are NEVER clobbered (`post_migration_edit_conflict`).
+ */
+export async function rollbackMigration(
+  backupManifestPath: string,
+  options: {
+    readonly expectedProjectRoot?: string;
+    readonly backupRoot?: string;
+  } = {},
+): Promise<RollbackMigrationResult> {
+  const absManifest = path.resolve(backupManifestPath);
+  const candidateBackupRoot = options.backupRoot
+    ? path.resolve(options.backupRoot)
+    : options.expectedProjectRoot
+      ? path.join(path.resolve(options.expectedProjectRoot), '.usage-guard', 'backups')
+      : path.dirname(path.dirname(absManifest));
+
+  let realBackupRoot: string;
+  try {
+    const ls = await lstat(candidateBackupRoot);
+    if (ls.isSymbolicLink() || !ls.isDirectory()) {
+      return {
+        ok: false,
+        restoredPaths: [],
+        removedPaths: [],
+        verifiedHashes: 0,
+        errors: [`Backup root is not a real directory: ${candidateBackupRoot}`],
+      };
+    }
+    realBackupRoot = await realpath(candidateBackupRoot);
+  } catch (err) {
+    return {
+      ok: false,
+      restoredPaths: [],
+      removedPaths: [],
+      verifiedHashes: 0,
+      errors: [`Invalid backup root: ${err instanceof Error ? err.message : String(err)}`],
+    };
+  }
+
+  let rawManifestBuf: Buffer;
+  try {
+    rawManifestBuf = await readFileNoFollow(realBackupRoot, absManifest);
+  } catch (err) {
+    return {
+      ok: false,
+      restoredPaths: [],
+      removedPaths: [],
+      verifiedHashes: 0,
+      errors: [`Rejected backup manifest path: ${err instanceof Error ? err.message : String(err)}`],
+    };
+  }
+
+  let manifest: MigrationBackupManifest;
+  try {
+    manifest = JSON.parse(rawManifestBuf.toString('utf8')) as MigrationBackupManifest;
+  } catch (err) {
+    return {
+      ok: false,
+      restoredPaths: [],
+      removedPaths: [],
+      verifiedHashes: 0,
+      errors: [`Invalid backup manifest JSON: ${err instanceof Error ? err.message : String(err)}`],
+    };
+  }
+
+  if (manifest.manifestVersion !== 1 || !Array.isArray(manifest.files)) {
+    return {
+      ok: false,
+      restoredPaths: [],
+      removedPaths: [],
+      verifiedHashes: 0,
+      errors: [`Unsupported backup manifest version: ${String((manifest as { manifestVersion?: unknown }).manifestVersion)}`],
+    };
+  }
+
+  let realRoot: string;
+  try {
+    realRoot = await realpath(options.expectedProjectRoot ?? manifest.realProjectRoot);
+  } catch (err) {
+    return {
+      ok: false,
+      restoredPaths: [],
+      removedPaths: [],
+      verifiedHashes: 0,
+      errors: [`Project root unavailable: ${err instanceof Error ? err.message : String(err)}`],
+    };
+  }
+
+  if (realRoot !== manifest.realProjectRoot) {
+    return {
+      ok: false,
+      restoredPaths: [],
+      removedPaths: [],
+      verifiedHashes: 0,
+      errors: [`Project root mismatch: expected ${realRoot}, manifest has ${manifest.realProjectRoot}`],
+    };
+  }
+
+  // If manifest also specifies projectRoot, verify its canonical realpath matches too.
+  if (typeof manifest.projectRoot === 'string' && manifest.projectRoot.trim()) {
+    try {
+      const manifestProjReal = await realpath(manifest.projectRoot);
+      if (manifestProjReal !== realRoot) {
+        return {
+          ok: false,
+          restoredPaths: [],
+          removedPaths: [],
+          verifiedHashes: 0,
+          errors: [`Manifest projectRoot realpath mismatch: ${manifestProjReal} !== ${realRoot}`],
+        };
+      }
+    } catch {
+      return {
+        ok: false,
+        restoredPaths: [],
+        removedPaths: [],
+        verifiedHashes: 0,
+        errors: [`Manifest projectRoot could not be resolved: ${manifest.projectRoot}`],
+      };
+    }
+  }
+
+  // Ensure manifest directory strictly resides within realBackupRoot.
+  const manifestDir = path.dirname(absManifest);
+  if (!isPathInsideRoot(realBackupRoot, manifestDir)) {
+    return {
+      ok: false,
+      restoredPaths: [],
+      removedPaths: [],
+      verifiedHashes: 0,
+      errors: [`Backup manifest directory escapes backup root: ${manifestDir}`],
+    };
+  }
+
+  return withProjectMutex(realRoot, async () => {
+    const restoredPaths: string[] = [];
+    const removedPaths: string[] = [];
+    const errors: string[] = [];
+    let verifiedHashes = 0;
+
+    for (const rec of manifest.files) {
+      let targetAbs: string;
+      try {
+        targetAbs = assertSafeRelativeTarget(realRoot, rec.path);
+        await assertNoSymlinkInChain(realRoot, targetAbs, { allowMissingLeaf: true });
+      } catch (err) {
+        errors.push(`Security error for ${rec.path}: ${err instanceof Error ? err.message : String(err)}`);
+        continue;
+      }
+
+      // Verify current file on disk has NOT been edited post-migration before modifying or removing!
+      let currentSha: string | null = null;
+      try {
+        const currentBuf = await readFileNoFollow(realRoot, targetAbs);
+        currentSha = sha256Hex(currentBuf);
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+          currentSha = null;
+        } else {
+          errors.push(`Security error reading ${rec.path}: ${err instanceof Error ? err.message : String(err)}`);
+          continue;
+        }
+      }
+
+      if (rec.existed) {
+        if (currentSha === null) {
+          errors.push(`post_migration_edit_conflict: ${rec.path} was deleted after migration`);
+          continue;
+        }
+        if (currentSha !== rec.newSha256) {
+          errors.push(
+            `post_migration_edit_conflict: ${rec.path} changed after migration (expected ${rec.newSha256.slice(0, 10)}, found ${currentSha.slice(0, 10)})`,
+          );
+          continue;
+        }
+        if (!rec.backupFile || !rec.originalSha256) {
+          errors.push(`Missing backup metadata for modified file ${rec.path}`);
+          continue;
+        }
+        const backupAbs = path.resolve(rec.backupFile);
+        if (!isPathInsideRoot(manifestDir, backupAbs) || !isPathInsideRoot(realBackupRoot, backupAbs)) {
+          errors.push(`Backup blob path escapes backup directory for ${rec.path}: ${rec.backupFile}`);
+          continue;
+        }
+        try {
+          const origBuf = await readFileNoFollow(realBackupRoot, backupAbs);
+          const origSha = sha256Hex(origBuf);
+          if (origSha !== rec.originalSha256) {
+            errors.push(`Backup integrity mismatch for ${rec.path}: expected ${rec.originalSha256}, got ${origSha}`);
+            continue;
+          }
+          await writeFileAtomicNoFollow(realRoot, targetAbs, origBuf, `rb_${manifest.migrationId}`);
+          const restoredSha = sha256Hex(await readFileNoFollow(realRoot, targetAbs));
+          if (restoredSha !== rec.originalSha256) {
+            errors.push(`Restored file hash mismatch for ${rec.path}`);
+            continue;
+          }
+          verifiedHashes += 1;
+          restoredPaths.push(rec.path);
+        } catch (err) {
+          errors.push(`Failed to restore ${rec.path}: ${err instanceof Error ? err.message : String(err)}`);
+        }
+      } else {
+        if (currentSha === null) {
+          continue;
+        }
+        if (currentSha !== rec.newSha256) {
+          errors.push(
+            `post_migration_edit_conflict: ${rec.path} changed after migration (expected ${rec.newSha256.slice(0, 10)}, found ${currentSha.slice(0, 10)})`,
+          );
+          continue;
+        }
+        try {
+          await unlinkNoFollow(realRoot, targetAbs);
+          removedPaths.push(rec.path);
+        } catch (err) {
+          if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+            errors.push(`Failed to remove created file ${rec.path}: ${err instanceof Error ? err.message : String(err)}`);
+          }
+        }
+      }
+    }
+
+    return {
+      ok: errors.length === 0,
+      restoredPaths,
+      removedPaths,
+      verifiedHashes,
+      errors,
+    };
+  });
+}

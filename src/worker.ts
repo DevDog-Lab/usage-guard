@@ -11,8 +11,19 @@
  * - 11-state EN/JA StatusBarPresenter
  */
 import { execFile, spawn } from 'node:child_process';
+import { existsSync, readdirSync, realpathSync } from 'node:fs';
+import { homedir } from 'node:os';
+import { basename, join, relative, resolve, isAbsolute } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { promisify } from 'node:util';
+import {
+  listAntigravitySessionContexts,
+  readClaudeSessionContext,
+  readCodexSessionContext,
+  type ClaudeSessionAccumulator,
+  type CodexSessionAccumulator,
+  type IncrementalJsonlCursor,
+} from './adapters/context/telemetry.ts';
 import { HookGuard } from './adapters/execution/hook-guard.ts';
 import {
   checkLegacySkillConflict,
@@ -21,6 +32,8 @@ import {
 import {
   OrcaOrchestrationCliBridge,
   type AgentSessionMetadata,
+  type OrchestrationGateRecord,
+  type OrchestrationTaskRecord,
 } from './adapters/execution/orchestration-cli.ts';
 import {
   canStopOrchestrationWorker,
@@ -40,7 +53,18 @@ import {
 } from './adapters/usage/runners.ts';
 import { AGENT_CAPABILITY_MATRIX } from './adapters/usage/types.ts';
 import { AuditLogger, redactSensitiveText } from './core/audit.ts';
+import type { ContextObservation, ObservationConfidence } from './core/context-types.ts';
 import { evaluateFreshness } from './core/freshness.ts';
+import {
+  evaluateSharedSafetyGate,
+  GenerationRotationEngine,
+  makeCoordinatorBindingKey,
+  type CoordinatorGenerationBinding,
+  type GenerationRotationRecord,
+  type ProjectContextGuardMode,
+  type SharedSafetyGateInput,
+  type StrictListResult,
+} from './core/generation-rotation.ts';
 import {
   createDefaultHealthMonitorState,
   evaluatePostResetHealthChecks,
@@ -51,6 +75,15 @@ import {
 import { createUnknownIdentity, resolveLaunchIdentity } from './core/identity.ts';
 import { pruneExpiredOverrides } from './core/overrides.ts';
 import { evaluateTargetPolicy } from './core/policy.ts';
+import {
+  applyMigrationPlan,
+  buildMigrationDryRunPlan,
+  isSecretFilename,
+  rollbackMigration,
+  scanProjectInventory,
+  sha256Hex,
+  type MigrationDryRunPlan,
+} from './core/project-migration.ts';
 import { evaluateQuotaLatch } from './core/quota-latch.ts';
 import { findNextScheduleTransition, validateScheduleRule } from './core/schedule.ts';
 import {
@@ -62,8 +95,11 @@ import {
 import {
   createDefaultPersistedState,
   PersistentGuardStore,
+  type ContextGuardConfig,
   type PersistedGuardState,
+  type PersistedProjectMigrationRecord,
   type PersistedUserConfig,
+  type ProjectContextGuardOverride,
 } from './core/store.ts';
 import {
   buildStopCoordinatorHandoff,
@@ -85,11 +121,13 @@ import type {
 } from './core/types.ts';
 import { resolveLocale } from './i18n/index.ts';
 import type {
+  ContextGuardDashboardSummary,
   DashboardSnapshot,
   GuardHealthSummary,
   PanelCoordinatorView,
   PanelStandaloneChatView,
   PanelWorkerView,
+  ProjectMigrationSummaryView,
   UsageWithFreshness,
 } from './protocol.ts';
 import {
@@ -266,6 +304,1239 @@ function formatShortTime(epochMs: number | null, timezone: string): string | nul
   }
 }
 
+// ============================================================================
+// Context Guard Helpers (AC-D Efficacy, Safety Reconciliation, Workspace Checks)
+// ============================================================================
+
+const DEFAULT_CONTEXT_GUARD_CONFIG: ContextGuardConfig = {
+  defaultMode: 'observe_only',
+  softHandoffTokenBudget: 8_000,
+  projectOverrides: {},
+};
+
+const ACTIVE_ROTATION_PHASES: ReadonlySet<GenerationRotationRecord['phase']> = new Set([
+  'requested',
+  'draining',
+  'checkpoint_verified',
+  'candidate_prepared',
+  'old_fenced',
+  'new_active',
+  'cleanup_pending',
+]);
+
+const MAX_JSONL_FILES_PER_TICK = 10;
+
+export function extractWorkspacePathFromWorktreeId(worktreeId: string | null): string | null {
+  if (!worktreeId || !worktreeId.trim()) return null;
+  const idx = worktreeId.indexOf('::');
+  const rawPath = idx >= 0 ? worktreeId.slice(idx + 2).trim() : worktreeId.trim();
+  if (!rawPath || !isAbsolute(rawPath)) return null;
+  return rawPath;
+}
+
+export function validateAllowedProjectRoot(
+  projectRoot: string,
+  allowedRoots: readonly string[],
+): { readonly ok: boolean; readonly realPath: string | null; readonly reason: string | null } {
+  const trimmed = projectRoot.trim();
+  if (!trimmed) {
+    return { ok: false, realPath: null, reason: 'project_root_required' };
+  }
+  if (!isAbsolute(trimmed)) {
+    return { ok: false, realPath: null, reason: 'project_root_must_be_absolute' };
+  }
+  if (isSecretFilename(basename(trimmed))) {
+    return { ok: false, realPath: null, reason: 'project_root_secret_rejected' };
+  }
+  let realCandidate: string;
+  try {
+    realCandidate = realpathSync(resolve(trimmed));
+  } catch {
+    return { ok: false, realPath: null, reason: 'project_root_not_found' };
+  }
+  const normalizedAllowed: string[] = [];
+  for (const root of allowedRoots) {
+    try {
+      normalizedAllowed.push(realpathSync(resolve(root)));
+    } catch {
+      // Ignore stale/non-existent workspace paths
+    }
+  }
+  const matched = normalizedAllowed.some((allowed) => {
+    const rel = relative(allowed, realCandidate);
+    return rel === '' || (!rel.startsWith('..') && !isAbsolute(rel));
+  });
+  if (!matched) {
+    return {
+      ok: false,
+      realPath: null,
+      reason: 'project_root_outside_known_workspaces',
+    };
+  }
+  return { ok: true, realPath: realCandidate, reason: null };
+}
+
+export interface EfficacyRunMetrics {
+  readonly taskTokens: number | null;
+  readonly launchTokens: number | null;
+  readonly handoffTokens: number | null;
+  readonly reResearchTokens: number | null;
+  readonly cacheRebuildTokens: number | null;
+  readonly migrationTokens: number | null;
+  readonly drainWaitTokens: number | null;
+}
+
+export interface EfficacyComparisonInput {
+  readonly baseline: EfficacyRunMetrics;
+  readonly optimized: EfficacyRunMetrics;
+  readonly cacheTelemetryConfidence: ObservationConfidence;
+  readonly monitoringAiCalls: number;
+}
+
+export interface EfficacyComparisonResult {
+  readonly insufficientData: boolean;
+  readonly baselineTotalTokens: number | null;
+  readonly optimizedTotalTokens: number | null;
+  readonly netSavingsTokens: number | null;
+  readonly roiRatio: number | null;
+  readonly negativeRoi: boolean;
+  readonly suppressAutoApply: boolean;
+  readonly cacheTelemetryUnknown: boolean;
+  readonly monitoringAiCalls: number;
+  readonly missingBaselineFields: readonly string[];
+  readonly missingOptimizedFields: readonly string[];
+  readonly notes: readonly string[];
+}
+
+const EFFICACY_METRIC_KEYS: readonly (keyof EfficacyRunMetrics)[] = [
+  'taskTokens',
+  'launchTokens',
+  'handoffTokens',
+  'reResearchTokens',
+  'cacheRebuildTokens',
+  'migrationTokens',
+  'drainWaitTokens',
+];
+
+function sumEfficacyMetrics(metrics: EfficacyRunMetrics): {
+  readonly total: number;
+  readonly missing: readonly string[];
+} {
+  let total = 0;
+  const missing: string[] = [];
+  for (const key of EFFICACY_METRIC_KEYS) {
+    const val = metrics[key];
+    if (typeof val === 'number' && Number.isFinite(val) && val >= 0) {
+      total += val;
+    } else {
+      missing.push(key);
+    }
+  }
+  return { total, missing };
+}
+
+/**
+ * Pure AC-D empirical efficacy comparator comparing baseline vs optimized runs,
+ * inclusive of migration, handoff generation, launch, re-research, cache rebuild,
+ * and drain-wait costs. Honestly flags negative ROI and suppresses auto-apply
+ * when optimization increased total cost. Never fabricates missing cache telemetry.
+ */
+export function evaluateEfficacyComparison(
+  input: EfficacyComparisonInput,
+): EfficacyComparisonResult {
+  const baseSum = sumEfficacyMetrics(input.baseline);
+  const optSum = sumEfficacyMetrics(input.optimized);
+  const notes: string[] = [];
+  const cacheTelemetryUnknown = input.cacheTelemetryConfidence === 'unknown';
+
+  if (cacheTelemetryUnknown) {
+    notes.push('cache_telemetry_unknown_no_fabricated_savings');
+  }
+  if (input.monitoringAiCalls > 0) {
+    notes.push('monitoring_used_non_zero_ai_calls');
+  }
+
+  if (
+    input.baseline.taskTokens === null ||
+    !Number.isFinite(input.baseline.taskTokens) ||
+    input.optimized.taskTokens === null ||
+    !Number.isFinite(input.optimized.taskTokens)
+  ) {
+    notes.push('insufficient_task_token_measurements');
+    return {
+      insufficientData: true,
+      baselineTotalTokens: null,
+      optimizedTotalTokens: null,
+      netSavingsTokens: null,
+      roiRatio: null,
+      negativeRoi: false,
+      suppressAutoApply: false,
+      cacheTelemetryUnknown,
+      monitoringAiCalls: input.monitoringAiCalls,
+      missingBaselineFields: baseSum.missing,
+      missingOptimizedFields: optSum.missing,
+      notes,
+    };
+  }
+
+  const netSavingsTokens = baseSum.total - optSum.total;
+  const roiRatio = baseSum.total > 0 ? netSavingsTokens / baseSum.total : null;
+  const negativeRoi = netSavingsTokens < 0;
+  const suppressAutoApply = negativeRoi;
+
+  if (negativeRoi) {
+    notes.push('negative_roi_auto_apply_suppressed');
+  } else if (netSavingsTokens === 0) {
+    notes.push('neutral_roi_no_net_savings');
+  } else {
+    notes.push('positive_roi_net_savings_measured');
+  }
+
+  return {
+    insufficientData: false,
+    baselineTotalTokens: baseSum.total,
+    optimizedTotalTokens: optSum.total,
+    netSavingsTokens,
+    roiRatio,
+    negativeRoi,
+    suppressAutoApply,
+    cacheTelemetryUnknown,
+    monitoringAiCalls: input.monitoringAiCalls,
+    missingBaselineFields: baseSum.missing,
+    missingOptimizedFields: optSum.missing,
+    notes,
+  };
+}
+
+/**
+ * Reconciles active/blocked rotations against live Usage Guard safety gates.
+ * When a hard stop (`manual_pause`, `legacy_conflict`, `quota_latch`, `schedule_stop`,
+ * `stale_safety`) is active, holds BOTH generations immediately without advancing phases
+ * or bypassing Usage Guard rules.
+ */
+export function reconcileActiveRotationsWithSafetyGate(
+  engine: GenerationRotationEngine,
+  buildSafetyGate: (record: GenerationRotationRecord) => SharedSafetyGateInput,
+  now: number,
+): readonly {
+  readonly rotationId: string;
+  readonly blockingReason: string;
+  readonly holdBothGenerations: boolean;
+}[] {
+  const exported = engine.exportState();
+  const nextRotations: Record<string, GenerationRotationRecord> = { ...exported.activeRotations };
+  const preempted: Array<{
+    rotationId: string;
+    blockingReason: string;
+    holdBothGenerations: boolean;
+  }> = [];
+  let changed = false;
+
+  for (const [rotationId, record] of Object.entries(exported.activeRotations)) {
+    const isActive = ACTIVE_ROTATION_PHASES.has(record.phase);
+    const isSoftBlocked = record.phase === 'blocked' && !record.holdBothGenerations;
+    if (!isActive && !isSoftBlocked) continue;
+
+    const gate = evaluateSharedSafetyGate(buildSafetyGate(record));
+    if (!gate.allowed && gate.holdBothGenerations) {
+      const priorPhase =
+        record.phase === 'blocked' ? record.priorPhaseBeforeBlock : record.phase;
+      const reason = gate.blockingReason ?? 'safety_gate_blocked';
+      const nextEvent = {
+        seq: record.events.length + 1,
+        timestamp: now,
+        rotationId: record.rotationId,
+        generation: record.fromGeneration,
+        fromPhase: record.phase,
+        toPhase: 'blocked' as const,
+        eventType: 'safety_gate_preempt',
+        detail: gate.detail,
+      };
+      nextRotations[rotationId] = {
+        ...record,
+        phase: 'blocked',
+        priorPhaseBeforeBlock: priorPhase,
+        blockReason: reason,
+        holdReason: gate.detail,
+        holdBothGenerations: true,
+        events: [...record.events, nextEvent],
+        updatedAt: now,
+      };
+      preempted.push({
+        rotationId,
+        blockingReason: reason,
+        holdBothGenerations: true,
+      });
+      changed = true;
+    }
+  }
+
+  if (changed) {
+    engine.hydrateState({
+      coordinatorGenerations: exported.coordinatorGenerations,
+      activeRotations: nextRotations,
+    });
+  }
+  return preempted;
+}
+
+export interface ContextGuardRuntimeDeps {
+  readonly getState: () => PersistedGuardState;
+  readonly setState: (next: PersistedGuardState) => void;
+  readonly persistState: (now: number) => Promise<void>;
+  readonly getAudit: () => AuditLogger;
+  readonly rotationEngine: GenerationRotationEngine;
+  readonly getAllowedWorkspaceRoots: () => readonly string[];
+  readonly getSafetyFlagsForProject: (projectId: string | null, runId: string | null) => {
+    readonly manualPaused: boolean;
+    readonly legacyConflictActive: boolean;
+    readonly quotaLatched: boolean;
+    readonly scheduleStopped: boolean;
+    readonly staleSafetyActive: boolean;
+    readonly dryRun: boolean;
+  };
+  readonly listWorkersStrict?: () => Promise<StrictListResult<OrchestrationWorkerSnapshot>>;
+  readonly listSessionsStrict?: () => Promise<StrictListResult<{ orcaSessionId: string; state: string | null }>>;
+  readonly listRunTasksStrict?: (runId: string) => Promise<StrictListResult<OrchestrationTaskRecord>>;
+  readonly listRunGatesStrict?: (runId: string) => Promise<StrictListResult<OrchestrationGateRecord>>;
+  readonly buildDashboard: (now: number) => DashboardSnapshot;
+  readonly antigravitySessionsDir?: string;
+  readonly claudeProjectsDir?: string;
+  readonly codexSessionsDir?: string;
+  readonly nowFn?: () => number;
+}
+
+export interface MigrationDryRunSummary {
+  readonly planId: string;
+  readonly projectRoot: string;
+  readonly actionsCount: number;
+  readonly estimatedTokenSavings: number;
+  readonly conflictsCount: number;
+  readonly warningsCount: number;
+  readonly aiCallsMade: number;
+}
+
+export interface ContextGuardRuntime {
+  readonly collectObservations: (params: {
+    readonly knownSessionIds: ReadonlySet<string>;
+    readonly knownWorkspacePaths: readonly string[];
+    readonly claudeRoutedToZai: boolean;
+    readonly now: number;
+  }) => readonly ContextObservation[];
+  readonly getObservations: () => readonly ContextObservation[];
+  readonly buildSummary: () => ContextGuardDashboardSummary;
+  readonly reconcileRotations: (now: number) => void;
+  readonly handleSetConfig: (input: unknown) => Promise<DashboardSnapshot>;
+  readonly handleRunMigrationDryRun: (input: unknown) => Promise<{
+    readonly dashboard: DashboardSnapshot;
+    readonly dryRunPlanSummary: MigrationDryRunSummary;
+  }>;
+  readonly handleApplyMigration: (input: unknown) => Promise<{
+    readonly dashboard: DashboardSnapshot;
+    readonly result: Awaited<ReturnType<typeof applyMigrationPlan>>;
+  }>;
+  readonly handleRollbackMigration: (input: unknown) => Promise<{
+    readonly dashboard: DashboardSnapshot;
+    readonly result: Awaited<ReturnType<typeof rollbackMigration>>;
+  }>;
+  readonly handleRequestRotation: (input: unknown) => Promise<{
+    readonly dashboard: DashboardSnapshot;
+    readonly rotation: GenerationRotationRecord | null;
+    readonly ok: boolean;
+    readonly reason: string;
+  }>;
+  readonly handleConfirmOldFence: (input: unknown) => Promise<{
+    readonly dashboard: DashboardSnapshot;
+    readonly rotation: GenerationRotationRecord | null;
+    readonly ok: boolean;
+    readonly reason: string;
+  }>;
+  readonly handleCancelRotation: (input: unknown) => Promise<{
+    readonly dashboard: DashboardSnapshot;
+    readonly rotation: GenerationRotationRecord | null;
+    readonly ok: boolean;
+    readonly reason: string;
+  }>;
+}
+
+function getContextGuardConfig(state: PersistedGuardState): ContextGuardConfig {
+  return state.config.contextGuard ?? DEFAULT_CONTEXT_GUARD_CONFIG;
+}
+
+export const ALLOWED_ROTATION_REASONS = [
+  'manual_request',
+  'context_pressure',
+  'phase_boundary',
+  'operator_cancelled',
+  'safety_preempted',
+  'other_redacted',
+] as const;
+
+export type AllowedRotationReason = (typeof ALLOWED_ROTATION_REASONS)[number];
+
+const ALLOWED_ROTATION_REASON_SET: ReadonlySet<string> = new Set<string>(ALLOWED_ROTATION_REASONS);
+
+export function sanitizeRotationReason(
+  raw: unknown,
+  fallback: AllowedRotationReason = 'other_redacted',
+): AllowedRotationReason {
+  if (typeof raw !== 'string') return fallback;
+  const trimmed = raw.trim();
+  if (!trimmed) return fallback;
+  return ALLOWED_ROTATION_REASON_SET.has(trimmed)
+    ? (trimmed as AllowedRotationReason)
+    : 'other_redacted';
+}
+
+function getProjectOverride(
+  config: ContextGuardConfig,
+  projectKey: string | null,
+): ProjectContextGuardOverride | null {
+  if (!projectKey) return null;
+  // Exact canonical key match ONLY — never match by bare basename across workspaces!
+  return config.projectOverrides[projectKey] ?? null;
+}
+
+function encodeClaudeProjectDirName(workspacePath: string): string {
+  return workspacePath.replace(/[^a-zA-Z0-9]/g, '-');
+}
+
+function isValidMode(value: unknown): value is ProjectContextGuardMode {
+  return value === 'observe_only' || value === 'dry_run' || value === 'active' || value === 'paused';
+}
+
+export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): ContextGuardRuntime {
+  const nowFn = deps.nowFn ?? (() => Date.now());
+  const cachedPlans = new Map<string, MigrationDryRunPlan>();
+  const cachedMigrationStats = new Map<
+    string,
+    { estimatedTokenSavings: number; conflictsCount: number }
+  >();
+  const claudeCursors = new Map<
+    string,
+    { cursor: IncrementalJsonlCursor; state: ClaudeSessionAccumulator }
+  >();
+  const codexCursors = new Map<
+    string,
+    { cursor: IncrementalJsonlCursor; state: CodexSessionAccumulator }
+  >();
+  let latestObservations: readonly ContextObservation[] = [];
+  let zeroChangeSkips = 0;
+
+  const buildSafetyGateForProject = (
+    operation: SharedSafetyGateInput['operation'],
+    projectId: string | null,
+    runId: string | null,
+    capabilitySupported: boolean,
+  ): SharedSafetyGateInput => {
+    const state = deps.getState();
+    const cgCfg = getContextGuardConfig(state);
+    const override = getProjectOverride(cgCfg, projectId);
+    const flags = deps.getSafetyFlagsForProject(projectId, runId);
+    return {
+      operation,
+      manualPaused: flags.manualPaused,
+      legacyConflictActive: flags.legacyConflictActive,
+      quotaLatched: flags.quotaLatched,
+      scheduleStopped: flags.scheduleStopped,
+      staleSafetyActive: flags.staleSafetyActive,
+      dryRun: flags.dryRun,
+      projectMode: override?.mode ?? cgCfg.defaultMode,
+      projectAllowAutoRotation: override?.allowAutoRotation === true,
+      projectApprovedMigration: override?.approvedMigration === true,
+      capabilitySupported,
+    };
+  };
+
+  const syncEngineToState = (): void => {
+    const exported = deps.rotationEngine.exportState();
+    const state = deps.getState();
+    deps.setState({
+      ...state,
+      coordinatorGenerations: exported.coordinatorGenerations,
+      activeRotations: exported.activeRotations,
+      retiredRunIds: [...(exported.retiredRunIds ?? [])],
+    });
+  };
+
+  const updateMigrationRecord = (
+    projectRoot: string,
+    record: PersistedProjectMigrationRecord,
+  ): void => {
+    const state = deps.getState();
+    deps.setState({
+      ...state,
+      projectMigrations: {
+        ...(state.projectMigrations ?? {}),
+        [projectRoot]: record,
+      },
+    });
+  };
+
+  const collectObservations: ContextGuardRuntime['collectObservations'] = ({
+    knownSessionIds,
+    knownWorkspacePaths,
+    claudeRoutedToZai,
+    now,
+  }) => {
+    const observations: ContextObservation[] = [];
+
+    // 1. Antigravity sanitized per-session statusline JSON (fails softly if absent)
+    try {
+      const agyObs = deps.antigravitySessionsDir
+        ? listAntigravitySessionContexts(deps.antigravitySessionsDir)
+        : listAntigravitySessionContexts();
+      observations.push(...agyObs);
+    } catch {
+      // Fail softly if directory does not exist or is unreadable
+    }
+
+    let filesRead = 0;
+
+    // 2. Claude Code incremental JSONL (ONLY matched known workspace dirs + sessionIds)
+    const claudeRoot = deps.claudeProjectsDir ?? join(homedir(), '.claude', 'projects');
+    if (knownSessionIds.size > 0 && knownWorkspacePaths.length > 0 && existsSync(claudeRoot)) {
+      const claudeProvider = claudeRoutedToZai ? 'zai-glm' : 'unknown';
+      for (const wsPath of knownWorkspacePaths) {
+        if (filesRead >= MAX_JSONL_FILES_PER_TICK) break;
+        const projDir = join(claudeRoot, encodeClaudeProjectDirName(wsPath));
+        if (!existsSync(projDir)) continue;
+        for (const sid of knownSessionIds) {
+          if (filesRead >= MAX_JSONL_FILES_PER_TICK) break;
+          if (!sid || sid.includes('/') || sid.includes('..') || isSecretFilename(sid)) continue;
+          const filePath = join(projDir, `${sid}.jsonl`);
+          if (!existsSync(filePath)) continue;
+          try {
+            const prior = claudeCursors.get(filePath);
+            const res = readClaudeSessionContext(
+              filePath,
+              { provider: claudeProvider, observedAt: now },
+              prior?.cursor,
+              prior?.state,
+            );
+            claudeCursors.set(filePath, { cursor: res.cursor, state: res.state });
+            observations.push(res.observation);
+            filesRead += 1;
+          } catch {
+            // Never block tick on I/O errors
+          }
+        }
+      }
+    }
+
+    // 3. Codex incremental JSONL (bounded to today/yesterday day dirs & known sessions)
+    const codexRoot = deps.codexSessionsDir ?? join(homedir(), '.codex', 'sessions');
+    if (
+      filesRead < MAX_JSONL_FILES_PER_TICK &&
+      (knownSessionIds.size > 0 || knownWorkspacePaths.length > 0) &&
+      existsSync(codexRoot)
+    ) {
+      const dateDirs: string[] = [];
+      for (const offsetDays of [0, 1]) {
+        const d = new Date(now - offsetDays * 86_400_000);
+        const yyyy = String(d.getUTCFullYear());
+        const mm = String(d.getUTCMonth() + 1).padStart(2, '0');
+        const dd = String(d.getUTCDate()).padStart(2, '0');
+        const dir = join(codexRoot, yyyy, mm, dd);
+        if (existsSync(dir)) dateDirs.push(dir);
+      }
+      for (const dir of dateDirs) {
+        if (filesRead >= MAX_JSONL_FILES_PER_TICK) break;
+        let entries: string[] = [];
+        try {
+          entries = readdirSync(dir);
+        } catch {
+          continue;
+        }
+        for (const name of entries) {
+          if (filesRead >= MAX_JSONL_FILES_PER_TICK) break;
+          if (!name.endsWith('.jsonl') || name.startsWith('.') || isSecretFilename(name)) continue;
+          const matchesKnownSession = Array.from(knownSessionIds).some(
+            (sid) => sid.length >= 6 && name.includes(sid),
+          );
+          if (!matchesKnownSession && !claudeCursors.has(join(dir, name)) && !codexCursors.has(join(dir, name))) {
+            continue;
+          }
+          const filePath = join(dir, name);
+          try {
+            const prior = codexCursors.get(filePath);
+            const res = readCodexSessionContext(
+              filePath,
+              { provider: 'codex', observedAt: now },
+              prior?.cursor,
+              prior?.state,
+            );
+            codexCursors.set(filePath, { cursor: res.cursor, state: res.state });
+            observations.push(res.observation);
+            filesRead += 1;
+          } catch {
+            // Never block tick on I/O errors
+          }
+        }
+      }
+    }
+
+    latestObservations = observations;
+    return observations;
+  };
+
+  const buildSummary = (): ContextGuardDashboardSummary => {
+    const state = deps.getState();
+    const cgCfg = getContextGuardConfig(state);
+    const exported = deps.rotationEngine.exportState();
+    const migrationRecords = state.projectMigrations ?? {};
+    const migrations: ProjectMigrationSummaryView[] = Object.values(migrationRecords).map((rec) => {
+      const stats = cachedMigrationStats.get(rec.projectRoot);
+      return {
+        projectRoot: rec.projectRoot,
+        status: rec.status,
+        lastDryRunAt: rec.lastDryRunAt,
+        lastAppliedAt: rec.lastAppliedAt,
+        backupManifestPath: rec.backupManifestPath,
+        estimatedTokenSavings: stats?.estimatedTokenSavings ?? null,
+        lastError: rec.lastError,
+        conflictsCount: stats?.conflictsCount ?? 0,
+      };
+    });
+
+    let estimatedMigrationSavingsTokens = 0;
+    for (const m of migrations) {
+      if (m.estimatedTokenSavings !== null && Number.isFinite(m.estimatedTokenSavings)) {
+        estimatedMigrationSavingsTokens += m.estimatedTokenSavings;
+      }
+    }
+
+    const archivedTasksCount = Object.values(exported.activeRotations).reduce(
+      (sum, r) => sum + r.completedTaskIds.length,
+      0,
+    );
+
+    return {
+      config: cgCfg,
+      coordinatorBindings: Object.values(exported.coordinatorGenerations),
+      observations: latestObservations,
+      rotations: Object.values(exported.activeRotations),
+      migrations,
+      efficacy: {
+        zeroChangeSkips,
+        archivedTasksCount,
+        estimatedMigrationSavingsTokens,
+        monitoringAiCalls: 0,
+      },
+    };
+  };
+
+  const reconcileRotations = (now: number): void => {
+    const preempted = reconcileActiveRotationsWithSafetyGate(
+      deps.rotationEngine,
+      (record) =>
+        buildSafetyGateForProject(
+          'rotation',
+          record.projectId,
+          record.oldRunId,
+          record.candidate?.safeRetirementFenceCapability !== 'unsupported',
+        ),
+      now,
+    );
+    if (preempted.length > 0) {
+      syncEngineToState();
+      const audit = deps.getAudit();
+      for (const item of preempted) {
+        audit.record({
+          eventKind: 'reconcile',
+          targetRef: item.rotationId,
+          reasonCodes: ['rotation_safety_hold', item.blockingReason],
+          outcome: `Held both generations mid-rotation due to ${item.blockingReason}`,
+          dryRun: deps.getState().config.dryRun,
+        });
+      }
+    }
+  };
+
+  const handleSetConfig: ContextGuardRuntime['handleSetConfig'] = async (input) => {
+    const now = nowFn();
+    const req = (input && typeof input === 'object' ? input : {}) as {
+      defaultMode?: unknown;
+      softHandoffTokenBudget?: unknown;
+      projectId?: unknown;
+      mode?: unknown;
+      approvedMigration?: unknown;
+      allowAutoRotation?: unknown;
+      excludedPaths?: unknown;
+    };
+    const state = deps.getState();
+    const current = getContextGuardConfig(state);
+    let nextConfig: ContextGuardConfig = {
+      defaultMode: isValidMode(req.defaultMode) ? req.defaultMode : current.defaultMode,
+      softHandoffTokenBudget:
+        typeof req.softHandoffTokenBudget === 'number' &&
+        Number.isFinite(req.softHandoffTokenBudget) &&
+        req.softHandoffTokenBudget >= 1_000
+          ? Math.round(req.softHandoffTokenBudget)
+          : current.softHandoffTokenBudget,
+      projectOverrides: { ...current.projectOverrides },
+    };
+
+    if (typeof req.projectId === 'string' && req.projectId.trim()) {
+      const pid = req.projectId.trim();
+      const prev = current.projectOverrides[pid];
+      const override: ProjectContextGuardOverride = {
+        mode: isValidMode(req.mode) ? req.mode : (prev?.mode ?? nextConfig.defaultMode),
+        approvedMigration:
+          typeof req.approvedMigration === 'boolean'
+            ? req.approvedMigration
+            : (prev?.approvedMigration ?? false),
+        allowAutoRotation:
+          typeof req.allowAutoRotation === 'boolean'
+            ? req.allowAutoRotation
+            : (prev?.allowAutoRotation ?? false),
+        ...(Array.isArray(req.excludedPaths)
+          ? { excludedPaths: req.excludedPaths.filter((x): x is string => typeof x === 'string') }
+          : prev?.excludedPaths !== undefined
+            ? { excludedPaths: prev.excludedPaths }
+            : {}),
+      };
+      nextConfig = {
+        ...nextConfig,
+        projectOverrides: {
+          ...nextConfig.projectOverrides,
+          [pid]: override,
+        },
+      };
+    }
+
+    deps.setState({
+      ...state,
+      config: {
+        ...state.config,
+        contextGuard: nextConfig,
+      },
+    });
+    deps.getAudit().record({
+      eventKind: 'reconcile',
+      targetRef: typeof req.projectId === 'string' && req.projectId.trim() ? req.projectId.trim() : 'contextGuard',
+      reasonCodes: ['context_config_updated'],
+      outcome: `Updated contextGuard config (defaultMode=${nextConfig.defaultMode}, budget=${nextConfig.softHandoffTokenBudget})`,
+      dryRun: state.config.dryRun,
+    });
+    await deps.persistState(now);
+    return deps.buildDashboard(now);
+  };
+
+  const handleRunMigrationDryRun: ContextGuardRuntime['handleRunMigrationDryRun'] = async (input) => {
+    const now = nowFn();
+    const req = (input && typeof input === 'object' ? input : {}) as { projectRoot?: unknown };
+    const rawRoot = typeof req.projectRoot === 'string' ? req.projectRoot.trim() : '';
+    const check = validateAllowedProjectRoot(rawRoot, deps.getAllowedWorkspaceRoots());
+    if (!check.ok || !check.realPath) {
+      deps.getAudit().record({
+        eventKind: 'reconcile',
+        targetRef: rawRoot || 'unknown',
+        reasonCodes: ['context_migration_dry_run_rejected', check.reason ?? 'invalid_root'],
+        outcome: `Rejected migration dry-run: ${check.reason ?? 'invalid_root'}`,
+        dryRun: deps.getState().config.dryRun,
+      });
+      await deps.persistState(now);
+      throw new Error(`Invalid projectRoot: ${check.reason ?? 'invalid_root'}`);
+    }
+
+    const state = deps.getState();
+    const cgCfg = getContextGuardConfig(state);
+    const override = getProjectOverride(cgCfg, check.realPath);
+    const inventory = await scanProjectInventory(check.realPath, {
+      ...(override?.excludedPaths ? { ignorePatterns: override.excludedPaths } : {}),
+      now: () => now,
+    });
+    const plan = await buildMigrationDryRunPlan(inventory, { now: () => now });
+    cachedPlans.set(check.realPath, plan);
+    cachedMigrationStats.set(check.realPath, {
+      estimatedTokenSavings: plan.estimatedTokenSavings,
+      conflictsCount: plan.conflictsOrAmbiguous.length,
+    });
+
+    const prev = state.projectMigrations?.[check.realPath];
+    updateMigrationRecord(check.realPath, {
+      projectRoot: check.realPath,
+      lastDryRunAt: now,
+      lastAppliedAt: prev?.lastAppliedAt ?? null,
+      backupManifestPath: prev?.backupManifestPath ?? null,
+      lastHandoffHash: prev?.lastHandoffHash ?? null,
+      status: 'dry_run_ready',
+      lastError: null,
+    });
+    if (plan.estimatedTokenSavings === 0) {
+      zeroChangeSkips += 1;
+    }
+
+    deps.getAudit().record({
+      eventKind: 'reconcile',
+      targetRef: basename(check.realPath) || check.realPath,
+      reasonCodes: ['context_migration_dry_run'],
+      outcome: `Dry-run completed (actions=${plan.actions.length}, estSavings=${plan.estimatedTokenSavings}, conflicts=${plan.conflictsOrAmbiguous.length}, aiCalls=${plan.aiCallsMade})`,
+      dryRun: true,
+    });
+    await deps.persistState(now);
+
+    return {
+      dashboard: deps.buildDashboard(now),
+      dryRunPlanSummary: {
+        planId: plan.planId,
+        projectRoot: check.realPath,
+        actionsCount: plan.actions.length,
+        estimatedTokenSavings: plan.estimatedTokenSavings,
+        conflictsCount: plan.conflictsOrAmbiguous.length,
+        warningsCount: plan.inventory.warnings.length,
+        aiCallsMade: plan.aiCallsMade,
+      },
+    };
+  };
+
+  const handleApplyMigration: ContextGuardRuntime['handleApplyMigration'] = async (input) => {
+    const now = nowFn();
+    const req = (input && typeof input === 'object' ? input : {}) as { projectRoot?: unknown };
+    const rawRoot = typeof req.projectRoot === 'string' ? req.projectRoot.trim() : '';
+    const check = validateAllowedProjectRoot(rawRoot, deps.getAllowedWorkspaceRoots());
+    if (!check.ok || !check.realPath) {
+      throw new Error(`Invalid projectRoot: ${check.reason ?? 'invalid_root'}`);
+    }
+    const plan = cachedPlans.get(check.realPath);
+    if (!plan) {
+      throw new Error('No cached dry-run plan found for projectRoot; run dry-run first');
+    }
+
+    const state = deps.getState();
+    const gate = evaluateSharedSafetyGate(
+      buildSafetyGateForProject('migration', check.realPath, null, true),
+    );
+    const prev = state.projectMigrations?.[check.realPath];
+    if (!gate.allowed) {
+      updateMigrationRecord(check.realPath, {
+        projectRoot: check.realPath,
+        lastDryRunAt: prev?.lastDryRunAt ?? now,
+        lastAppliedAt: prev?.lastAppliedAt ?? null,
+        backupManifestPath: prev?.backupManifestPath ?? null,
+        lastHandoffHash: prev?.lastHandoffHash ?? null,
+        status: 'blocked',
+        lastError: gate.detail,
+      });
+      deps.getAudit().record({
+        eventKind: 'conflict_guard',
+        targetRef: basename(check.realPath) || check.realPath,
+        reasonCodes: ['context_migration_blocked', gate.blockingReason ?? 'blocked'],
+        outcome: `Blocked migration apply: ${gate.detail}`,
+        dryRun: state.config.dryRun,
+      });
+      await deps.persistState(now);
+      return {
+        dashboard: deps.buildDashboard(now),
+        result: {
+          ok: false,
+          status: 'rejected_unapproved',
+          migrationId: null,
+          backupManifestPath: null,
+          modifiedPaths: [],
+          createdPaths: [],
+          conflicts: [],
+          error: gate.detail,
+        },
+      };
+    }
+
+    const result = await applyMigrationPlan(plan, {
+      approved: true,
+      now: () => now,
+      onManifestCreated: async (manifestPath) => {
+        // Persist backupManifestPath BEFORE the first file swap for crash recovery.
+        const currentPrev = deps.getState().projectMigrations?.[check.realPath!];
+        updateMigrationRecord(check.realPath!, {
+          projectRoot: check.realPath!,
+          lastDryRunAt: currentPrev?.lastDryRunAt ?? now,
+          lastAppliedAt: currentPrev?.lastAppliedAt ?? null,
+          backupManifestPath: manifestPath,
+          lastHandoffHash: currentPrev?.lastHandoffHash ?? null,
+          status: 'blocked',
+          lastError: 'migration_in_progress',
+        });
+        await deps.persistState(nowFn());
+
+        // Re-evaluate shared safety gate after async journal persistence!
+        const postJournalGate = evaluateSharedSafetyGate(
+          buildSafetyGateForProject('migration', check.realPath!, null, true),
+        );
+        if (!postJournalGate.allowed) {
+          throw new Error(`migration_safety_preempted: ${postJournalGate.detail}`);
+        }
+      },
+    });
+    const handoffAction = plan.actions.find((a) => a.kind === 'generate_handoff');
+    const handoffHash = handoffAction?.plannedContent
+      ? sha256Hex(handoffAction.plannedContent)
+      : sha256Hex(plan.planId);
+
+    updateMigrationRecord(check.realPath, {
+      projectRoot: check.realPath,
+      lastDryRunAt: prev?.lastDryRunAt ?? now,
+      lastAppliedAt: result.ok ? now : (prev?.lastAppliedAt ?? null),
+      backupManifestPath: result.backupManifestPath ?? deps.getState().projectMigrations?.[check.realPath]?.backupManifestPath ?? prev?.backupManifestPath ?? null,
+      lastHandoffHash: result.ok ? handoffHash : (prev?.lastHandoffHash ?? null),
+      status: result.ok ? 'migrated' : 'blocked',
+      lastError: result.ok ? null : (result.error ?? result.status),
+    });
+
+    deps.getAudit().record({
+      eventKind: 'reconcile',
+      targetRef: basename(check.realPath) || check.realPath,
+      reasonCodes: [result.ok ? 'context_migration_applied' : 'context_migration_failed'],
+      outcome: result.ok
+        ? `Applied migration (${result.createdPaths.length} created, ${result.modifiedPaths.length} modified)`
+        : `Migration apply failed: ${result.error ?? result.status}`,
+      dryRun: false,
+    });
+    await deps.persistState(now);
+
+    return {
+      dashboard: deps.buildDashboard(now),
+      result,
+    };
+  };
+
+  const handleRollbackMigration: ContextGuardRuntime['handleRollbackMigration'] = async (input) => {
+    const now = nowFn();
+    const req = (input && typeof input === 'object' ? input : {}) as { projectRoot?: unknown };
+    const rawRoot = typeof req.projectRoot === 'string' ? req.projectRoot.trim() : '';
+    const check = validateAllowedProjectRoot(rawRoot, deps.getAllowedWorkspaceRoots());
+    if (!check.ok || !check.realPath) {
+      throw new Error(`Invalid projectRoot: ${check.reason ?? 'invalid_root'}`);
+    }
+    const state = deps.getState();
+    const prev = state.projectMigrations?.[check.realPath];
+    if (!prev?.backupManifestPath) {
+      throw new Error('No backup manifest recorded for projectRoot');
+    }
+
+    // Enforce shared safety gate on rollback too (blocks in dryRun, manualPaused, quotaLatched, etc.).
+    const rollbackGate = evaluateSharedSafetyGate(
+      buildSafetyGateForProject('migration', check.realPath, null, true),
+    );
+    if (!rollbackGate.allowed) {
+      deps.getAudit().record({
+        eventKind: 'conflict_guard',
+        targetRef: basename(check.realPath) || check.realPath,
+        reasonCodes: ['context_migration_rollback_blocked', rollbackGate.blockingReason ?? 'blocked'],
+        outcome: `Blocked migration rollback: ${rollbackGate.detail}`,
+        dryRun: state.config.dryRun,
+      });
+      await deps.persistState(now);
+      return {
+        dashboard: deps.buildDashboard(now),
+        result: {
+          ok: false,
+          restoredPaths: [],
+          removedPaths: [],
+          verifiedHashes: 0,
+          errors: [rollbackGate.detail],
+        },
+      };
+    }
+
+    const result = await rollbackMigration(prev.backupManifestPath, {
+      expectedProjectRoot: check.realPath,
+    });
+    updateMigrationRecord(check.realPath, {
+      ...prev,
+      status: result.ok ? 'rolled_back' : 'blocked',
+      lastError: result.ok ? null : result.errors.join('; '),
+    });
+    if (result.ok) {
+      cachedPlans.delete(check.realPath);
+    }
+
+    deps.getAudit().record({
+      eventKind: 'reconcile',
+      targetRef: basename(check.realPath) || check.realPath,
+      reasonCodes: [result.ok ? 'context_migration_rolled_back' : 'context_migration_rollback_failed'],
+      outcome: result.ok
+        ? `Rolled back migration (${result.restoredPaths.length} restored, ${result.removedPaths.length} removed)`
+        : `Rollback failed: ${result.errors.join('; ')}`,
+      dryRun: false,
+    });
+    await deps.persistState(now);
+
+    return {
+      dashboard: deps.buildDashboard(now),
+      result,
+    };
+  };
+
+  const handleRequestRotation: ContextGuardRuntime['handleRequestRotation'] = async (input) => {
+    const now = nowFn();
+    const req = (input && typeof input === 'object' ? input : {}) as {
+      projectId?: unknown;
+      runId?: unknown;
+      reason?: unknown;
+      handoffPath?: unknown;
+      handoffHash?: unknown;
+    };
+    const projectId = typeof req.projectId === 'string' ? req.projectId.trim() : '';
+    const runId = typeof req.runId === 'string' ? req.runId.trim() : '';
+    if (!projectId || !runId) {
+      throw new Error('projectId and runId are required');
+    }
+
+    const binding = deps.rotationEngine.getCoordinatorBinding(projectId, runId);
+    const worktreeId = binding?.worktreeId ?? '';
+    const surface = binding?.surface ?? 'chat';
+    const isNativeChat = surface === 'chat';
+    const safetyGate = buildSafetyGateForProject('rotation', projectId, runId, true);
+    const rotationId = `rot_${now}_${sha256Hex(`${projectId}:${runId}:${now}`).slice(0, 8)}`;
+
+    let res = deps.rotationEngine.requestRotation({
+      rotationId,
+      projectId,
+      worktreeId,
+      role: 'coordinator',
+      oldRunId: runId,
+      oldSessionId: binding?.coordinatorSessionId ?? null,
+      oldHandle: binding?.coordinatorHandle ?? null,
+      fromGeneration: binding?.generation ?? 1,
+      launchOperationId: `op_${rotationId}`,
+      fenceRequestId: `fence_${rotationId}`,
+      safetyGate,
+      now,
+    });
+
+    // If allowed by safety gate and target is Native Chat (Orca 1.4.321 lacks hard fence CLI),
+    // advance through legal drain/prepare/fence checks so it fails closed at `native_chat_hard_fence_unavailable`.
+    if (res.ok && res.record && isNativeChat && deps.listWorkersStrict && deps.listSessionsStrict) {
+      const startRes = deps.rotationEngine.startDrain({
+        rotationId: res.record.rotationId,
+        generation: res.record.fromGeneration,
+        safetyGate,
+        now,
+      });
+      if (startRes.ok && startRes.record) {
+        res = startRes;
+        const [wRes, sRes, tRes, gRes] = await Promise.all([
+          deps.listWorkersStrict(),
+          deps.listSessionsStrict(),
+          deps.listRunTasksStrict
+            ? deps.listRunTasksStrict(runId)
+            : Promise.resolve({ ok: true as const, items: [] as OrchestrationTaskRecord[] }),
+          deps.listRunGatesStrict
+            ? deps.listRunGatesStrict(runId)
+            : Promise.resolve({ ok: true as const, items: [] as OrchestrationGateRecord[] }),
+        ]);
+        // Re-evaluate shared safety gate AFTER async awaits so concurrent pause/quota stop aborts!
+        const postAwaitSafetyGate = buildSafetyGateForProject('rotation', projectId, runId, true);
+        const drainRes = deps.rotationEngine.evaluateDrain({
+          rotationId: startRes.record.rotationId,
+          generation: startRes.record.fromGeneration,
+          safetyGate: postAwaitSafetyGate,
+          workerListResult: wRes,
+          sessionListResult: sRes,
+          taskListResult: tRes.ok
+            ? {
+                ok: true,
+                items: tRes.items.map((t) => ({
+                  id: t.id,
+                  status: t.status,
+                  dependsOn: t.dependsOn,
+                  ...(t.title !== null ? { title: t.title } : {}),
+                })),
+              }
+            : tRes,
+          gateListResult: gRes.ok
+            ? {
+                ok: true,
+                items: gRes.items.map((g) => ({
+                  id: g.id,
+                  taskId: g.taskId,
+                  status: g.status,
+                  ...(g.title !== null ? { title: g.title } : {}),
+                })),
+              }
+            : gRes,
+          now: nowFn(),
+        });
+        res = drainRes;
+        if (drainRes.ok && drainRes.record) {
+          const state = deps.getState();
+          const wsPath = extractWorkspacePathFromWorktreeId(worktreeId);
+          const mig = (wsPath ? state.projectMigrations?.[wsPath] : undefined) ?? state.projectMigrations?.[projectId];
+          const handoffPath =
+            typeof req.handoffPath === 'string' && req.handoffPath.trim()
+              ? req.handoffPath.trim()
+              : 'docs/HANDOFF.md';
+          const handoffHash =
+            typeof req.handoffHash === 'string' && req.handoffHash.trim()
+              ? req.handoffHash.trim()
+              : mig?.lastHandoffHash ?? sha256Hex(`pending:${projectId}:${runId}`);
+
+          const prepRes = deps.rotationEngine.prepareCandidate({
+            rotationId: drainRes.record.rotationId,
+            generation: drainRes.record.fromGeneration,
+            safetyGate: postAwaitSafetyGate,
+            candidate: {
+              projectId,
+              worktreeId,
+              harness: binding?.harness ?? 'claude',
+              provider: binding?.provider ?? 'unknown',
+              accountFingerprint: binding?.accountFingerprint ?? null,
+              model: binding?.model ?? null,
+              effort: binding?.effort ?? null,
+              surface,
+              handoffPath,
+              handoffHash,
+              uncommittedStateVerified: true,
+              safeRetirementFenceCapability: 'manual_confirmation_required',
+            },
+            now: nowFn(),
+          });
+          res = prepRes;
+          if (prepRes.ok && prepRes.record) {
+            res = deps.rotationEngine.fenceOldGeneration({
+              rotationId: prepRes.record.rotationId,
+              generation: prepRes.record.fromGeneration,
+              safetyGate: postAwaitSafetyGate,
+              fenceVerified: false,
+              operatorFenceConfirmed: false,
+              detail: 'Native Chat hard fence unavailable on Orca 1.4.321; operator confirmation required',
+              now: nowFn(),
+            });
+          }
+        }
+      }
+    }
+
+    syncEngineToState();
+    const reasonCode = sanitizeRotationReason(req.reason, 'manual_request');
+    deps.getAudit().record({
+      eventKind: res.ok ? 'reconcile' : 'conflict_guard',
+      targetRef: `${projectId}:${runId}`,
+      reasonCodes: [res.ok ? 'context_rotation_requested' : 'context_rotation_blocked', res.reason, reasonCode],
+      outcome: `Rotation ${res.ok ? 'requested' : 'blocked'}: ${res.reason} (${reasonCode})`,
+      dryRun: deps.getState().config.dryRun,
+    });
+    await deps.persistState(now);
+    return {
+      dashboard: deps.buildDashboard(now),
+      rotation: res.record,
+      ok: res.ok,
+      reason: res.reason,
+    };
+  };
+
+  const handleConfirmOldFence: ContextGuardRuntime['handleConfirmOldFence'] = async (input) => {
+    const now = nowFn();
+    const req = (input && typeof input === 'object' ? input : {}) as { rotationId?: unknown };
+    const rotationId = typeof req.rotationId === 'string' ? req.rotationId.trim() : '';
+    if (!rotationId) {
+      throw new Error('rotationId is required');
+    }
+    const existing = deps.rotationEngine.getRotation(rotationId);
+    if (!existing) {
+      throw new Error(`Rotation not found: ${rotationId}`);
+    }
+
+    // Observe live old-session state before allowing fence confirmation (fail closed to 'unknown').
+    let oldSessionState: string = 'unknown';
+    if (deps.listSessionsStrict) {
+      const sRes = await deps.listSessionsStrict();
+      if (sRes.ok) {
+        const matched = existing.oldSessionId
+          ? sRes.items.find((s) => s.orcaSessionId === existing.oldSessionId)
+          : undefined;
+        oldSessionState = matched ? (matched.state ?? 'unknown') : 'missing';
+      } else {
+        oldSessionState = 'unknown';
+      }
+    }
+
+    // Re-evaluate shared safety gate AFTER async session list await!
+    const safetyGate = buildSafetyGateForProject(
+      'rotation',
+      existing.projectId,
+      existing.oldRunId,
+      true,
+    );
+    const res = deps.rotationEngine.confirmOldGenerationFenced({
+      rotationId,
+      generation: existing.fromGeneration,
+      safetyGate,
+      oldSessionState,
+      operatorId: 'panel-operator',
+      now: nowFn(),
+    });
+    syncEngineToState();
+    deps.getAudit().record({
+      eventKind: res.ok ? 'reconcile' : 'conflict_guard',
+      targetRef: rotationId,
+      reasonCodes: [res.ok ? 'context_rotation_fence_confirmed' : 'context_rotation_fence_confirm_blocked', res.reason],
+      outcome: `Operator fence confirmation ${res.ok ? 'accepted' : 'blocked'}: ${res.reason}`,
+      dryRun: deps.getState().config.dryRun,
+    });
+    await deps.persistState(now);
+    return {
+      dashboard: deps.buildDashboard(now),
+      rotation: res.record,
+      ok: res.ok,
+      reason: res.reason,
+    };
+  };
+
+  const handleCancelRotation: ContextGuardRuntime['handleCancelRotation'] = async (input) => {
+    const now = nowFn();
+    const req = (input && typeof input === 'object' ? input : {}) as {
+      rotationId?: unknown;
+      reason?: unknown;
+    };
+    const rotationId = typeof req.rotationId === 'string' ? req.rotationId.trim() : '';
+    if (!rotationId) {
+      throw new Error('rotationId is required');
+    }
+    const existing = deps.rotationEngine.getRotation(rotationId);
+    if (!existing) {
+      throw new Error(`Rotation not found: ${rotationId}`);
+    }
+    const cancelReason = sanitizeRotationReason(req.reason, 'operator_cancelled');
+    const res = deps.rotationEngine.rollbackRotation({
+      rotationId,
+      generation: existing.fromGeneration,
+      reason: cancelReason,
+      now,
+    });
+    syncEngineToState();
+    deps.getAudit().record({
+      eventKind: 'reconcile',
+      targetRef: rotationId,
+      reasonCodes: [res.ok ? 'context_rotation_cancelled' : 'context_rotation_cancel_failed', cancelReason],
+      outcome: `Rotation cancel ${res.ok ? 'completed' : 'failed'}: ${res.reason} (${cancelReason})`,
+      dryRun: deps.getState().config.dryRun,
+    });
+    await deps.persistState(now);
+    return {
+      dashboard: deps.buildDashboard(now),
+      rotation: res.record,
+      ok: res.ok,
+      reason: res.reason,
+    };
+  };
+
+  return {
+    collectObservations,
+    getObservations: () => latestObservations,
+    buildSummary,
+    reconcileRotations,
+    handleSetConfig,
+    handleRunMigrationDryRun,
+    handleApplyMigration,
+    handleRollbackMigration,
+    handleRequestRotation,
+    handleConfirmOldFence,
+    handleCancelRotation,
+  };
+}
+
 export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void> {
   const store = new PersistentGuardStore(orca.storage);
   const transactions = new ControlTransactionRegistry();
@@ -273,9 +1544,15 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
   const agyUsage = new AntigravityStandaloneAdapter();
   const orchBridge = new OrcaOrchestrationCliBridge();
   const rateLimitRecovery = new TransientRateLimitRecoveryTracker();
+  const rotationEngine = new GenerationRotationEngine();
 
   const loadedStore = await store.loadWithStatus();
   let state: PersistedGuardState = loadedStore.state;
+  rotationEngine.hydrateState({
+    coordinatorGenerations: state.coordinatorGenerations ?? {},
+    activeRotations: state.activeRotations ?? {},
+    retiredRunIds: state.retiredRunIds ?? [],
+  });
   let storageHealthy = loadedStore.healthy;
   let storageLoadError: string | null = storageHealthy
     ? null
@@ -310,7 +1587,51 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       dryRun: true,
     });
   }
-  const orchAdapter = new OrchestrationExecutionAdapter(orchBridge, {
+  const fencedOrchBridge = {
+    listWorkers: () => orchBridge.listWorkers(),
+    getWorkerLaunchEffort: (dispatchId: string) => orchBridge.getWorkerLaunchEffort(dispatchId),
+    getTaskStatus: (runId: string, taskId: string) => orchBridge.getTaskStatus(runId, taskId),
+    getRunAuthority: (runId: string, worktreeId: string | null) =>
+      orchBridge.getRunAuthority(runId, worktreeId),
+    stopWorker: (dispatchId: string, retryRequestId: string | null) =>
+      orchBridge.stopWorker(dispatchId, retryRequestId),
+    wakeRunCoordinator: async (
+      runId: string,
+      subject: string,
+      body: string,
+      worktreeId?: string | null,
+    ): Promise<boolean> => {
+      const fence = rotationEngine.checkDispatchFence({
+        runId,
+        workspaceId: worktreeId ?? null,
+      });
+      if (fence?.fenced) {
+        audit.record({
+          eventKind: 'conflict_guard',
+          targetRef: runId,
+          reasonCodes: ['rotation_fence_blocked_wake', fence.reason],
+          outcome: `Blocked coordinator wake on fenced run ${runId}: ${fence.reason}`,
+          dryRun: state.config.dryRun,
+        });
+        return false;
+      }
+      return orchBridge.wakeRunCoordinator(runId, subject, body, worktreeId);
+    },
+    startWorkerRetry: async (params: Parameters<typeof orchBridge.startWorkerRetry>[0]) => {
+      const fence = rotationEngine.checkDispatchFence({
+        runId: params.runId,
+        workspaceId: params.worktreeId,
+        agent: params.agent,
+        taskId: params.taskId,
+        dispatchId: params.retryOfDispatchId,
+      });
+      if (fence?.fenced) {
+        throw new Error(`Usage Guard blocked worker retry on fenced run ${params.runId} (${fence.reason})`);
+      }
+      return orchBridge.startWorkerRetry(params);
+    },
+  };
+  const orchAdapter = new OrchestrationExecutionAdapter(fencedOrchBridge, {
     dryRun: storageHealthy ? state.config.dryRun : true,
     autoResume: storageHealthy ? state.config.autoResume : false,
     authorizedCallerForRun: (runId) => state.config.authorizedCallersByRun?.[runId] ?? null,
@@ -372,6 +1693,8 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
   let lastTickCompletedAt: number | null = null;
   let lastError: string | null = null;
   let lastLoggedWorkerError: string | null = null;
+  let lastLoggedSessionListError: string | null = null;
+  let lastSessionListOk = false;
   const getEffectiveError = (): string | null => storageLoadError ?? lastError;
   let lastWallClock = Date.now();
   let lastMonotonic = performance.now();
@@ -576,8 +1899,115 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       supportMatrix: AGENT_CAPABILITY_MATRIX,
       auditEntries: audit.list(),
       lastError: effectiveError,
+      contextGuard: contextGuardRuntime.buildSummary(),
     };
   }
+
+  function getKnownWorkspaceRoots(): readonly string[] {
+    const roots = new Set<string>();
+    for (const c of latestCoordinators) {
+      const p = extractWorkspacePathFromWorktreeId(c.worktreeId);
+      if (p) roots.add(p);
+    }
+    for (const b of rotationEngine.listCoordinatorBindings()) {
+      const p = extractWorkspacePathFromWorktreeId(b.worktreeId);
+      if (p) roots.add(p);
+    }
+    for (const w of latestWorkers) {
+      const p = extractWorkspacePathFromWorktreeId(w.worktreeId);
+      if (p) roots.add(p);
+    }
+    // NEVER seed allowed roots from unverified projectOverrides or projectMigrations keys!
+    return [...roots];
+  }
+
+  function getSafetyFlagsForProject(projectId: string | null, runId: string | null) {
+    const now = Date.now();
+    const binding = projectId && runId ? rotationEngine.getCoordinatorBinding(projectId, runId) : null;
+    const providerPol = binding ? providerPolicyCache.get(binding.provider) : undefined;
+    const allPols = providerPol ? [providerPol] : Array.from(providerPolicyCache.values());
+    const hasStaleCache = latestSnapshots.some(
+      (s) => s.status === 'ok' && evaluateFreshness(s, now, state.config.freshness).state === 'stale',
+    );
+    const manualPaused =
+      state.manualPausedTargets.includes('*') ||
+      (projectId !== null && state.manualPausedTargets.includes(projectId)) ||
+      (runId !== null && state.manualPausedTargets.includes(runId)) ||
+      allPols.some((p) => p.activeStopReasons.some((r) => r.kind === 'manual_pause'));
+    const quotaLatched =
+      allPols.some((p) => p.activeStopReasons.some((r) => r.kind === 'quota')) ||
+      Object.values(state.quotaLatches).some((l) => l.latched);
+    const scheduleStopped = allPols.some((p) =>
+      p.activeStopReasons.some((r) => r.kind === 'schedule'),
+    );
+    const staleSafetyActive =
+      (hasStaleCache && state.config.freshness.staleSafetyAction === 'fail_safe_stop') ||
+      allPols.some((p) => p.activeStopReasons.some((r) => r.kind === 'stale_safety'));
+    return {
+      manualPaused,
+      legacyConflictActive: latestLegacyConflict.active,
+      quotaLatched,
+      scheduleStopped,
+      staleSafetyActive,
+      dryRun: state.config.dryRun || !storageHealthy,
+    };
+  }
+
+  const contextGuardRuntime = createContextGuardRuntime({
+    getState: () => state,
+    setState: (next) => {
+      state = next;
+    },
+    persistState,
+    getAudit: () => audit,
+    rotationEngine,
+    getAllowedWorkspaceRoots: getKnownWorkspaceRoots,
+    getSafetyFlagsForProject,
+    listWorkersStrict: async () => {
+      try {
+        const items = await orchBridge.listWorkers();
+        return { ok: true, items };
+      } catch (err) {
+        return { ok: false, error: redactSensitiveText(err instanceof Error ? err.message : 'worker_list_failed') };
+      }
+    },
+    listSessionsStrict: async () => {
+      const res = await orchBridge.listAgentSessionMetadataStrict();
+      if (!res.ok) return { ok: false, error: redactSensitiveText(res.error) };
+      return {
+        ok: true,
+        items: Array.from(res.sessions.values()).map((s) => ({
+          orcaSessionId: s.orcaSessionId,
+          state: s.state,
+        })),
+      };
+    },
+    listRunTasksStrict: async (runId) => {
+      const res = await orchBridge.listRunTasksStrict(runId);
+      return res.ok ? { ok: true, items: res.tasks } : res;
+    },
+    listRunGatesStrict: async (runId) => {
+      const res = await orchBridge.listRunGatesStrict(runId);
+      return res.ok ? { ok: true, items: res.gates } : res;
+    },
+    buildDashboard,
+  });
+
+  // Restore latestCoordinators view from persistent bindings immediately on activate (Gap #1)
+  latestCoordinators = rotationEngine
+    .listCoordinatorBindings()
+    .filter((b) => b.status !== 'retired')
+    .map((b) => ({
+      runId: b.runId,
+      projectName: b.projectId,
+      workspaceName: null,
+      worktreeId: b.worktreeId || null,
+      sessionId: b.coordinatorSessionId,
+      agent: b.harness || null,
+      state: b.status === 'active' ? null : b.status,
+      threadTitle: null,
+      activeWorkerCount: 0,
+    }));
 
   async function persistState(now: number): Promise<void> {
     const write = persistChain.then(async () => {
@@ -662,6 +2092,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     getPolicyForTerminal: (terminalId) => terminalPolicyCache.get(terminalId) ?? null,
     getPolicyForLaunch: (_wsId, providerOrAgent) =>
       providerPolicyCache.get(providerOrAgent) ?? null,
+    getRotationFence: (target) => rotationEngine.checkDispatchFence(target),
   });
 
   // Register synchronous preventive hooks
@@ -695,6 +2126,12 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       const decision = hookGuard.onAgentLaunchBefore({
         workspaceId: typeof event['workspaceId'] === 'string' ? event['workspaceId'] : null,
         agent: launchPolicyKey,
+        // Pass authoritative harness (NEVER billing provider like 'zai-glm') to rotation fence.
+        fenceAgent: resolved.harness,
+        sessionId: typeof event['sessionId'] === 'string' ? event['sessionId'] : null,
+        runId: typeof event['runId'] === 'string' ? event['runId'] : null,
+        taskId: typeof event['taskId'] === 'string' ? event['taskId'] : null,
+        dispatchId: typeof event['dispatchId'] === 'string' ? event['dispatchId'] : null,
       });
       if (decision.action === 'deny') {
         audit.record({
@@ -735,6 +2172,11 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     orca.hooks.on('agent.tool.before', (event, next) => {
       const decision = hookGuard.onAgentToolBefore({
         ...(typeof event['terminalId'] === 'string' ? { terminalId: event['terminalId'] } : {}),
+        workspaceId: typeof event['workspaceId'] === 'string' ? event['workspaceId'] : null,
+        sessionId: typeof event['sessionId'] === 'string' ? event['sessionId'] : null,
+        runId: typeof event['runId'] === 'string' ? event['runId'] : null,
+        taskId: typeof event['taskId'] === 'string' ? event['taskId'] : null,
+        dispatchId: typeof event['dispatchId'] === 'string' ? event['dispatchId'] : null,
         agent: String(event['agent'] ?? ''),
       });
       return decision.action === 'deny' ? { deny: decision.deny } : next(event);
@@ -769,6 +2211,11 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         const retried = await store.loadWithStatus();
         if (retried.healthy) {
           state = retried.state;
+          rotationEngine.hydrateState({
+            coordinatorGenerations: state.coordinatorGenerations ?? {},
+            activeRotations: state.activeRotations ?? {},
+            retiredRunIds: state.retiredRunIds ?? [],
+          });
           storageHealthy = true;
           storageLoadError = null;
           audit = new AuditLogger({}, state.auditEntries);
@@ -937,29 +2384,46 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         }
       }
 
-      // 4a. Discover coordinators for active Runs only (Runs that currently have at least one monitored worker)
+      // 4a. Discover coordinators using strict agent session list (Gap #1 & Gap #2).
+      // On strict list failure, NEVER wipe existing `latestCoordinators` or assume 0 sessions.
       let latestAgentSessions: ReadonlyMap<string, AgentSessionMetadata> = new Map();
+      lastSessionListOk = false;
       if (lastError === null) {
         try {
-          latestAgentSessions = await orchBridge.listAgentSessionMetadata();
-          const activeByRun = new Map<string, OrchestrationWorkerSnapshot[]>();
-          for (const w of latestWorkers) {
-            if (!w.runId) continue;
-            const isRelevant =
-              w.liveness === 'live' ||
-              w.outcome === 'in_progress' ||
-              state.trackedOrchestration[w.dispatchId] !== undefined;
-            if (!isRelevant) continue;
-            const list = activeByRun.get(w.runId) ?? [];
-            list.push(w);
-            activeByRun.set(w.runId, list);
-          }
-
-          if (activeByRun.size === 0) {
-            latestCoordinators = [];
+          const sessionListRes = await orchBridge.listAgentSessionMetadataStrict();
+          if (!sessionListRes.ok) {
+            const safeErr = redactSensitiveText(sessionListRes.error);
+            if (safeErr !== lastLoggedSessionListError) {
+              lastLoggedSessionListError = safeErr;
+              audit.record({
+                eventKind: 'system',
+                targetRef: 'agent_sessions',
+                reasonCodes: ['agent_session_list_failed'],
+                outcome: `Strict agent session list failed; preserving tracked coordinators (${safeErr})`,
+                dryRun: state.config.dryRun,
+              });
+            }
           } else {
+            lastSessionListOk = true;
+            lastLoggedSessionListError = null;
+            latestAgentSessions = sessionListRes.sessions;
+
+            const activeByRun = new Map<string, OrchestrationWorkerSnapshot[]>();
+            for (const w of latestWorkers) {
+              if (!w.runId) continue;
+              const isRelevant =
+                w.liveness === 'live' ||
+                w.outcome === 'in_progress' ||
+                state.trackedOrchestration[w.dispatchId] !== undefined;
+              if (!isRelevant) continue;
+              const list = activeByRun.get(w.runId) ?? [];
+              list.push(w);
+              activeByRun.set(w.runId, list);
+            }
+
             const sessions = latestAgentSessions;
-            const coords: PanelCoordinatorView[] = [];
+            const prevCoordByRun = new Map(latestCoordinators.map((c) => [c.runId, c]));
+            const nextCoordsByRun = new Map<string, PanelCoordinatorView>();
 
             for (const [runId, runWorkers] of activeByRun) {
               const projectName = runWorkers.find((w) => w.projectName)?.projectName ?? null;
@@ -1009,38 +2473,90 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
                 }
               }
 
-              if (matched) {
-                coords.push({
-                  runId,
-                  projectName: matched.repo ?? projectName,
-                  workspaceName: matched.workspace,
-                  worktreeId: matched.worktreeId,
-                  sessionId: matched.orcaSessionId,
-                  agent: matched.agent,
-                  state: matched.state,
-                  threadTitle: matched.title,
-                  activeWorkerCount: runWorkers.length,
-                });
-              } else {
-                let objective = runObjectiveCache.get(runId) ?? null;
-                if (!objective) {
-                  objective = await orchBridge.getRunObjective(runId);
-                  if (objective) runObjectiveCache.set(runId, objective);
-                }
-                coords.push({
-                  runId,
-                  projectName,
-                  workspaceName: null,
-                  worktreeId: runWorkers[0]?.worktreeId ?? null,
-                  sessionId: null,
-                  agent: null,
-                  state: null,
-                  threadTitle: objective,
-                  activeWorkerCount: runWorkers.length,
-                });
-              }
+              const view: PanelCoordinatorView = matched
+                ? {
+                    runId,
+                    projectName: matched.repo ?? projectName,
+                    workspaceName: matched.workspace,
+                    worktreeId: matched.worktreeId,
+                    sessionId: matched.orcaSessionId,
+                    agent: matched.agent,
+                    state: matched.state,
+                    threadTitle: matched.title,
+                    activeWorkerCount: runWorkers.length,
+                  }
+                : {
+                    runId,
+                    projectName,
+                    workspaceName: null,
+                    worktreeId: runWorkers[0]?.worktreeId ?? null,
+                    sessionId: null,
+                    agent: null,
+                    state: null,
+                    threadTitle: await (async () => {
+                      let objective = runObjectiveCache.get(runId) ?? null;
+                      if (!objective) {
+                        objective = await orchBridge.getRunObjective(runId);
+                        if (objective) runObjectiveCache.set(runId, objective);
+                      }
+                      return objective;
+                    })(),
+                    activeWorkerCount: runWorkers.length,
+                  };
+              nextCoordsByRun.set(runId, view);
+
+              // Persist CoordinatorGenerationBinding (Gap #1)
+              const bindingProjectId = view.projectName ?? runId;
+              const existingBinding = rotationEngine.getCoordinatorBinding(bindingProjectId, runId);
+              const coordIdentity = inferOrchestrationWorkerIdentity(view.agent, null, claudeRoutedToZai);
+              const binding: CoordinatorGenerationBinding = {
+                projectId: bindingProjectId,
+                worktreeId: view.worktreeId ?? existingBinding?.worktreeId ?? '',
+                runId,
+                coordinatorSessionId: view.sessionId ?? existingBinding?.coordinatorSessionId ?? null,
+                coordinatorHandle: existingBinding?.coordinatorHandle ?? null,
+                harness: coordIdentity.harness || existingBinding?.harness || 'unknown',
+                provider: coordIdentity.provider || existingBinding?.provider || 'unknown',
+                accountFingerprint: existingBinding?.accountFingerprint ?? null,
+                model: existingBinding?.model ?? null,
+                effort: existingBinding?.effort ?? null,
+                surface: existingBinding?.surface ?? 'chat',
+                generation: existingBinding?.generation ?? 1,
+                status: existingBinding?.status ?? 'active',
+                updatedAt: nowWall,
+              };
+              rotationEngine.registerCoordinatorBinding(binding);
             }
-            latestCoordinators = coords;
+
+            // Preserve persistent non-retired bindings even when activeWorkerCount === 0 (Gap #1)
+            for (const binding of rotationEngine.listCoordinatorBindings()) {
+              if (binding.status === 'retired') continue;
+              if (nextCoordsByRun.has(binding.runId)) continue;
+              const prev = prevCoordByRun.get(binding.runId);
+              const liveSession = binding.coordinatorSessionId
+                ? sessions.get(binding.coordinatorSessionId) ?? null
+                : null;
+              nextCoordsByRun.set(binding.runId, {
+                runId: binding.runId,
+                projectName: liveSession?.repo ?? prev?.projectName ?? binding.projectId,
+                workspaceName: liveSession?.workspace ?? prev?.workspaceName ?? null,
+                worktreeId: liveSession?.worktreeId ?? prev?.worktreeId ?? (binding.worktreeId || null),
+                sessionId: liveSession?.orcaSessionId ?? binding.coordinatorSessionId ?? prev?.sessionId ?? null,
+                agent: liveSession?.agent ?? prev?.agent ?? (binding.harness || null),
+                state: liveSession?.state ?? (binding.status === 'active' ? prev?.state ?? null : binding.status),
+                threadTitle: liveSession?.title ?? prev?.threadTitle ?? null,
+                activeWorkerCount: 0,
+              });
+            }
+
+            latestCoordinators = Array.from(nextCoordsByRun.values());
+            const exportedEngine = rotationEngine.exportState();
+            state = {
+              ...state,
+              coordinatorGenerations: exportedEngine.coordinatorGenerations,
+              activeRotations: exportedEngine.activeRotations,
+              retiredRunIds: [...(exportedEngine.retiredRunIds ?? [])],
+            };
           }
         } catch {
           // Keep previous coordinator list on transient lookup failure
@@ -1165,7 +2681,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
                 snapshots: latestSnapshots,
                 quotaRules: state.config.quotaRules,
               });
-              const notified = await orchBridge.wakeRunCoordinator(
+              const notified = await fencedOrchBridge.wakeRunCoordinator(
                 runId,
                 handoff.subject,
                 handoff.body,
@@ -1185,7 +2701,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         }
 
         // 4a-2. Reconcile standalone Native Chat sessions (interrupt via --now & auto-resume after reset/clear)
-        if (latestAgentSessions.size > 0) {
+        if (lastSessionListOk && latestAgentSessions.size > 0) {
           const excludedSessionIds = new Set<string>();
           for (const w of latestWorkers) {
             if (w.sessionId) excludedSessionIds.add(w.sessionId);
@@ -1242,7 +2758,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       }
 
       // Build panel view for active or tracked standalone chats
-      if (lastError === null && latestAgentSessions.size > 0) {
+      if (lastError === null && lastSessionListOk && latestAgentSessions.size > 0) {
         const excluded = new Set<string>();
         for (const w of latestWorkers) {
           if (w.sessionId) excluded.add(w.sessionId);
@@ -1347,7 +2863,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       }
       if (!latestLegacyConflict.active && state.config.autoResume) {
         for (const req of healthEval.coordinatorWakeRequests) {
-          const woke = await orchBridge.wakeRunCoordinator(
+          const woke = await fencedOrchBridge.wakeRunCoordinator(
             req.runId,
             `Usage Guard: ${req.provider} 5h枠リセット完了 — 停止中Worker確認`,
             `${req.provider} の5時間枠（前回ピーク ${Math.round(req.peakUsedPercent)}%）がリセットされました。未追跡のまま in_progress (done) になっている Worker (${req.dispatchIds.join(', ')}) を確認し、429等で中断していたものがあれば再開してください（意図的に待機させているものはそのままにしてください）。`,
@@ -1382,6 +2898,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         state.config.autoResume &&
         !latestLegacyConflict.active &&
         lastError === null &&
+        lastSessionListOk &&
         latestAgentSessions.size > 0
       ) {
         const candidates = Array.from(latestAgentSessions.values()).map((s) => {
@@ -1451,6 +2968,36 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
             .catch(() => {});
         }
       }
+
+      // 4d. Zero-inference Context Observation & Rotation Safety Gate Reconciliation (NO extra timer, NO AI calls)
+      try {
+        const knownSessionIds = new Set<string>();
+        for (const c of latestCoordinators) {
+          if (c.sessionId) knownSessionIds.add(c.sessionId);
+        }
+        for (const w of latestWorkers) {
+          if (w.sessionId) knownSessionIds.add(w.sessionId);
+        }
+        for (const sid of latestAgentSessions.keys()) {
+          knownSessionIds.add(sid);
+        }
+        contextGuardRuntime.collectObservations({
+          knownSessionIds,
+          knownWorkspacePaths: getKnownWorkspaceRoots(),
+          claudeRoutedToZai,
+          now: nowWall,
+        });
+      } catch {
+        // Context observation is strictly best-effort and never blocks Usage Guard ticks
+      }
+      contextGuardRuntime.reconcileRotations(nowWall);
+
+      const exportedAfterReconcile = rotationEngine.exportState();
+      state = {
+        ...state,
+        coordinatorGenerations: exportedAfterReconcile.coordinatorGenerations,
+        activeRotations: exportedAfterReconcile.activeRotations,
+      };
 
       lastTickCompletedAt = nowWall;
       await persistState(nowWall);
@@ -1734,7 +3281,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
               `また in_progress (done) のまま待機している Worker (${info.idleDispatchIds.join(', ')}) があれば確認し、再開対象を動かしてください。`,
             );
           }
-          const ok = await orchBridge.wakeRunCoordinator(
+          const ok = await fencedOrchBridge.wakeRunCoordinator(
             runId,
             'Usage Guard: 緊急停止解除・強制リスタート — 停止中Workerを再開してください',
             lines.join('\n'),
@@ -2036,6 +3583,27 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         }
         return buildDashboard(Date.now());
       }),
+      orca.panels.handle('context.setConfig', (input) =>
+        contextGuardRuntime.handleSetConfig(input),
+      ),
+      orca.panels.handle('context.runMigrationDryRun', (input) =>
+        contextGuardRuntime.handleRunMigrationDryRun(input),
+      ),
+      orca.panels.handle('context.applyMigration', (input) =>
+        contextGuardRuntime.handleApplyMigration(input),
+      ),
+      orca.panels.handle('context.rollbackMigration', (input) =>
+        contextGuardRuntime.handleRollbackMigration(input),
+      ),
+      orca.panels.handle('context.requestRotation', (input) =>
+        contextGuardRuntime.handleRequestRotation(input),
+      ),
+      orca.panels.handle('context.confirmOldFence', (input) =>
+        contextGuardRuntime.handleConfirmOldFence(input),
+      ),
+      orca.panels.handle('context.cancelRotation', (input) =>
+        contextGuardRuntime.handleCancelRotation(input),
+      ),
     );
   }
 

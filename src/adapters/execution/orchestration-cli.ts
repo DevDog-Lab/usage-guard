@@ -54,6 +54,51 @@ export interface AgentSessionMetadata {
   readonly updatedAt: number | null;
 }
 
+export interface AgentLaunchParams {
+  readonly agent: string;
+  readonly worktreeId: string;
+  readonly surface?: 'chat' | 'terminal' | null;
+  readonly model?: string | null;
+  readonly effort?: string | null;
+  readonly prompt?: string | null;
+  readonly retryLaunchOperationId?: string | null;
+  readonly focus?: boolean;
+}
+
+export interface AgentLaunchReceipt {
+  readonly kind: string | null;
+  readonly orcaSessionId: string | null;
+  readonly terminalHandle: string | null;
+  readonly operationId: string | null;
+  readonly detail: string | null;
+}
+
+export interface WorkerReleaseReceipt {
+  readonly dispatchId: string;
+  readonly state: string;
+  readonly processAction: string | null;
+}
+
+export interface RunCreateReceipt {
+  readonly runId: string;
+  readonly objective: string | null;
+  readonly status: string | null;
+}
+
+export interface OrchestrationTaskRecord {
+  readonly id: string;
+  readonly status: string;
+  readonly title: string | null;
+  readonly dependsOn: readonly string[];
+}
+
+export interface OrchestrationGateRecord {
+  readonly id: string;
+  readonly taskId: string | null;
+  readonly status: string;
+  readonly title: string | null;
+}
+
 /**
  * Extracts unique Native Chat coordinator `orcaSessionId` candidates from `orca orchestration inbox`
  * messages addressed to a worker dispatch (`from: "orca_session_id:<uuid>"`), newest first.
@@ -207,7 +252,9 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
       if (!isRecord(parsed) || parsed['ok'] !== true) {
         const errObj = isRecord(parsed) && isRecord(parsed['error']) ? parsed['error'] : {};
         const errData = isRecord(errObj['data']) ? errObj['data'] : {};
-        const reqId = asStringOrNull(errData['orchestrationRequestId']);
+        const reqId =
+          asStringOrNull(errData['operationId']) ??
+          asStringOrNull(errData['orchestrationRequestId']);
         const msg = asStringOrNull(errObj['message']) ?? 'orca_cli_error';
         throw new OrchestrationMutationError(msg, reqId, false);
       }
@@ -222,7 +269,8 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
             const errData = isRecord(parsed['error']['data']) ? parsed['error']['data'] : {};
             throw new OrchestrationMutationError(
               asStringOrNull(parsed['error']['message']) ?? e.message,
-              asStringOrNull(errData['orchestrationRequestId']),
+              asStringOrNull(errData['operationId']) ??
+                asStringOrNull(errData['orchestrationRequestId']),
               Boolean(e.killed),
             );
           }
@@ -240,12 +288,117 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
     }
   }
 
-  async listAgentSessionMetadata(): Promise<ReadonlyMap<string, AgentSessionMetadata>> {
+  /**
+   * Gap #2 fix: strict variant that distinguishes CLI failure from an empty session list.
+   */
+  async listAgentSessionMetadataStrict(): Promise<
+    | { readonly ok: true; readonly sessions: ReadonlyMap<string, AgentSessionMetadata> }
+    | { readonly ok: false; readonly error: string }
+  > {
     try {
       const result = await this.runJson(['agent', 'list', '--environment', 'local', '--json']);
-      return parseAgentSessionMetadata(result);
-    } catch {
-      return new Map();
+      if (!Array.isArray(result['sessions']) && !Array.isArray(result['agents'])) {
+        return { ok: false, error: 'malformed_response_shape' };
+      }
+      return { ok: true, sessions: parseAgentSessionMetadata(result) };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'agent_list_failed',
+      };
+    }
+  }
+
+  async listAgentSessionMetadata(): Promise<ReadonlyMap<string, AgentSessionMetadata>> {
+    const res = await this.listAgentSessionMetadataStrict();
+    return res.ok ? res.sessions : new Map();
+  }
+
+  async launchFreshAgent(params: AgentLaunchParams): Promise<AgentLaunchReceipt> {
+    const args = buildAgentLaunchArgs(params);
+    const result = await this.runJson(args);
+    const outcome = isRecord(result['outcome']) ? result['outcome'] : {};
+    const receipt = isRecord(result['receipt']) ? result['receipt'] : {};
+    const session = isRecord(result['session']) ? result['session'] : {};
+    const terminal = isRecord(result['terminal']) ? result['terminal'] : {};
+    return {
+      kind: asStringOrNull(outcome['kind']) ?? asStringOrNull(result['kind']),
+      orcaSessionId:
+        asStringOrNull(result['orcaSessionId']) ??
+        asStringOrNull(session['orcaSessionId']) ??
+        asStringOrNull(outcome['orcaSessionId']),
+      terminalHandle:
+        asStringOrNull(result['terminalHandle']) ??
+        asStringOrNull(terminal['handle']) ??
+        asStringOrNull(outcome['terminalHandle']),
+      operationId:
+        asStringOrNull(result['operationId']) ??
+        asStringOrNull(receipt['operationId']),
+      detail: asStringOrNull(receipt['detail']),
+    };
+  }
+
+  async releaseWorker(
+    dispatchId: string,
+    retryRequestId?: string | null,
+  ): Promise<WorkerReleaseReceipt> {
+    const args = buildWorkerReleaseArgs(dispatchId, retryRequestId);
+    const result = await this.runJson(args);
+    return {
+      dispatchId: asStringOrNull(result['dispatchId']) ?? dispatchId,
+      state: asStringOrNull(result['state']) ?? 'unknown',
+      processAction: asStringOrNull(result['processAction']),
+    };
+  }
+
+  async createRun(
+    objective: string,
+    callerHandle?: string | null,
+    retryRequestId?: string | null,
+  ): Promise<RunCreateReceipt> {
+    const args = buildRunCreateArgs(objective, callerHandle, retryRequestId);
+    const result = await this.runJson(args);
+    const run = isRecord(result['run']) ? result['run'] : result;
+    return {
+      runId: asStringOrNull(run['id']) ?? asStringOrNull(result['runId']) ?? '',
+      objective: asStringOrNull(run['objective']),
+      status: asStringOrNull(run['status']),
+    };
+  }
+
+  async listRunTasksStrict(runId: string): Promise<
+    | { readonly ok: true; readonly tasks: readonly OrchestrationTaskRecord[] }
+    | { readonly ok: false; readonly error: string }
+  > {
+    try {
+      const result = await this.runJson(buildTaskListArgs(runId));
+      if (!Array.isArray(result['tasks'])) {
+        return { ok: false, error: 'malformed_response_shape' };
+      }
+      return { ok: true, tasks: parseOrchestrationTaskList(result) };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'task_list_failed',
+      };
+    }
+  }
+
+  async listRunGatesStrict(runId: string): Promise<
+    | { readonly ok: true; readonly gates: readonly OrchestrationGateRecord[] }
+    | { readonly ok: false; readonly error: string }
+  > {
+    try {
+      const result = await this.runJson(buildGateListArgs(runId));
+      if (!Array.isArray(result['gates'])) {
+        return { ok: false, error: 'malformed_response_shape' };
+      }
+      return { ok: true, gates: parseOrchestrationGateList(result) };
+    } catch (err) {
+      return {
+        ok: false,
+        error: err instanceof Error ? err.message : 'gate_list_failed',
+      };
     }
   }
 
@@ -663,4 +816,136 @@ export function buildWorkerStartRetryArgs(params: {
   }
   args.push('--json');
   return args;
+}
+
+/**
+ * Pure argument builder for `orca agent launch`.
+ * Strictly enforces `--effort` ONLY when `--model` is present, and preserves `--retry-launch`
+ * idempotency on timeout/ambiguous errors.
+ */
+export function buildAgentLaunchArgs(params: AgentLaunchParams): readonly string[] {
+  const args = [
+    'agent',
+    'launch',
+    '--environment',
+    'local',
+    '--agent',
+    params.agent,
+    '--worktree',
+    `id:${params.worktreeId}`,
+  ];
+  if (params.surface) {
+    args.push('--surface', params.surface);
+  }
+  if (params.model) {
+    args.push('--model', params.model);
+    if (params.effort) {
+      args.push('--effort', params.effort);
+    }
+  }
+  if (params.prompt) {
+    args.push('--prompt', params.prompt);
+  }
+  if (params.retryLaunchOperationId) {
+    args.push('--retry-launch', params.retryLaunchOperationId);
+  }
+  if (params.focus) {
+    args.push('--focus');
+  }
+  args.push('--json');
+  return args;
+}
+
+export function buildWorkerReleaseArgs(
+  dispatchId: string,
+  retryRequestId?: string | null,
+): readonly string[] {
+  const args = [
+    'orchestration',
+    'worker-release',
+    '--environment',
+    'local',
+    '--dispatch',
+    dispatchId,
+  ];
+  if (retryRequestId) {
+    args.push('--retry-request', retryRequestId);
+  }
+  args.push('--json');
+  return args;
+}
+
+export function buildRunCreateArgs(
+  objective: string,
+  callerHandle?: string | null,
+  retryRequestId?: string | null,
+): readonly string[] {
+  const args = [
+    'orchestration',
+    'run-create',
+    '--environment',
+    'local',
+    '--objective',
+    objective,
+  ];
+  if (callerHandle) {
+    args.push('--from', callerHandle);
+  }
+  if (retryRequestId) {
+    args.push('--retry-request', retryRequestId);
+  }
+  args.push('--json');
+  return args;
+}
+
+export function buildTaskListArgs(runId: string): readonly string[] {
+  return ['orchestration', 'task-list', '--environment', 'local', '--run', runId, '--json'];
+}
+
+export function buildGateListArgs(runId: string): readonly string[] {
+  return ['orchestration', 'gate-list', '--environment', 'local', '--run', runId, '--json'];
+}
+
+export function parseOrchestrationTaskList(payload: unknown): readonly OrchestrationTaskRecord[] {
+  if (!isRecord(payload)) return [];
+  const result = isRecord(payload['result']) ? payload['result'] : payload;
+  const rawTasks = Array.isArray(result['tasks']) ? result['tasks'] : [];
+  const tasks: OrchestrationTaskRecord[] = [];
+  for (const item of rawTasks) {
+    if (!isRecord(item)) continue;
+    const id = asStringOrNull(item['id']);
+    if (!id) continue;
+    const rawDeps = Array.isArray(item['dependsOn'])
+      ? item['dependsOn']
+      : Array.isArray(item['depends_on'])
+        ? item['depends_on']
+        : [];
+    const dependsOn = rawDeps.filter((d): d is string => typeof d === 'string' && d.trim().length > 0);
+    tasks.push({
+      id,
+      status: asStringOrNull(item['status']) ?? 'unknown',
+      title: asStringOrNull(item['title']),
+      dependsOn,
+    });
+  }
+  return tasks;
+}
+
+export function parseOrchestrationGateList(payload: unknown): readonly OrchestrationGateRecord[] {
+  if (!isRecord(payload)) return [];
+  const result = isRecord(payload['result']) ? payload['result'] : payload;
+  const rawGates = Array.isArray(result['gates']) ? result['gates'] : [];
+  const gates: OrchestrationGateRecord[] = [];
+  for (const item of rawGates) {
+    if (!isRecord(item)) continue;
+    const id = asStringOrNull(item['id']);
+    if (!id) continue;
+    gates.push({
+      id,
+      taskId: asStringOrNull(item['taskId']) ?? asStringOrNull(item['task_id']),
+      status: asStringOrNull(item['status']) ?? 'unknown',
+      title: asStringOrNull(item['title']),
+    });
+  }
+  return gates;
 }

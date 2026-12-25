@@ -4,7 +4,16 @@
  */
 import type { AgentCapabilityMatrixEntry } from './adapters/usage/types.ts';
 import type { AuditEntry } from './core/audit.ts';
-import type { PersistedUserConfig } from './core/store.ts';
+import type { ContextObservation } from './core/context-types.ts';
+import type {
+  CoordinatorGenerationBinding,
+  GenerationRotationRecord,
+} from './core/generation-rotation.ts';
+import type {
+  ContextGuardConfig,
+  PersistedUserConfig,
+  ProjectMigrationStatus,
+} from './core/store.ts';
 import type {
   FreshnessAssessment,
   QuotaLatchState,
@@ -103,6 +112,33 @@ export interface PanelStandaloneChatView {
   readonly holdReason: string | null;
 }
 
+export interface ProjectMigrationSummaryView {
+  readonly projectRoot: string;
+  readonly status: ProjectMigrationStatus;
+  readonly lastDryRunAt: number | null;
+  readonly lastAppliedAt: number | null;
+  readonly backupManifestPath: string | null;
+  readonly estimatedTokenSavings: number | null;
+  readonly lastError: string | null;
+  readonly conflictsCount: number;
+}
+
+export interface ContextGuardEfficacyView {
+  readonly zeroChangeSkips: number;
+  readonly archivedTasksCount: number;
+  readonly estimatedMigrationSavingsTokens: number;
+  readonly monitoringAiCalls: 0;
+}
+
+export interface ContextGuardDashboardSummary {
+  readonly config: ContextGuardConfig;
+  readonly coordinatorBindings: readonly CoordinatorGenerationBinding[];
+  readonly observations: readonly ContextObservation[];
+  readonly rotations: readonly GenerationRotationRecord[];
+  readonly migrations: readonly ProjectMigrationSummaryView[];
+  readonly efficacy: ContextGuardEfficacyView;
+}
+
 export interface DashboardSnapshot {
   readonly generatedAt: number;
   readonly statusKind: StatusBarStateKind;
@@ -120,4 +156,5 @@ export interface DashboardSnapshot {
   readonly supportMatrix: readonly AgentCapabilityMatrixEntry[];
   readonly auditEntries: readonly AuditEntry[];
   readonly lastError: string | null;
+  readonly contextGuard?: ContextGuardDashboardSummary;
 }

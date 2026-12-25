@@ -1,3 +1,4 @@
+import type { ContextCapabilitySupport } from '../../core/context-types.ts';
 import type { UsageSnapshot, VerificationTier } from '../../core/types.ts';
 
 export interface UsageProviderAdapter {
@@ -24,6 +25,8 @@ export interface AgentCapabilityMatrixEntry {
     readonly tier: VerificationTier;
     readonly notes: string;
   };
+  /** Optional REQ-01/REQ-05 context observation and rotation lifecycle capability matrix. */
+  readonly contextSupport?: ContextCapabilitySupport;
 }
 
 /**
@@ -48,6 +51,15 @@ export const AGENT_CAPABILITY_MATRIX: readonly AgentCapabilityMatrixEntry[] = [
       tier: 'mock-verified',
       notes: 'Terminal interrupt & resume pending isolated live CLI verification.',
     },
+    contextSupport: {
+      contextObservation: 'partial',
+      cacheObservation: 'partial',
+      freshSessionLaunch: 'partial',
+      safeRetirementFence: 'partial',
+      documentManagement: 'unknown',
+      tier: 'mock-verified',
+      notes: 'Codex JSONL token_count parser implemented (model_context_window, last/total usage, cached_input_tokens); live rotation & retirement fence pending verification.',
+    },
   },
   {
     id: 'claude-zai-glm',
@@ -65,6 +77,15 @@ export const AGENT_CAPABILITY_MATRIX: readonly AgentCapabilityMatrixEntry[] = [
       sessionRestore: true,
       tier: 'mock-verified',
       notes: 'Requires verified launch provenance; terminal interrupt pending isolated live verification.',
+    },
+    contextSupport: {
+      contextObservation: 'partial',
+      cacheObservation: 'partial',
+      freshSessionLaunch: 'partial',
+      safeRetirementFence: 'partial',
+      documentManagement: 'unknown',
+      tier: 'mock-verified',
+      notes: 'Claude Code JSONL parser implemented; Z.ai GLM V1/V2 cache pricing & TTL remain unverified (never assumed Anthropic).',
     },
   },
   {
@@ -84,6 +105,15 @@ export const AGENT_CAPABILITY_MATRIX: readonly AgentCapabilityMatrixEntry[] = [
       tier: 'mock-verified',
       notes: 'Terminal interrupt & resume pending isolated live CLI verification.',
     },
+    contextSupport: {
+      contextObservation: 'unknown',
+      cacheObservation: 'unknown',
+      freshSessionLaunch: 'unknown',
+      safeRetirementFence: 'unknown',
+      documentManagement: 'unknown',
+      tier: 'schema-only',
+      notes: 'ZCode session context telemetry format not yet verified.',
+    },
   },
   {
     id: 'antigravity',
@@ -102,6 +132,15 @@ export const AGENT_CAPABILITY_MATRIX: readonly AgentCapabilityMatrixEntry[] = [
       tier: 'mock-verified',
       notes: 'Terminal interrupt & resume pending isolated live CLI verification.',
     },
+    contextSupport: {
+      contextObservation: 'partial',
+      cacheObservation: 'unsupported',
+      freshSessionLaunch: 'partial',
+      safeRetirementFence: 'partial',
+      documentManagement: 'unknown',
+      tier: 'mock-verified',
+      notes: 'Sanitized per-session statusline snapshots supported when emitted by official statusline; cache token counts not exposed.',
+    },
   },
   {
     id: 'claude-anthropic',
@@ -119,6 +158,15 @@ export const AGENT_CAPABILITY_MATRIX: readonly AgentCapabilityMatrixEntry[] = [
       sessionRestore: true,
       tier: 'mock-verified',
       notes: 'Includes agent.tool.before defense-in-depth hook.',
+    },
+    contextSupport: {
+      contextObservation: 'partial',
+      cacheObservation: 'partial',
+      freshSessionLaunch: 'partial',
+      safeRetirementFence: 'partial',
+      documentManagement: 'unknown',
+      tier: 'mock-verified',
+      notes: 'Claude Code JSONL parser implemented; live Anthropic account pricing/telemetry unverified.',
     },
   },
   {
@@ -263,6 +311,15 @@ export const AGENT_CAPABILITY_MATRIX: readonly AgentCapabilityMatrixEntry[] = [
       sessionRestore: false,
       tier: 'unsupported',
       notes: 'Orca Host API 1.10 provides no native Chat interrupt or restore API (read-only visibility only).',
+    },
+    contextSupport: {
+      contextObservation: 'partial',
+      cacheObservation: 'unknown',
+      freshSessionLaunch: 'supported',
+      safeRetirementFence: 'partial',
+      documentManagement: 'unknown',
+      tier: 'schema-only',
+      notes: 'Fresh launch supported via `orca agent launch --surface chat`; Orca 1.4.321 lacks `orca agent close` / `run-close` CLI so fail-closed retirement fence is required; context observation is partial via JSONL/statusline where available.',
     },
   },
 ];

@@ -1,0 +1,920 @@
+import assert from 'node:assert/strict';
+import { spawnSync } from 'node:child_process';
+import {
+  appendFileSync,
+  mkdtempSync,
+  readFileSync,
+  renameSync,
+  rmSync,
+  statSync,
+  unlinkSync,
+  writeFileSync,
+} from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join, resolve } from 'node:path';
+import { describe, it } from 'node:test';
+import {
+  listAntigravitySessionContexts,
+  parseAntigravitySessionContext,
+  parseClaudeJsonlLines,
+  parseCodexJsonlLines,
+  readClaudeSessionContext,
+  readCodexSessionContext,
+} from '../src/adapters/context/telemetry.ts';
+import { AGENT_CAPABILITY_MATRIX } from '../src/adapters/usage/types.ts';
+import {
+  detectPrefixInvalidationFactors,
+  evaluateRotationEconomics,
+  resolveProviderCacheProfile,
+} from '../src/core/cache-policy.ts';
+
+describe('Claude Code JSONL context parser & incremental reader', () => {
+  it('separates current turn occupancy from cumulative totals, handles cache tokens, dedup, and redacts content', () => {
+    const lines = [
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'sess-claude-1',
+        cwd: '/repo/app',
+        version: '2.1.0',
+        timestamp: '2026-12-25T07:00:00Z',
+        requestId: 'req-1',
+        message: {
+          id: 'msg-1',
+          model: 'glm-5',
+          content: [{ type: 'text', text: 'TOP_SECRET_PROMPT_OUTPUT' }],
+          usage: {
+            input_tokens: 1000,
+            output_tokens: 200,
+            cache_read_input_tokens: 9000,
+            cache_creation_input_tokens: 500,
+            cache_creation: { ephemeral_5m_input_tokens: 500 },
+          },
+        },
+      }),
+      // Duplicate of msg-1 must be ignored
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'sess-claude-1',
+        timestamp: '2026-12-25T07:00:01Z',
+        requestId: 'req-1',
+        message: {
+          id: 'msg-1',
+          model: 'glm-5',
+          usage: {
+            input_tokens: 1000,
+            output_tokens: 200,
+            cache_read_input_tokens: 9000,
+            cache_creation_input_tokens: 500,
+          },
+        },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'sess-claude-1',
+        cwd: '/repo/app',
+        timestamp: '2026-12-25T07:01:00Z',
+        requestId: 'req-2',
+        message: {
+          id: 'msg-2',
+          model: 'glm-5',
+          usage: {
+            input_tokens: 2000,
+            output_tokens: 300,
+            cache_read_input_tokens: 10000,
+            cache_creation_input_tokens: 0,
+          },
+        },
+      }),
+    ];
+
+    const { observation } = parseClaudeJsonlLines(lines, {
+      provider: 'zai-glm',
+      accountFingerprint: 'cfg:abc123',
+      modelContextWindow: 200_000,
+      autoCompactThresholdRatio: 0.85,
+    });
+
+    // Harness 'claude' with provider 'zai-glm' must NEVER assume 'anthropic'.
+    assert.equal(observation.correlation.provider, 'zai-glm');
+    assert.equal(observation.correlation.sessionId, 'sess-claude-1');
+    assert.equal(observation.correlation.model, 'glm-5');
+    assert.equal(observation.provenance.source, 'claude-jsonl');
+    assert.equal(observation.provenance.confidence, 'measured');
+    assert.equal(observation.provenance.cliVersion, '2.1.0');
+
+    // Current turn occupancy = msg-2 input(2000) + cache_read(10000) + cache_write(0) = 12000
+    assert.equal(observation.currentContextTokens, 12_000);
+    assert.equal(observation.occupancyRatio, 12_000 / 200_000);
+
+    // Cumulative totals strictly separated from current occupancy (msg-1 counted once!)
+    assert.equal(observation.cumulativeSessionTokens.input, 3_000);
+    assert.equal(observation.cumulativeSessionTokens.output, 500);
+    assert.equal(observation.cumulativeSessionTokens.cacheRead, 19_000);
+    assert.equal(observation.cumulativeSessionTokens.cacheWrite, 500);
+    assert.equal(observation.cumulativeSessionTokens.reasoning, null);
+    assert.equal(observation.cumulativeSessionTokens.total, 23_000);
+
+    // Cache telemetry on latest turn
+    assert.equal(observation.cache.cacheReadTokens, 10_000);
+    assert.equal(observation.cache.cacheWriteTokens, 0);
+    assert.equal(observation.cache.uncachedInputTokens, 2_000);
+    assert.equal(observation.cache.cacheHitRatio, 10_000 / 12_000);
+    assert.equal(observation.cache.ttlSeconds, 300);
+    assert.equal(observation.cache.confidence, 'measured');
+
+    // Ensure message content is never retained.
+    assert.equal(JSON.stringify(observation).includes('TOP_SECRET_PROMPT_OUTPUT'), false);
+  });
+
+  it('handles compact_boundary with null postCompactTokens (never coerced to 0) and microcompact_boundary', () => {
+    const lines = [
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'sess-c2',
+        timestamp: '2026-12-25T07:00:00Z',
+        message: {
+          id: 'm1',
+          usage: {
+            input_tokens: 5000,
+            cache_read_input_tokens: 150_000,
+            output_tokens: 100,
+          },
+        },
+      }),
+      JSON.stringify({
+        type: 'system',
+        subtype: 'compact_boundary',
+        uuid: 'cb-1',
+        sessionId: 'sess-c2',
+        timestamp: '2026-12-25T07:02:00Z',
+        compactMetadata: {
+          trigger: 'auto',
+          preTokens: 155_000,
+        },
+      }),
+    ];
+
+    const { observation } = parseClaudeJsonlLines(lines, {
+      provider: 'anthropic',
+      modelContextWindow: 200_000,
+    });
+
+    assert.equal(observation.compactionCount, 1);
+    assert.equal(observation.lastCompaction?.trigger, 'auto');
+    assert.equal(observation.lastCompaction?.preCompactTokens, 155_000);
+    assert.equal(observation.lastCompaction?.postCompactTokens, null);
+    // Post-compact current context MUST be null, NEVER 0.
+    assert.equal(observation.currentContextTokens, null);
+    assert.equal(observation.occupancyRatio, null);
+    assert.ok(observation.cache.invalidationReasons.includes('compact_boundary'));
+  });
+
+  it('handles missing usage fields as null (never 0) and session_id rollover', () => {
+    const lines = [
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'sess-a',
+        timestamp: '2026-12-25T07:00:00Z',
+        message: {
+          id: 'm1',
+          usage: { input_tokens: 1000 },
+        },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'sess-b',
+        timestamp: '2026-12-25T07:05:00Z',
+        message: {
+          id: 'm2',
+          usage: { input_tokens: 400 },
+        },
+      }),
+    ];
+
+    const { observation } = parseClaudeJsonlLines(lines, { provider: 'zai-glm' });
+    assert.equal(observation.correlation.sessionId, 'sess-b');
+    assert.equal(observation.currentContextTokens, 400);
+    assert.equal(observation.cumulativeSessionTokens.input, 400);
+    assert.equal(observation.cumulativeSessionTokens.cacheRead, null);
+    assert.equal(observation.cumulativeSessionTokens.cacheWrite, null);
+    assert.equal(observation.cache.confidence, 'unknown');
+    assert.ok(observation.cache.invalidationReasons.includes('session_id_rollover'));
+  });
+
+  it('tails incrementally and detects truncation and inode rotation', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ug-claude-tail-'));
+    const file = join(dir, 'session.jsonl');
+    try {
+      const l1 = JSON.stringify({
+        type: 'assistant',
+        sessionId: 's1',
+        timestamp: '2026-12-25T07:00:00Z',
+        message: { id: 'm1', usage: { input_tokens: 1000, output_tokens: 50 } },
+      });
+      const l2 = JSON.stringify({
+        type: 'assistant',
+        sessionId: 's1',
+        timestamp: '2026-12-25T07:01:00Z',
+        message: { id: 'm2', usage: { input_tokens: 2000, output_tokens: 75 } },
+      });
+
+      writeFileSync(file, `${l1}\n`, 'utf8');
+      const r1 = readClaudeSessionContext(file, { provider: 'zai-glm' });
+      assert.equal(r1.observation.currentContextTokens, 1000);
+      assert.equal(r1.observation.cumulativeSessionTokens.input, 1000);
+      assert.equal(r1.rotated, false);
+      assert.equal(r1.truncated, false);
+
+      appendFileSync(file, `${l2}\n`, 'utf8');
+      const r2 = readClaudeSessionContext(file, { provider: 'zai-glm' }, r1.cursor, r1.state);
+      assert.equal(r2.observation.currentContextTokens, 2000);
+      assert.equal(r2.observation.cumulativeSessionTokens.input, 3000);
+      assert.equal(r2.rotated, false);
+      assert.equal(r2.truncated, false);
+
+      // Truncate file to smaller size
+      writeFileSync(file, `${l1}\n`, 'utf8');
+      const r3 = readClaudeSessionContext(file, { provider: 'zai-glm' }, r2.cursor, r2.state);
+      assert.equal(r3.truncated, true);
+      assert.equal(r3.observation.cumulativeSessionTokens.input, 1000);
+      assert.ok(r3.observation.cache.invalidationReasons.includes('log_truncated'));
+
+      // Rotate file (new inode via rename)
+      const rotatedSource = join(dir, 'new-session.jsonl');
+      writeFileSync(rotatedSource, `${l2}\n`, 'utf8');
+      unlinkSync(file);
+      renameSync(rotatedSource, file);
+      const r4 = readClaudeSessionContext(file, { provider: 'zai-glm' }, r3.cursor, r3.state);
+      assert.equal(r4.rotated, true);
+      assert.equal(r4.observation.currentContextTokens, 2000);
+      assert.equal(r4.observation.cumulativeSessionTokens.input, 2000);
+      assert.ok(r4.observation.cache.invalidationReasons.includes('log_rotated'));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Codex JSONL context parser & reader', () => {
+  it('parses session_meta, turn_context, token_count last vs total usage, and detects compaction drop', () => {
+    const lines = [
+      JSON.stringify({
+        type: 'session_meta',
+        timestamp: '2026-12-25T07:00:00Z',
+        payload: { id: 'codex-sess-1', cwd: '/repo', cli_version: '0.45.0' },
+      }),
+      JSON.stringify({
+        type: 'turn_context',
+        timestamp: '2026-12-25T07:00:01Z',
+        payload: { model: 'gpt-5-codex', effort: 'medium', cwd: '/repo' },
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: '2026-12-25T07:01:00Z',
+        payload: {
+          type: 'token_count',
+          info: {
+            model_context_window: 258_000,
+            last_usage_includes_reasoning: true,
+            last_token_usage: {
+              input_tokens: 100_000,
+              cached_input_tokens: 80_000,
+              cache_write_input_tokens: 5_000,
+              output_tokens: 1_000,
+              reasoning_output_tokens: 400,
+              total_tokens: 101_000,
+            },
+            total_token_usage: {
+              input_tokens: 300_000,
+              cached_input_tokens: 210_000,
+              cache_write_input_tokens: 15_000,
+              output_tokens: 4_500,
+              reasoning_output_tokens: 1_200,
+              total_tokens: 304_500,
+            },
+          },
+        },
+      }),
+      // Exact duplicate event should be ignored
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: '2026-12-25T07:01:00Z',
+        payload: {
+          type: 'token_count',
+          info: {
+            model_context_window: 258_000,
+            last_usage_includes_reasoning: true,
+            last_token_usage: {
+              input_tokens: 100_000,
+              cached_input_tokens: 80_000,
+              cache_write_input_tokens: 5_000,
+              output_tokens: 1_000,
+              reasoning_output_tokens: 400,
+              total_tokens: 101_000,
+            },
+            total_token_usage: {
+              input_tokens: 300_000,
+              cached_input_tokens: 210_000,
+              cache_write_input_tokens: 15_000,
+              output_tokens: 4_500,
+              reasoning_output_tokens: 1_200,
+              total_tokens: 304_500,
+            },
+          },
+        },
+      }),
+      // Compaction drop: 100_000 -> 20_000
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: '2026-12-25T07:05:00Z',
+        payload: {
+          type: 'token_count',
+          info: {
+            model_context_window: 258_000,
+            last_token_usage: {
+              input_tokens: 20_000,
+              cached_input_tokens: 0,
+              output_tokens: 500,
+              reasoning_output_tokens: 100,
+              total_tokens: 20_500,
+            },
+            total_token_usage: {
+              input_tokens: 320_000,
+              cached_input_tokens: 210_000,
+              cache_write_input_tokens: 15_000,
+              output_tokens: 5_000,
+              reasoning_output_tokens: 1_300,
+              total_tokens: 325_000,
+            },
+          },
+        },
+      }),
+    ];
+
+    const { observation, state } = parseCodexJsonlLines(lines);
+    assert.equal(observation.correlation.provider, 'openai-codex');
+    assert.equal(observation.correlation.sessionId, 'codex-sess-1');
+    assert.equal(observation.correlation.model, 'gpt-5-codex');
+    assert.equal(observation.correlation.effort, 'medium');
+    assert.equal(observation.provenance.cliVersion, '0.45.0');
+    assert.equal(observation.modelContextWindow, 258_000);
+    assert.equal(observation.currentContextTokens, 20_000);
+    assert.equal(observation.occupancyRatio, 20_000 / 258_000);
+    assert.equal(state.lastUsageIncludesReasoning, true);
+
+    // Cumulative strictly separated from current occupancy
+    assert.equal(observation.cumulativeSessionTokens.input, 320_000);
+    assert.equal(observation.cumulativeSessionTokens.reasoning, 1_300);
+    assert.equal(observation.cumulativeSessionTokens.total, 325_000);
+
+    // Compaction drop detected cleanly
+    assert.equal(observation.compactionCount, 1);
+    assert.equal(observation.lastCompaction?.preCompactTokens, 100_000);
+    assert.equal(observation.lastCompaction?.postCompactTokens, 20_000);
+    assert.ok(observation.cache.invalidationReasons.includes('compaction_drop'));
+  });
+
+  it('reads Codex JSONL incrementally from disk and detects counter resets', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ug-codex-tail-'));
+    const file = join(dir, 'rollout.jsonl');
+    try {
+      const l1 = JSON.stringify({
+        type: 'event_msg',
+        timestamp: '2026-12-25T07:00:00Z',
+        payload: {
+          type: 'token_count',
+          info: {
+            model_context_window: 200_000,
+            last_token_usage: { input_tokens: 5000, cached_input_tokens: 4000 },
+            total_token_usage: { total_tokens: 50_000 },
+          },
+        },
+      });
+      const l2 = JSON.stringify({
+        type: 'event_msg',
+        timestamp: '2026-12-25T07:01:00Z',
+        payload: {
+          type: 'token_count',
+          info: {
+            model_context_window: 200_000,
+            last_token_usage: { input_tokens: 6000, cached_input_tokens: 4500 },
+            total_token_usage: { total_tokens: 10_000 },
+          },
+        },
+      });
+
+      writeFileSync(file, `${l1}\n`, 'utf8');
+      const r1 = readCodexSessionContext(file);
+      assert.equal(r1.observation.cache.cacheHitRatio, 0.8);
+
+      appendFileSync(file, `${l2}\n`, 'utf8');
+      const r2 = readCodexSessionContext(file, {}, r1.cursor, r1.state);
+      assert.equal(r2.observation.cumulativeSessionTokens.total, 10_000);
+      assert.ok(r2.observation.cache.invalidationReasons.includes('counter_reset'));
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('Antigravity statusline receiver & per-session context reader', () => {
+  it('keeps quota.json backward-compatible and writes redacted 0600 session context snapshot', () => {
+    const tempDir = mkdtempSync(join(tmpdir(), 'usage-guard-agy-ctx-'));
+    try {
+      const receiverPath = resolve('bin/antigravity-statusline-receiver.mjs');
+      const inputJson = JSON.stringify({
+        email: 'secret-user@example.com',
+        transcript_path: '/Users/secret/transcript.jsonl',
+        session_id: 'agy-session-42',
+        model: { id: 'gemini-2.5-pro', display_name: 'Gemini 2.5 Pro' },
+        context_window: {
+          used_tokens: 45_000,
+          total_tokens: 1_000_000,
+          remaining_fraction: 0.955,
+        },
+        quota: {
+          'gemini-5h': { remaining_fraction: 0.8, reset_in_seconds: 1800 },
+        },
+        prompt: 'NEVER_STORE_THIS_PROMPT',
+      });
+
+      const res = spawnSync(process.execPath, [receiverPath], {
+        input: inputJson,
+        encoding: 'utf8',
+        env: {
+          ...process.env,
+          USAGE_GUARD_AGY_REFRESH_DIR: tempDir,
+        },
+      });
+
+      assert.equal(res.status, 0);
+
+      // Backward-compatible quota.json unchanged
+      const quotaPath = join(tempDir, 'quota.json');
+      assert.equal(statSync(quotaPath).mode & 0o777, 0o600);
+      const quota = JSON.parse(readFileSync(quotaPath, 'utf8'));
+      assert.equal(quota.state, 'ok');
+      assert.equal(quota.buckets[0].remainingFraction, 0.8);
+      assert.equal(JSON.stringify(quota).includes('secret-user@example.com'), false);
+
+      // Per-session snapshot created atomically with 0600 mode
+      const sessionsDir = join(tempDir, 'sessions');
+      const contexts = listAntigravitySessionContexts(sessionsDir);
+      assert.equal(contexts.length, 1);
+
+      const obs = contexts[0]!;
+      assert.equal(obs.correlation.sessionId, 'agy-session-42');
+      assert.equal(obs.correlation.model, 'gemini-2.5-pro');
+      assert.equal(obs.currentContextTokens, 45_000);
+      assert.equal(obs.modelContextWindow, 1_000_000);
+      assert.ok(Math.abs((obs.occupancyRatio ?? 0) - 0.045) < 1e-6);
+      assert.equal(obs.cache.confidence, 'unknown');
+      assert.equal(obs.cumulativeSessionTokens.total, null);
+
+      const rawSessionJson = JSON.stringify(obs);
+      assert.equal(rawSessionJson.includes('secret-user@example.com'), false);
+      assert.equal(rawSessionJson.includes('transcript.jsonl'), false);
+      assert.equal(rawSessionJson.includes('NEVER_STORE_THIS_PROMPT'), false);
+    } finally {
+      rmSync(tempDir, { recursive: true, force: true });
+    }
+  });
+
+  it('keeps missing Antigravity context values as null', () => {
+    const obs = parseAntigravitySessionContext({
+      receivedAt: 1_800_000_000_000,
+      sessionHash: 'deadbeef',
+      contextWindow: {},
+    });
+    assert.ok(obs !== null);
+    assert.equal(obs.currentContextTokens, null);
+    assert.equal(obs.modelContextWindow, null);
+    assert.equal(obs.occupancyRatio, null);
+    assert.equal(obs.provenance.confidence, 'unknown');
+  });
+});
+
+describe('Cache-aware policy & rotation economics (REQ-05)', () => {
+  function makeObs(overrides: {
+    provider?: string;
+    currentContextTokens?: number | null;
+    modelContextWindow?: number | null;
+    cacheReadTokens?: number | null;
+    cacheHitRatio?: number | null;
+    cacheConfidence?: 'measured' | 'estimated' | 'unknown';
+    compactionCount?: number;
+    autoCompactThresholdRatio?: number | null;
+    invalidationReasons?: readonly string[];
+  }) {
+    const currentContextTokens = overrides.currentContextTokens ?? 120_000;
+    const modelContextWindow = overrides.modelContextWindow ?? 200_000;
+    return {
+      currentContextTokens,
+      modelContextWindow,
+      occupancyRatio:
+        currentContextTokens !== null && modelContextWindow !== null
+          ? currentContextTokens / modelContextWindow
+          : null,
+      autoCompactThresholdRatio: overrides.autoCompactThresholdRatio ?? 0.85,
+      cumulativeSessionTokens: {
+        input: 200_000,
+        output: 10_000,
+        reasoning: null,
+        cacheRead: 150_000,
+        cacheWrite: 10_000,
+        total: 370_000,
+      },
+      compactionCount: overrides.compactionCount ?? 0,
+      lastCompaction: null,
+      cache: {
+        cacheReadTokens: overrides.cacheReadTokens ?? 96_000,
+        cacheWriteTokens: 4_000,
+        uncachedInputTokens: 20_000,
+        cacheHitRatio: overrides.cacheHitRatio ?? 0.8,
+        invalidationReasons: overrides.invalidationReasons ?? [],
+        confidence: overrides.cacheConfidence ?? 'measured',
+      },
+      provenance: {
+        source: 'claude-jsonl',
+        observedAt: 1_800_000_000_000,
+        unit: 'tokens',
+        scope: 'session' as const,
+        confidence: 'measured' as const,
+      },
+      correlation: {
+        projectId: 'proj-1',
+        hostId: 'host-1',
+        worktreeId: 'wt-1',
+        sessionId: 'sess-1',
+        provider: overrides.provider ?? 'zai-glm',
+        accountFingerprint: 'cfg:abc',
+        model: 'glm-5',
+        effort: null,
+        role: 'worker' as const,
+        runId: 'run-1',
+        taskId: 'task-1',
+        dispatchId: 'disp-1',
+        generation: 1,
+      },
+    };
+  }
+
+  it('never applies Anthropic pricing/TTL multipliers to claude + zai-glm (V1/V2/unknown)', () => {
+    for (const planTier of ['v1', 'v2', 'unknown'] as const) {
+      const profile = resolveProviderCacheProfile({
+        harness: 'claude',
+        provider: 'zai-glm',
+        planTier,
+      });
+      assert.equal(profile.provider, 'zai-glm');
+      assert.notEqual(profile.id, 'anthropic');
+      assert.equal(profile.pricingVerified, false);
+      assert.equal(profile.cacheReadMultiplier, null);
+      assert.equal(profile.cacheWriteMultiplier, null);
+      assert.equal(profile.defaultTtlSeconds, null);
+    }
+  });
+
+  it('computes net benefit equation and waits for task boundary before rotating', () => {
+    const obs = makeObs({ currentContextTokens: 160_000, cacheReadTokens: 130_000 });
+    const midTask = evaluateRotationEconomics({
+      context: obs,
+      harness: 'claude',
+      provider: 'zai-glm',
+      atTaskBoundary: false,
+      taskRelatedness: 'independent_task',
+      expectedContinueCost: 500,
+      expectedFreshCost: 100,
+      handoffCost: 50,
+      launchCost: 30,
+      reResearchCost: 40,
+      cacheRebuildCost: 60,
+      drainWaitPenalty: 20,
+    });
+
+    // (500 - 100) - (50 + 30 + 40 + 60 + 20) = 400 - 200 = 200
+    assert.equal(midTask.estimatedNetBenefit, 200);
+    assert.equal(midTask.recommendedAction, 'continue');
+    assert.ok(midTask.reasons.includes('not_at_task_boundary_wait_to_rotate'));
+    assert.ok(midTask.reasons.includes('cached_tokens_occupy_context_window'));
+    assert.ok(
+      midTask.reasons.includes('harness_claude_provider_zai_glm_no_anthropic_assumptions'),
+    );
+
+    const atBoundary = evaluateRotationEconomics({
+      context: obs,
+      harness: 'claude',
+      provider: 'zai-glm',
+      atTaskBoundary: true,
+      taskRelatedness: 'independent_task',
+      expectedContinueCost: 500,
+      expectedFreshCost: 100,
+      handoffCost: 50,
+      launchCost: 30,
+      reResearchCost: 40,
+      cacheRebuildCost: 60,
+      drainWaitPenalty: 20,
+    });
+    assert.equal(atBoundary.estimatedNetBenefit, 200);
+    assert.equal(atBoundary.recommendedAction, 'rotate_at_boundary');
+  });
+
+  it('avoids premature rotation on same_task with high cache hit and intact prefix', () => {
+    const obs = makeObs({ cacheHitRatio: 0.9, cacheReadTokens: 90_000 });
+    const assessment = evaluateRotationEconomics({
+      context: obs,
+      atTaskBoundary: true,
+      taskRelatedness: 'same_task',
+      remainingWorkEstimate: 'low',
+      expectedContinueCost: null,
+      expectedFreshCost: null,
+      handoffCost: null,
+      launchCost: null,
+      reResearchCost: null,
+      cacheRebuildCost: null,
+      drainWaitPenalty: null,
+    });
+    assert.equal(assessment.recommendedAction, 'continue');
+    assert.ok(assessment.reasons.includes('same_task_high_cache_hit_intact_prefix_continue'));
+  });
+
+  it('falls back conservatively when cache telemetry is unknown', () => {
+    const obs = makeObs({
+      cacheConfidence: 'unknown',
+      cacheReadTokens: null,
+      cacheHitRatio: null,
+      compactionCount: 2,
+    });
+    const assessment = evaluateRotationEconomics({
+      context: obs,
+      atTaskBoundary: true,
+      taskRelatedness: 'independent_task',
+      expectedContinueCost: null,
+      expectedFreshCost: null,
+      handoffCost: null,
+      launchCost: null,
+      reResearchCost: null,
+      cacheRebuildCost: null,
+      drainWaitPenalty: null,
+    });
+    assert.equal(assessment.usedCacheFallback, true);
+    assert.equal(assessment.recommendedAction, 'rotate_at_boundary');
+    assert.equal(assessment.confidence, 'estimated');
+    assert.ok(
+      assessment.reasons.includes('cache_telemetry_unavailable_conservative_fallback'),
+    );
+  });
+
+  it('returns insufficient_data instead of rotating on fixed % threshold alone', () => {
+    const obs = makeObs({ currentContextTokens: 190_000, modelContextWindow: 200_000 });
+    const assessment = evaluateRotationEconomics({
+      context: obs,
+      atTaskBoundary: true,
+      taskRelatedness: 'unknown',
+      expectedContinueCost: null,
+      expectedFreshCost: null,
+      handoffCost: null,
+      launchCost: null,
+      reResearchCost: null,
+      cacheRebuildCost: null,
+      drainWaitPenalty: null,
+    });
+    assert.equal(assessment.recommendedAction, 'insufficient_data');
+    assert.equal(assessment.confidence, 'unknown');
+  });
+
+  it('detects prefix invalidation factors structurally', () => {
+    const factors = detectPrefixInvalidationFactors({
+      previousModel: 'glm-4.7',
+      currentModel: 'glm-5',
+      previousCwd: '/a',
+      currentCwd: '/b',
+      previousToolSchemaHash: 'h1',
+      currentToolSchemaHash: 'h2',
+      previousSystemPromptHash: 's1',
+      currentSystemPromptHash: 's2',
+      compacted: true,
+      rotated: true,
+    });
+    assert.deepEqual(
+      new Set(factors),
+      new Set([
+        'model_changed',
+        'cwd_changed',
+        'tool_schema_changed',
+        'system_prompt_changed',
+        'compact_boundary',
+        'session_rotated',
+      ]),
+    );
+  });
+});
+
+describe('Capability matrix contextSupport extension', () => {
+  it('documents honest Orca 1.4.321 capabilities for native-chat and key providers', () => {
+    const nativeChat = AGENT_CAPABILITY_MATRIX.find((e) => e.id === 'native-chat');
+    assert.ok(nativeChat?.contextSupport);
+    assert.equal(nativeChat.contextSupport.freshSessionLaunch, 'supported');
+    assert.equal(nativeChat.contextSupport.safeRetirementFence, 'partial');
+    assert.equal(nativeChat.contextSupport.contextObservation, 'partial');
+    assert.notEqual(nativeChat.contextSupport.tier, 'live-verified');
+
+    const claudeZai = AGENT_CAPABILITY_MATRIX.find((e) => e.id === 'claude-zai-glm');
+    assert.ok(claudeZai?.contextSupport);
+    assert.notEqual(claudeZai.contextSupport.tier, 'live-verified');
+    assert.equal(claudeZai.contextSupport.contextObservation, 'partial');
+
+    const codex = AGENT_CAPABILITY_MATRIX.find((e) => e.id === 'codex');
+    assert.ok(codex?.contextSupport);
+    assert.equal(codex.contextSupport.contextObservation, 'partial');
+    assert.equal(codex.contextSupport.cacheObservation, 'partial');
+  });
+});
+
+describe('H1 Telemetry Hardening (P1-9, P2-4)', () => {
+  it('reads multi-MB JSONL with bounded chunking, tail-seeking, and oversized line skipping', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ug-big-jsonl-'));
+    const file = join(dir, 'huge.jsonl');
+    try {
+      const filler = JSON.stringify({
+        type: 'user',
+        sessionId: 'sess-big',
+        text: 'X'.repeat(4000),
+      });
+      const hugeLine = JSON.stringify({
+        type: 'user',
+        sessionId: 'sess-big',
+        blob: 'B'.repeat(2_200_000),
+      });
+      const finalLine = JSON.stringify({
+        type: 'assistant',
+        sessionId: 'sess-big',
+        timestamp: '2026-12-25T10:00:00Z',
+        message: {
+          id: 'msg-final',
+          usage: {
+            input_tokens: 1500,
+            cache_read_input_tokens: 8500,
+            cache_creation_input_tokens: 0,
+            output_tokens: 250,
+          },
+        },
+      });
+      const chunks: string[] = [];
+      for (let i = 0; i < 800; i += 1) {
+        chunks.push(filler);
+      }
+      chunks.push(hugeLine);
+      chunks.push(finalLine);
+      writeFileSync(file, chunks.join('\n') + '\n', 'utf8');
+
+      const res = readClaudeSessionContext(file, { provider: 'zai-glm' });
+      assert.equal(res.tailedFromOffset, true);
+      assert.equal(res.cursor.tailedFromOffset, true);
+      assert.equal(res.observation.currentContextTokens, 10_000);
+      assert.equal(res.observation.cumulativeSessionTokens.output, 250);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('detects same-inode rewrite via headFingerprint even when size does not shrink', () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ug-rewrite-'));
+    const file = join(dir, 'same-inode.jsonl');
+    try {
+      const firstHeader = JSON.stringify({
+        type: 'assistant',
+        sessionId: 'sess-old',
+        timestamp: '2026-12-25T07:00:00Z',
+        message: {
+          id: 'm-old-1',
+          usage: { input_tokens: 1000, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+        },
+        pad: 'A'.repeat(600),
+      });
+      const secondHeader = JSON.stringify({
+        type: 'assistant',
+        sessionId: 'sess-new',
+        timestamp: '2026-12-25T08:00:00Z',
+        message: {
+          id: 'm-new-1',
+          usage: { input_tokens: 2500, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+        },
+        pad: 'B'.repeat(700),
+      });
+      writeFileSync(file, firstHeader + '\n', 'utf8');
+      const ino1 = statSync(file).ino;
+      const r1 = readClaudeSessionContext(file, { provider: 'zai-glm' });
+      assert.equal(r1.observation.currentContextTokens, 1000);
+
+      // Overwrite SAME inode with equal/larger content having a different head prefix.
+      writeFileSync(file, secondHeader + '\n', 'utf8');
+      const ino2 = statSync(file).ino;
+      assert.equal(ino1, ino2);
+
+      const r2 = readClaudeSessionContext(file, { provider: 'zai-glm' }, r1.cursor, r1.state);
+      assert.equal(r2.rotated, false);
+      assert.equal(r2.rewritten, true);
+      assert.equal(r2.truncated, true);
+      assert.equal(r2.observation.correlation.sessionId, 'sess-new');
+      assert.equal(r2.observation.currentContextTokens, 2500);
+      assert.equal(r2.observation.cumulativeSessionTokens.input, 2500);
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('does not recount replayed line #0 after >2,048 events (monotonic high-water mark)', () => {
+    const baseMs = Date.parse('2026-12-25T07:00:00Z');
+    const makeClaudeLine = (i: number) =>
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'sess-hwm',
+        timestamp: new Date(baseMs + i * 1000).toISOString(),
+        message: {
+          id: `msg-${i}`,
+          usage: { input_tokens: 100, cache_read_input_tokens: 0, cache_creation_input_tokens: 0 },
+        },
+      });
+
+    const lines = Array.from({ length: 2100 }, (_, i) => makeClaudeLine(i));
+    const parsed = parseClaudeJsonlLines(lines, { provider: 'zai-glm' });
+    assert.equal(parsed.observation.cumulativeSessionTokens.input, 210_000);
+
+    // Replay line #0 whose key was evicted from the 2,048-entry seen ring
+    const replayed = parseClaudeJsonlLines([lines[0]!], { provider: 'zai-glm' }, parsed.state);
+    assert.equal(replayed.observation.cumulativeSessionTokens.input, 210_000);
+
+    // Codex high-water mark check
+    const makeCodexLine = (i: number) =>
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: new Date(baseMs + i * 1000).toISOString(),
+        payload: {
+          type: 'token_count',
+          info: {
+            last_token_usage: { input_tokens: 500 + i, cached_input_tokens: 0 },
+            total_token_usage: { total_tokens: 500 + i },
+          },
+        },
+      });
+    const codexLines = Array.from({ length: 2100 }, (_, i) => makeCodexLine(i));
+    const cParsed = parseCodexJsonlLines(codexLines);
+    assert.equal(cParsed.observation.currentContextTokens, 2599);
+    const cReplayed = parseCodexJsonlLines([codexLines[0]!], {}, cParsed.state);
+    assert.equal(cReplayed.observation.currentContextTokens, 2599);
+    assert.equal(cReplayed.observation.cumulativeSessionTokens.total, 2599);
+  });
+
+  it('sets currentContextTokens=null on partial/missing occupancy and sets Antigravity compactionCount=null', () => {
+    // Claude partial { input_tokens: 0 } without cache fields must be null, never 0
+    const claudeRes = parseClaudeJsonlLines(
+      [
+        JSON.stringify({
+          type: 'assistant',
+          sessionId: 'sess-partial',
+          timestamp: '2026-12-25T07:00:00Z',
+          message: { id: 'm1', usage: { input_tokens: 5000, cache_read_input_tokens: 1000, cache_creation_input_tokens: 0 } },
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          sessionId: 'sess-partial',
+          timestamp: '2026-12-25T07:01:00Z',
+          message: { id: 'm2', usage: { input_tokens: 0 } },
+        }),
+      ],
+      { provider: 'zai-glm' },
+    );
+    assert.equal(claudeRes.observation.currentContextTokens, null);
+
+    // Codex newer token_count omitting input_tokens must clear stale occupancy to null
+    const codexRes = parseCodexJsonlLines([
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: '2026-12-25T07:00:00Z',
+        payload: {
+          type: 'token_count',
+          info: { last_token_usage: { input_tokens: 8000, cached_input_tokens: 4000 } },
+        },
+      }),
+      JSON.stringify({
+        type: 'event_msg',
+        timestamp: '2026-12-25T07:01:00Z',
+        payload: {
+          type: 'token_count',
+          info: { last_token_usage: { cached_input_tokens: 1000 } },
+        },
+      }),
+    ]);
+    assert.equal(codexRes.observation.currentContextTokens, null);
+
+    // Antigravity compactionCount MUST be null (unknown), never 0
+    const agyObs = parseAntigravitySessionContext({
+      receivedAt: 1_800_000_000_000,
+      sessionIdRef: 'agy-1',
+      contextWindow: { usedTokens: 10_000, totalTokens: 100_000 },
+    });
+    assert.ok(agyObs);
+    assert.equal(agyObs.compactionCount, null);
+  });
+});

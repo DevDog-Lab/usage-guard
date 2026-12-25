@@ -7,6 +7,11 @@ import {
   type ResetCheckTarget,
 } from './health-monitor.ts';
 import type {
+  CoordinatorGenerationBinding,
+  GenerationRotationRecord,
+  ProjectContextGuardMode,
+} from './generation-rotation.ts';
+import type {
   FreshnessConfig,
   QuotaLatchState,
   QuotaRule,
@@ -17,7 +22,38 @@ import type {
 } from './types.ts';
 import { DEFAULT_FRESHNESS_CONFIG } from './freshness.ts';
 
-export const STORE_SCHEMA_VERSION = 1;
+export const STORE_SCHEMA_VERSION = 2;
+const SUPPORTED_SCHEMA_VERSIONS: ReadonlySet<unknown> = new Set([1, 2]);
+
+export interface ProjectContextGuardOverride {
+  readonly mode: ProjectContextGuardMode;
+  readonly approvedMigration: boolean;
+  readonly allowAutoRotation: boolean;
+  readonly excludedPaths?: readonly string[];
+}
+
+export interface ContextGuardConfig {
+  readonly defaultMode: ProjectContextGuardMode;
+  readonly softHandoffTokenBudget: number;
+  readonly projectOverrides: Record<string, ProjectContextGuardOverride>;
+}
+
+export type ProjectMigrationStatus =
+  | 'unscanned'
+  | 'dry_run_ready'
+  | 'migrated'
+  | 'rolled_back'
+  | 'blocked';
+
+export interface PersistedProjectMigrationRecord {
+  readonly projectRoot: string;
+  readonly lastDryRunAt: number | null;
+  readonly lastAppliedAt: number | null;
+  readonly backupManifestPath: string | null;
+  readonly lastHandoffHash: string | null;
+  readonly status: ProjectMigrationStatus;
+  readonly lastError: string | null;
+}
 
 export interface ProviderControlConfig {
   readonly providerId: string;
@@ -54,6 +90,11 @@ export interface PersistedUserConfig {
    * (e.g., an isolated disposable test Run). Empty/undefined allows all Runs.
    */
   readonly allowedRunIds?: readonly string[];
+  /**
+   * Opt-in Context Guard configuration (REQ-01..REQ-06).
+   * Strictly safe-by-default: `defaultMode: 'observe_only'`, empty `projectOverrides`.
+   */
+  readonly contextGuard?: ContextGuardConfig;
 }
 
 export interface PersistedGuardState {
@@ -70,6 +111,14 @@ export interface PersistedGuardState {
   readonly auditEntries: readonly AuditEntry[];
   readonly lastReconciledAt: number | null;
   readonly healthMonitor?: PersistedHealthMonitorState;
+  /** Persistent Coordinator ↔ Run ↔ Project ↔ Generation registry (Gap #1). */
+  readonly coordinatorGenerations?: Record<string, CoordinatorGenerationBinding>;
+  /** Crash-safe active/recent generation rotation records (REQ-02). */
+  readonly activeRotations?: Record<string, GenerationRotationRecord>;
+  /** Non-secret project migration state records (REQ-03). */
+  readonly projectMigrations?: Record<string, PersistedProjectMigrationRecord>;
+  /** Permanently retired Run IDs that remain fenced after rotation commit. */
+  readonly retiredRunIds?: readonly string[];
 }
 
 export interface StorageBackend {
@@ -122,6 +171,11 @@ export function createDefaultConfig(): PersistedUserConfig {
     authorizedCallersByRun: {},
     autoBindVacantRuns: true,
     allowedRunIds: [],
+    contextGuard: {
+      defaultMode: 'observe_only',
+      softHandoffTokenBudget: 8_000,
+      projectOverrides: {},
+    },
   };
 }
 
@@ -140,6 +194,10 @@ export function createDefaultPersistedState(): PersistedGuardState {
     auditEntries: [],
     lastReconciledAt: null,
     healthMonitor: createDefaultHealthMonitorState(),
+    coordinatorGenerations: {},
+    activeRotations: {},
+    projectMigrations: {},
+    retiredRunIds: [],
   };
 }
 
@@ -147,14 +205,198 @@ function isRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }
 
+function isContextGuardMode(value: unknown): value is ProjectContextGuardMode {
+  return value === 'observe_only' || value === 'dry_run' || value === 'active' || value === 'paused';
+}
+
+function hydrateContextGuardConfig(raw: unknown): ContextGuardConfig {
+  if (!isRecord(raw)) {
+    return {
+      defaultMode: 'observe_only',
+      softHandoffTokenBudget: 8_000,
+      projectOverrides: {},
+    };
+  }
+  const projectOverrides: Record<string, ProjectContextGuardOverride> = {};
+  if (isRecord(raw['projectOverrides'])) {
+    for (const [key, value] of Object.entries(raw['projectOverrides'])) {
+      if (!isRecord(value)) continue;
+      const override: ProjectContextGuardOverride = {
+        mode: isContextGuardMode(value['mode']) ? value['mode'] : 'observe_only',
+        approvedMigration: value['approvedMigration'] === true,
+        allowAutoRotation: value['allowAutoRotation'] === true,
+        ...(Array.isArray(value['excludedPaths'])
+          ? { excludedPaths: value['excludedPaths'].filter((x): x is string => typeof x === 'string') }
+          : {}),
+      };
+      projectOverrides[key] = override;
+    }
+  }
+  return {
+    defaultMode: isContextGuardMode(raw['defaultMode']) ? raw['defaultMode'] : 'observe_only',
+    softHandoffTokenBudget:
+      typeof raw['softHandoffTokenBudget'] === 'number' &&
+      Number.isFinite(raw['softHandoffTokenBudget']) &&
+      raw['softHandoffTokenBudget'] >= 1_000
+        ? raw['softHandoffTokenBudget']
+        : 8_000,
+    projectOverrides,
+  };
+}
+
+function isProjectMigrationStatus(value: unknown): value is ProjectMigrationStatus {
+  return (
+    value === 'unscanned' ||
+    value === 'dry_run_ready' ||
+    value === 'migrated' ||
+    value === 'rolled_back' ||
+    value === 'blocked'
+  );
+}
+
+function hydrateProjectMigrations(raw: unknown): Record<string, PersistedProjectMigrationRecord> {
+  const out: Record<string, PersistedProjectMigrationRecord> = {};
+  if (!isRecord(raw)) return out;
+  for (const [key, value] of Object.entries(raw)) {
+    if (!isRecord(value) || typeof value['projectRoot'] !== 'string') continue;
+    out[key] = {
+      projectRoot: value['projectRoot'],
+      lastDryRunAt:
+        typeof value['lastDryRunAt'] === 'number' && Number.isFinite(value['lastDryRunAt'])
+          ? value['lastDryRunAt']
+          : null,
+      lastAppliedAt:
+        typeof value['lastAppliedAt'] === 'number' && Number.isFinite(value['lastAppliedAt'])
+          ? value['lastAppliedAt']
+          : null,
+      backupManifestPath:
+        typeof value['backupManifestPath'] === 'string' ? value['backupManifestPath'] : null,
+      lastHandoffHash:
+        typeof value['lastHandoffHash'] === 'string' ? value['lastHandoffHash'] : null,
+      status: isProjectMigrationStatus(value['status']) ? value['status'] : 'unscanned',
+      lastError: typeof value['lastError'] === 'string' ? value['lastError'] : null,
+    };
+  }
+  return out;
+}
+
+function isPlainObject(value: unknown): value is Record<string, unknown> {
+  return isRecord(value);
+}
+
+function isFiniteNumber(value: unknown): value is number {
+  return typeof value === 'number' && Number.isFinite(value);
+}
+
+function isValidCoordinatorBindingRecord(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  return (
+    typeof value['projectId'] === 'string' &&
+    typeof value['worktreeId'] === 'string' &&
+    typeof value['runId'] === 'string' &&
+    typeof value['harness'] === 'string' &&
+    typeof value['provider'] === 'string' &&
+    isFiniteNumber(value['generation']) &&
+    typeof value['status'] === 'string' &&
+    isFiniteNumber(value['updatedAt'])
+  );
+}
+
+function isValidRotationRecord(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  return (
+    typeof value['rotationId'] === 'string' &&
+    typeof value['projectId'] === 'string' &&
+    typeof value['worktreeId'] === 'string' &&
+    typeof value['oldRunId'] === 'string' &&
+    typeof value['phase'] === 'string' &&
+    isFiniteNumber(value['fromGeneration']) &&
+    isFiniteNumber(value['toGeneration']) &&
+    Array.isArray(value['events']) &&
+    typeof value['launchOutcomeUncertain'] === 'boolean' &&
+    typeof value['holdBothGenerations'] === 'boolean' &&
+    isFiniteNumber(value['createdAt']) &&
+    isFiniteNumber(value['updatedAt'])
+  );
+}
+
+function isValidProjectMigrationRecord(value: unknown): boolean {
+  if (!isPlainObject(value)) return false;
+  return (
+    typeof value['projectRoot'] === 'string' &&
+    isProjectMigrationStatus(value['status'])
+  );
+}
+
+function validateV2Shape(raw: Record<string, unknown>): boolean {
+  if (raw['schemaVersion'] !== 2) return true;
+
+  if (raw['config'] !== undefined) {
+    if (!isPlainObject(raw['config'])) return false;
+    const cg = raw['config']['contextGuard'];
+    if (cg !== undefined) {
+      if (!isPlainObject(cg)) return false;
+      if (cg['defaultMode'] !== undefined && !isContextGuardMode(cg['defaultMode'])) {
+        return false;
+      }
+      if (
+        cg['softHandoffTokenBudget'] !== undefined &&
+        !isFiniteNumber(cg['softHandoffTokenBudget'])
+      ) {
+        return false;
+      }
+      if (cg['projectOverrides'] !== undefined) {
+        if (!isPlainObject(cg['projectOverrides'])) return false;
+        for (const v of Object.values(cg['projectOverrides'])) {
+          if (!isPlainObject(v)) return false;
+          if (v['mode'] !== undefined && !isContextGuardMode(v['mode'])) return false;
+        }
+      }
+    }
+  }
+
+  if (raw['coordinatorGenerations'] !== undefined) {
+    if (!isPlainObject(raw['coordinatorGenerations'])) return false;
+    for (const v of Object.values(raw['coordinatorGenerations'])) {
+      if (!isValidCoordinatorBindingRecord(v)) return false;
+    }
+  }
+
+  if (raw['activeRotations'] !== undefined) {
+    if (!isPlainObject(raw['activeRotations'])) return false;
+    for (const v of Object.values(raw['activeRotations'])) {
+      if (!isValidRotationRecord(v)) return false;
+    }
+  }
+
+  if (raw['projectMigrations'] !== undefined) {
+    if (!isPlainObject(raw['projectMigrations'])) return false;
+    for (const v of Object.values(raw['projectMigrations'])) {
+      if (!isValidProjectMigrationRecord(v)) return false;
+    }
+  }
+
+  if (raw['retiredRunIds'] !== undefined) {
+    if (!Array.isArray(raw['retiredRunIds'])) return false;
+    for (const id of raw['retiredRunIds']) {
+      if (typeof id !== 'string' || !id.trim()) return false;
+    }
+  }
+
+  return true;
+}
+
 /**
- * Safely hydrates persisted state from `storage:own`.
+ * Safely hydrates persisted state from `storage:own` with seamless v1 -> v2 migration.
  * On schema mismatch or corruption, falls back to fail-safe defaults (dryRun: true, autoResume: false)
  * so corrupted storage never causes unintended stops or duplicate resumes.
  */
 export function hydratePersistedState(raw: unknown): PersistedGuardState {
   const defaults = createDefaultPersistedState();
-  if (!isRecord(raw) || raw['schemaVersion'] !== STORE_SCHEMA_VERSION) {
+  if (!isRecord(raw) || !SUPPORTED_SCHEMA_VERSIONS.has(raw['schemaVersion'])) {
+    return defaults;
+  }
+  if (!validateV2Shape(raw)) {
     return defaults;
   }
 
@@ -216,6 +458,7 @@ export function hydratePersistedState(raw: unknown): PersistedGuardState {
     allowedRunIds: Array.isArray(rawCfg['allowedRunIds'])
       ? rawCfg['allowedRunIds'].filter((x): x is string => typeof x === 'string')
       : [],
+    contextGuard: hydrateContextGuardConfig(rawCfg['contextGuard']),
   };
 
   return {
@@ -253,6 +496,16 @@ export function hydratePersistedState(raw: unknown): PersistedGuardState {
         ? raw['lastReconciledAt']
         : null,
     healthMonitor: hydrateHealthMonitorState(raw['healthMonitor']),
+    coordinatorGenerations: isRecord(raw['coordinatorGenerations'])
+      ? (raw['coordinatorGenerations'] as Record<string, CoordinatorGenerationBinding>)
+      : {},
+    activeRotations: isRecord(raw['activeRotations'])
+      ? (raw['activeRotations'] as Record<string, GenerationRotationRecord>)
+      : {},
+    projectMigrations: hydrateProjectMigrations(raw['projectMigrations']),
+    retiredRunIds: Array.isArray(raw['retiredRunIds'])
+      ? raw['retiredRunIds'].filter((x): x is string => typeof x === 'string' && x.trim().length > 0)
+      : [],
   };
 }
 
@@ -318,7 +571,14 @@ export class PersistentGuardStore {
       if (raw === undefined || raw === null) {
         return { state: createDefaultPersistedState(), healthy: true, error: null };
       }
-      if (!isRecord(raw) || raw['schemaVersion'] !== STORE_SCHEMA_VERSION) {
+      if (!isRecord(raw) || !SUPPORTED_SCHEMA_VERSIONS.has(raw['schemaVersion'])) {
+        return {
+          state: createDefaultPersistedState(),
+          healthy: false,
+          error: 'storage_schema_mismatch_or_corrupt',
+        };
+      }
+      if (!validateV2Shape(raw)) {
         return {
           state: createDefaultPersistedState(),
           healthy: false,

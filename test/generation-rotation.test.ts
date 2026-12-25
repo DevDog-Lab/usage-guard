@@ -1,0 +1,1410 @@
+import assert from 'node:assert/strict';
+import { chmodSync, mkdtempSync, rmSync, writeFileSync } from 'node:fs';
+import { tmpdir } from 'node:os';
+import { join } from 'node:path';
+import { describe, it } from 'node:test';
+import { HookGuard } from '../src/adapters/execution/hook-guard.ts';
+import {
+  buildAgentLaunchArgs,
+  buildGateListArgs,
+  buildRunCreateArgs,
+  buildTaskListArgs,
+  buildWorkerReleaseArgs,
+  OrcaOrchestrationCliBridge,
+  parseOrchestrationGateList,
+  parseOrchestrationTaskList,
+} from '../src/adapters/execution/orchestration-cli.ts';
+import { OrchestrationMutationError } from '../src/adapters/execution/orchestration.ts';
+import {
+  evaluateSharedSafetyGate,
+  evaluateWorkerGenerationDecision,
+  GenerationRotationEngine,
+  makeCoordinatorBindingKey,
+  SAFETY_GATE_PRECEDENCE,
+  type CoordinatorGenerationBinding,
+  type RotationCandidateSpec,
+  type SharedSafetyGateInput,
+} from '../src/core/generation-rotation.ts';
+import {
+  createDefaultPersistedState,
+  hydratePersistedState,
+  PersistentGuardStore,
+  STORAGE_KEYS,
+  STORE_SCHEMA_VERSION,
+  type StorageBackend,
+} from '../src/core/store.ts';
+import { ControlTransactionRegistry } from '../src/core/transactions.ts';
+import type { PolicyEvaluation } from '../src/core/types.ts';
+
+function allowedSafetyGate(overrides?: Partial<SharedSafetyGateInput>): SharedSafetyGateInput {
+  return {
+    operation: 'rotation',
+    manualPaused: false,
+    legacyConflictActive: false,
+    quotaLatched: false,
+    scheduleStopped: false,
+    staleSafetyActive: false,
+    dryRun: false,
+    projectMode: 'active',
+    projectAllowAutoRotation: true,
+    projectApprovedMigration: true,
+    capabilitySupported: true,
+    ...overrides,
+  };
+}
+
+function makeBinding(overrides?: Partial<CoordinatorGenerationBinding>): CoordinatorGenerationBinding {
+  return {
+    projectId: 'proj-alpha',
+    worktreeId: 'repo::/wt/alpha',
+    runId: 'run_gen1',
+    coordinatorSessionId: 'sess_coord_1',
+    coordinatorHandle: 'term_coord_1',
+    harness: 'claude',
+    provider: 'anthropic',
+    accountFingerprint: 'acct:fp1',
+    model: 'claude-sonnet-4',
+    effort: 'high',
+    surface: 'terminal',
+    generation: 1,
+    status: 'active',
+    updatedAt: 1_000,
+    ...overrides,
+  };
+}
+
+function makeCandidate(overrides?: Partial<RotationCandidateSpec>): RotationCandidateSpec {
+  return {
+    projectId: 'proj-alpha',
+    worktreeId: 'repo::/wt/alpha',
+    harness: 'claude',
+    provider: 'anthropic',
+    accountFingerprint: 'acct:fp1',
+    model: 'claude-sonnet-4',
+    effort: 'high',
+    surface: 'terminal',
+    handoffPath: '.usage-guard/handoff.md',
+    handoffHash: 'sha256:abc123def456',
+    uncommittedStateVerified: true,
+    hasUncommittedConflicts: false,
+    safeRetirementFenceCapability: 'verified_hard_fence',
+    launchPromptRef: '.usage-guard/boot.md',
+    ...overrides,
+  };
+}
+
+const clearPolicy: PolicyEvaluation = {
+  activeStopReasons: [],
+  waivedStopReasons: [],
+  shouldStop: false,
+  eligibleForAutoResume: true,
+  resumeBlockers: [],
+};
+
+const quotaBlockedPolicy: PolicyEvaluation = {
+  activeStopReasons: [{ kind: 'quota', code: 'quota:codex:default:session', detail: 'Latched at 95%' }],
+  waivedStopReasons: [],
+  shouldStop: true,
+  eligibleForAutoResume: false,
+  resumeBlockers: ['quota_latched'],
+};
+
+describe('Worker Generation Policy (REQ-02)', () => {
+  it('launches fresh worker (never --retry-of) for independent new tasks', () => {
+    const d = evaluateWorkerGenerationDecision({
+      taskRelatedness: 'independent_task',
+      taskStatus: 'new',
+      keepOpen: false,
+      inFlightVerification: false,
+      hasUncommittedChanges: false,
+      atSafeCheckpoint: true,
+      contextHealthy: true,
+      cacheBeneficial: true,
+      compactionCount: 0,
+    });
+    assert.equal(d.action, 'launch_fresh_worker');
+    assert.equal(d.useRetryOf, false);
+  });
+
+  it('reuses existing worker for same-task with healthy context and beneficial cache', () => {
+    const d = evaluateWorkerGenerationDecision({
+      taskRelatedness: 'same_task',
+      taskStatus: 'in_progress',
+      keepOpen: false,
+      inFlightVerification: false,
+      hasUncommittedChanges: true,
+      atSafeCheckpoint: false,
+      contextHealthy: true,
+      cacheBeneficial: true,
+      compactionCount: 0,
+    });
+    assert.equal(d.action, 'reuse_existing_worker');
+    assert.equal(d.useRetryOf, false);
+  });
+
+  it('releases settled completed worker unless kept open or mid-verification', () => {
+    const release = evaluateWorkerGenerationDecision({
+      taskRelatedness: 'same_task',
+      taskStatus: 'settled_completed',
+      keepOpen: false,
+      inFlightVerification: false,
+      hasUncommittedChanges: false,
+      atSafeCheckpoint: true,
+      contextHealthy: true,
+      cacheBeneficial: false,
+      compactionCount: 1,
+    });
+    assert.equal(release.action, 'release_worker');
+
+    const kept = evaluateWorkerGenerationDecision({
+      taskRelatedness: 'same_task',
+      taskStatus: 'settled_completed',
+      keepOpen: true,
+      inFlightVerification: false,
+      hasUncommittedChanges: false,
+      atSafeCheckpoint: true,
+      contextHealthy: true,
+      cacheBeneficial: false,
+      compactionCount: 1,
+    });
+    assert.equal(kept.action, 'hold_safe');
+
+    const verifying = evaluateWorkerGenerationDecision({
+      taskRelatedness: 'same_task',
+      taskStatus: 'settled_completed',
+      keepOpen: false,
+      inFlightVerification: true,
+      hasUncommittedChanges: false,
+      atSafeCheckpoint: true,
+      contextHealthy: true,
+      cacheBeneficial: false,
+      compactionCount: 1,
+    });
+    assert.equal(verifying.action, 'hold_safe');
+  });
+
+  it('allows compact and continue mid-execution with repeated compactions when unsafe to rotate', () => {
+    const d = evaluateWorkerGenerationDecision({
+      taskRelatedness: 'same_task',
+      taskStatus: 'in_progress',
+      keepOpen: false,
+      inFlightVerification: true,
+      hasUncommittedChanges: true,
+      atSafeCheckpoint: false,
+      contextHealthy: false,
+      cacheBeneficial: false,
+      compactionCount: 3,
+      maxCompactionsBeforeReeval: 2,
+    });
+    assert.equal(d.action, 'allow_compact_and_continue');
+    assert.equal(d.useRetryOf, false);
+  });
+
+  it('rotates fresh at clean safe checkpoint when context is unhealthy', () => {
+    const d = evaluateWorkerGenerationDecision({
+      taskRelatedness: 'same_task',
+      taskStatus: 'in_progress',
+      keepOpen: false,
+      inFlightVerification: false,
+      hasUncommittedChanges: false,
+      atSafeCheckpoint: true,
+      contextHealthy: false,
+      cacheBeneficial: false,
+      compactionCount: 2,
+    });
+    assert.equal(d.action, 'launch_fresh_worker');
+    assert.equal(d.useRetryOf, false);
+  });
+});
+
+describe('Shared Safety Priority Gate (REQ-06)', () => {
+  it('enforces exact precedence ordering across all 8 gate reasons', () => {
+    const allActive = evaluateSharedSafetyGate({
+      operation: 'rotation',
+      manualPaused: true,
+      legacyConflictActive: true,
+      quotaLatched: true,
+      scheduleStopped: true,
+      staleSafetyActive: true,
+      dryRun: true,
+      projectMode: 'observe_only',
+      capabilitySupported: false,
+    });
+    assert.equal(allActive.allowed, false);
+    assert.equal(allActive.blockingReason, 'manual_pause');
+    assert.equal(allActive.holdBothGenerations, true);
+    assert.deepEqual(allActive.allBlockingReasons, SAFETY_GATE_PRECEDENCE);
+
+    const legacyBeatsQuota = evaluateSharedSafetyGate(
+      allowedSafetyGate({ legacyConflictActive: true, quotaLatched: true, scheduleStopped: true }),
+    );
+    assert.equal(legacyBeatsQuota.blockingReason, 'legacy_conflict');
+    assert.equal(legacyBeatsQuota.holdBothGenerations, true);
+
+    const quotaBeatsSchedule = evaluateSharedSafetyGate(
+      allowedSafetyGate({ quotaLatched: true, scheduleStopped: true, staleSafetyActive: true }),
+    );
+    assert.equal(quotaBeatsSchedule.blockingReason, 'quota_latch');
+
+    const scheduleBeatsStale = evaluateSharedSafetyGate(
+      allowedSafetyGate({ scheduleStopped: true, staleSafetyActive: true, dryRun: true }),
+    );
+    assert.equal(scheduleBeatsStale.blockingReason, 'schedule_stop');
+
+    const staleBeatsDryRun = evaluateSharedSafetyGate(
+      allowedSafetyGate({ staleSafetyActive: true, dryRun: true }),
+    );
+    assert.equal(staleBeatsDryRun.blockingReason, 'stale_safety');
+
+    const dryRunBeatsOptIn = evaluateSharedSafetyGate(
+      allowedSafetyGate({ dryRun: true, projectMode: 'observe_only', capabilitySupported: false }),
+    );
+    assert.equal(dryRunBeatsOptIn.blockingReason, 'dry_run');
+    assert.equal(dryRunBeatsOptIn.holdBothGenerations, false);
+
+    const optInBeatsCap = evaluateSharedSafetyGate(
+      allowedSafetyGate({ projectAllowAutoRotation: false, capabilitySupported: false }),
+    );
+    assert.equal(optInBeatsCap.blockingReason, 'project_opt_in_not_active');
+
+    const capLast = evaluateSharedSafetyGate(
+      allowedSafetyGate({ capabilitySupported: false }),
+    );
+    assert.equal(capLast.blockingReason, 'capability_unsupported');
+
+    const policyMerged = evaluateSharedSafetyGate(
+      allowedSafetyGate({ policyEvaluation: quotaBlockedPolicy }),
+    );
+    assert.equal(policyMerged.blockingReason, 'quota_latch');
+    assert.equal(policyMerged.holdBothGenerations, true);
+  });
+});
+
+describe('Strict CLI Wrappers & Arg Builders (Gap #2)', () => {
+  it('builds deterministic arguments and enforces --effort only with --model', () => {
+    const withModel = buildAgentLaunchArgs({
+      agent: 'codex',
+      worktreeId: 'repo::/wt',
+      surface: 'chat',
+      model: 'gpt-6-astra',
+      effort: 'high',
+      prompt: 'Boot from handoff',
+      retryLaunchOperationId: 'op_123',
+    });
+    assert.deepEqual(withModel, [
+      'agent',
+      'launch',
+      '--environment',
+      'local',
+      '--agent',
+      'codex',
+      '--worktree',
+      'id:repo::/wt',
+      '--surface',
+      'chat',
+      '--model',
+      'gpt-6-astra',
+      '--effort',
+      'high',
+      '--prompt',
+      'Boot from handoff',
+      '--retry-launch',
+      'op_123',
+      '--json',
+    ]);
+
+    const effortWithoutModel = buildAgentLaunchArgs({
+      agent: 'codex',
+      worktreeId: 'repo::/wt',
+      effort: 'high',
+    });
+    assert.equal(effortWithoutModel.includes('--effort'), false);
+    assert.equal(effortWithoutModel.includes('--model'), false);
+
+    assert.deepEqual(buildWorkerReleaseArgs('ctx_1', 'req_1'), [
+      'orchestration',
+      'worker-release',
+      '--environment',
+      'local',
+      '--dispatch',
+      'ctx_1',
+      '--retry-request',
+      'req_1',
+      '--json',
+    ]);
+
+    assert.deepEqual(buildRunCreateArgs('Gen 2 objective', 'term_1', 'req_run_1'), [
+      'orchestration',
+      'run-create',
+      '--environment',
+      'local',
+      '--objective',
+      'Gen 2 objective',
+      '--from',
+      'term_1',
+      '--retry-request',
+      'req_run_1',
+      '--json',
+    ]);
+
+    assert.deepEqual(buildTaskListArgs('run_1'), [
+      'orchestration',
+      'task-list',
+      '--environment',
+      'local',
+      '--run',
+      'run_1',
+      '--json',
+    ]);
+
+    assert.deepEqual(buildGateListArgs('run_1'), [
+      'orchestration',
+      'gate-list',
+      '--environment',
+      'local',
+      '--run',
+      'run_1',
+      '--json',
+    ]);
+
+    const tasks = parseOrchestrationTaskList({
+      result: {
+        tasks: [{ id: 'task_a', status: 'pending', title: 'Do A', dependsOn: ['task_b'] }],
+      },
+    });
+    assert.deepEqual(tasks, [{ id: 'task_a', status: 'pending', title: 'Do A', dependsOn: ['task_b'] }]);
+
+    const gates = parseOrchestrationGateList({
+      result: {
+        gates: [{ id: 'gate_1', task_id: 'task_a', status: 'open', title: 'Approve A' }],
+      },
+    });
+    assert.deepEqual(gates, [{ id: 'gate_1', taskId: 'task_a', status: 'open', title: 'Approve A' }]);
+  });
+
+  it('strict list wrappers return ok=false on CLI error and preserve operationId on ambiguous launch errors', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'usage-guard-mock-orca-'));
+    try {
+      const mockBin = join(dir, 'mock-orca.mjs');
+      writeFileSync(
+        mockBin,
+        `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === 'agent' && args[1] === 'launch') {
+  process.stdout.write(JSON.stringify({
+    ok: false,
+    error: { message: 'launch_reply_lost', data: { operationId: 'op_retry_999' } }
+  }));
+  process.exit(1);
+}
+process.stderr.write('simulated cli failure');
+process.exit(1);
+`,
+      );
+      chmodSync(mockBin, 0o755);
+
+      const bridge = new OrcaOrchestrationCliBridge({ orcaBin: mockBin, timeoutMs: 5_000 });
+
+      const sessions = await bridge.listAgentSessionMetadataStrict();
+      assert.equal(sessions.ok, false);
+      if (!sessions.ok) assert.ok(sessions.error.length > 0);
+
+      const tasks = await bridge.listRunTasksStrict('run_1');
+      assert.equal(tasks.ok, false);
+
+      const gates = await bridge.listRunGatesStrict('run_1');
+      assert.equal(gates.ok, false);
+
+      await assert.rejects(
+        () => bridge.launchFreshAgent({ agent: 'codex', worktreeId: 'wt_1' }),
+        (err: unknown) => {
+          assert.ok(err instanceof OrchestrationMutationError);
+          assert.equal(err.requestId, 'op_retry_999');
+          return true;
+        },
+      );
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});
+
+describe('GenerationRotationEngine (Gap #1, Gap #2, AC-C, AC-A)', () => {
+  it('persists coordinator binding across activeWorkers === 0 (Gap #1) and round-trips state', () => {
+    const engine = new GenerationRotationEngine();
+    const binding = makeBinding();
+    engine.registerCoordinatorBinding(binding);
+
+    // Even after drain sees 0 workers, coordinator binding MUST survive.
+    const req = engine.requestRotation({
+      rotationId: 'rot_zero_workers',
+      projectId: binding.projectId,
+      worktreeId: binding.worktreeId,
+      role: 'coordinator',
+      oldRunId: binding.runId,
+      oldSessionId: binding.coordinatorSessionId,
+      oldHandle: binding.coordinatorHandle,
+      fromGeneration: 1,
+      launchOperationId: 'op_1',
+      fenceRequestId: 'fence_1',
+      safetyGate: allowedSafetyGate(),
+      now: 2_000,
+    });
+    assert.equal(req.ok, true);
+    engine.startDrain({ rotationId: 'rot_zero_workers', generation: 1, safetyGate: allowedSafetyGate(), now: 2_100 });
+    const drain = engine.evaluateDrain({
+      rotationId: 'rot_zero_workers',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      workerListResult: { ok: true, items: [] },
+      sessionListResult: { ok: true, items: [] },
+      taskListResult: { ok: true, items: [] },
+      gateListResult: { ok: true, items: [] },
+      now: 2_200,
+    });
+    assert.equal(drain.ok, true);
+    assert.equal(drain.record?.phase, 'checkpoint_verified');
+
+    const persisted = engine.exportState();
+    const restored = new GenerationRotationEngine(persisted);
+    const restoredBinding = restored.getCoordinatorBinding(binding.projectId, binding.runId);
+    assert.ok(restoredBinding !== null);
+    assert.equal(restoredBinding.coordinatorSessionId, 'sess_coord_1');
+    assert.equal(restoredBinding.status, 'draining');
+  });
+
+  it('blocks drain completion when strict list fails, descendants are active, gates open, or verification runs', () => {
+    const engine = new GenerationRotationEngine();
+    engine.registerCoordinatorBinding(makeBinding());
+    engine.requestRotation({
+      rotationId: 'rot_drain',
+      projectId: 'proj-alpha',
+      worktreeId: 'repo::/wt/alpha',
+      role: 'coordinator',
+      oldRunId: 'run_gen1',
+      oldSessionId: 'sess_coord_1',
+      oldHandle: 'term_coord_1',
+      fromGeneration: 1,
+      launchOperationId: 'op_drain',
+      fenceRequestId: 'fence_drain',
+      safetyGate: allowedSafetyGate(),
+      now: 1_000,
+    });
+    engine.startDrain({ rotationId: 'rot_drain', generation: 1, safetyGate: allowedSafetyGate(), now: 1_100 });
+
+    // Failed worker list MUST block (never treated as 0 workers).
+    const badWorkers = engine.evaluateDrain({
+      rotationId: 'rot_drain',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      workerListResult: { ok: false, error: 'orca_timeout' },
+      sessionListResult: { ok: true, items: [] },
+      taskListResult: { ok: true, items: [] },
+      gateListResult: { ok: true, items: [] },
+      now: 1_200,
+    });
+    assert.equal(badWorkers.ok, false);
+    assert.equal(badWorkers.record?.phase, 'draining');
+    assert.ok(badWorkers.reason.startsWith('strict_list_failed:workers:'));
+
+    // Failed session list MUST block.
+    const badSessions = engine.evaluateDrain({
+      rotationId: 'rot_drain',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      workerListResult: { ok: true, items: [] },
+      sessionListResult: { ok: false, error: 'agent_list_failed' },
+      taskListResult: { ok: true, items: [] },
+      gateListResult: { ok: true, items: [] },
+      now: 1_250,
+    });
+    assert.equal(badSessions.ok, false);
+    assert.ok(badSessions.reason.startsWith('strict_list_failed:sessions:'));
+
+    // Active descendant worker (different runId, linked via parentDispatchId) + open gate MUST block.
+    const waiting = engine.evaluateDrain({
+      rotationId: 'rot_drain',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      workerListResult: {
+        ok: true,
+        items: [
+          {
+            dispatchId: 'ctx_parent',
+            runId: 'run_gen1',
+            taskId: 'task_1',
+            outcome: 'succeeded',
+            activity: 'idle',
+            liveness: 'exited',
+            keepOpen: true,
+          },
+          {
+            dispatchId: 'ctx_grandchild',
+            runId: 'run_child',
+            taskId: 'task_2',
+            parentDispatchId: 'ctx_parent',
+            outcome: 'in_progress',
+            activity: 'working',
+            liveness: 'live',
+          },
+        ],
+      },
+      sessionListResult: { ok: true, items: [] },
+      taskListResult: {
+        ok: true,
+        items: [
+          { id: 'task_done', status: 'completed' },
+          { id: 'task_todo', status: 'pending', dependsOn: ['task_done'] },
+          { id: 'task_blocked', status: 'blocked', dependsOn: ['task_todo'] },
+        ],
+      },
+      gateListResult: {
+        ok: true,
+        items: [{ id: 'gate_open', taskId: 'task_todo', status: 'open' }],
+      },
+      pendingQuestionsCount: 1,
+      inFlightVerification: true,
+      now: 1_300,
+    });
+    assert.equal(waiting.ok, false);
+    assert.equal(waiting.reason, 'drain_waiting');
+    assert.deepEqual(waiting.pendingWorkerDispatchIds, ['ctx_grandchild']);
+    assert.deepEqual(waiting.openGateIds, ['gate_open']);
+    assert.deepEqual(waiting.preservedKeepOpenDispatchIds, ['ctx_parent']);
+
+    // Once grandchild settles, gate resolves, questions=0, verification=false -> checkpoint_verified.
+    // Completed task excluded from carriedBacklogTaskIds; settled keepOpen preserved!
+    const settled = engine.evaluateDrain({
+      rotationId: 'rot_drain',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      workerListResult: {
+        ok: true,
+        items: [
+          {
+            dispatchId: 'ctx_parent',
+            runId: 'run_gen1',
+            taskId: 'task_1',
+            outcome: 'succeeded',
+            activity: 'idle',
+            liveness: 'exited',
+            keepOpen: true,
+          },
+          {
+            dispatchId: 'ctx_grandchild',
+            runId: 'run_child',
+            taskId: 'task_2',
+            parentDispatchId: 'ctx_parent',
+            outcome: 'succeeded',
+            activity: 'idle',
+            liveness: 'exited',
+          },
+        ],
+      },
+      sessionListResult: { ok: true, items: [] },
+      taskListResult: {
+        ok: true,
+        items: [
+          { id: 'task_done', status: 'completed' },
+          { id: 'task_todo', status: 'pending', dependsOn: ['task_done'] },
+          { id: 'task_blocked', status: 'blocked', dependsOn: ['task_todo'] },
+        ],
+      },
+      gateListResult: {
+        ok: true,
+        items: [{ id: 'gate_open', taskId: 'task_todo', status: 'resolved' }],
+      },
+      pendingQuestionsCount: 0,
+      inFlightVerification: false,
+      now: 1_400,
+    });
+    assert.equal(settled.ok, true);
+    assert.equal(settled.record?.phase, 'checkpoint_verified');
+    assert.deepEqual(settled.record?.completedTaskIds, ['task_done']);
+    assert.deepEqual(settled.record?.carriedBacklogTaskIds, ['task_todo', 'task_blocked']);
+    assert.deepEqual(settled.record?.carriedDependencies, {
+      task_todo: ['task_done'],
+      task_blocked: ['task_todo'],
+    });
+    assert.deepEqual(settled.preservedKeepOpenDispatchIds, ['ctx_parent']);
+  });
+
+  it('executes full happy-path rotation with verified hard fence', () => {
+    const engine = new GenerationRotationEngine();
+    engine.registerCoordinatorBinding(makeBinding());
+
+    const r1 = engine.requestRotation({
+      rotationId: 'rot_happy',
+      projectId: 'proj-alpha',
+      worktreeId: 'repo::/wt/alpha',
+      role: 'coordinator',
+      oldRunId: 'run_gen1',
+      oldSessionId: 'sess_coord_1',
+      oldHandle: 'term_coord_1',
+      fromGeneration: 1,
+      launchOperationId: 'op_happy',
+      fenceRequestId: 'fence_happy',
+      safetyGate: allowedSafetyGate(),
+      now: 100,
+    });
+    assert.equal(r1.record?.phase, 'requested');
+
+    const r2 = engine.startDrain({
+      rotationId: 'rot_happy',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      now: 200,
+    });
+    assert.equal(r2.record?.phase, 'draining');
+    assert.equal(engine.checkDispatchFence({ terminalId: 'term_coord_1' })?.fenced, true);
+
+    const r3 = engine.evaluateDrain({
+      rotationId: 'rot_happy',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      workerListResult: { ok: true, items: [] },
+      sessionListResult: { ok: true, items: [] },
+      taskListResult: {
+        ok: true,
+        items: [
+          { id: 't1', status: 'completed' },
+          { id: 't2', status: 'pending' },
+        ],
+      },
+      gateListResult: { ok: true, items: [] },
+      now: 300,
+    });
+    assert.equal(r3.record?.phase, 'checkpoint_verified');
+
+    const r4 = engine.prepareCandidate({
+      rotationId: 'rot_happy',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      candidate: makeCandidate(),
+      now: 400,
+    });
+    assert.equal(r4.record?.phase, 'candidate_prepared');
+
+    // Dual-execution invariant: cannot activate before old generation is fenced.
+    const prematureActivate = engine.activateNewGeneration({
+      rotationId: 'rot_happy',
+      generation: 1,
+      launchOperationId: 'op_happy',
+      safetyGate: allowedSafetyGate(),
+      launchResult: { kind: 'launched', newRunId: 'run_gen2', newSessionId: 'sess_2', newHandle: 'term_2' },
+      now: 450,
+    });
+    assert.equal(prematureActivate.ok, false);
+    assert.equal(prematureActivate.reason, 'dual_execution_prevented:old_generation_not_fenced');
+
+    const r5 = engine.fenceOldGeneration({
+      rotationId: 'rot_happy',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      fenceVerified: true,
+      now: 500,
+    });
+    assert.equal(r5.record?.phase, 'old_fenced');
+    assert.equal(engine.getCoordinatorBinding('proj-alpha', 'run_gen1')?.status, 'fenced');
+
+    const r6 = engine.activateNewGeneration({
+      rotationId: 'rot_happy',
+      generation: 1,
+      launchOperationId: 'op_happy',
+      safetyGate: allowedSafetyGate(),
+      launchResult: { kind: 'launched', newRunId: 'run_gen2', newSessionId: 'sess_2', newHandle: 'term_2' },
+      now: 600,
+    });
+    assert.equal(r6.record?.phase, 'new_active');
+    assert.equal(engine.getCoordinatorBinding('proj-alpha', 'run_gen2')?.generation, 2);
+    assert.equal(engine.getCoordinatorBinding('proj-alpha', 'run_gen2')?.status, 'active');
+
+    // Old coordinator remains fenced during new_active; new coordinator is allowed.
+    assert.equal(engine.checkDispatchFence({ terminalId: 'term_coord_1' })?.fenced, true);
+    assert.equal(engine.checkDispatchFence({ runId: 'run_gen1' })?.fenced, true);
+    assert.equal(engine.checkDispatchFence({ terminalId: 'term_2' }), null);
+    assert.equal(engine.checkDispatchFence({ runId: 'run_gen2' }), null);
+    // Workspace-only launch (no runId/terminalId) is NOT blocked by retiring old gen once new gen is active.
+    assert.equal(engine.checkDispatchFence({ workspaceId: 'repo::/wt/alpha', agent: 'claude' }), null);
+
+    // Old-generation beginCleanup/commitRotation MUST be rejected (must match toGeneration === 2).
+    const badCleanup = engine.beginCleanup({ rotationId: 'rot_happy', generation: 1, now: 650 });
+    assert.equal(badCleanup.ok, false);
+    assert.equal(badCleanup.reason, 'stale_event_rejected:obsolete_generation');
+
+    const r7 = engine.beginCleanup({ rotationId: 'rot_happy', generation: 2, now: 700 });
+    assert.equal(r7.record?.phase, 'cleanup_pending');
+
+    const badCommit = engine.commitRotation({ rotationId: 'rot_happy', generation: 1, now: 750 });
+    assert.equal(badCommit.ok, false);
+    assert.equal(badCommit.reason, 'stale_event_rejected:obsolete_generation');
+
+    const r8 = engine.commitRotation({ rotationId: 'rot_happy', generation: 2, now: 800 });
+    assert.equal(r8.record?.phase, 'committed');
+    assert.equal(engine.getCoordinatorBinding('proj-alpha', 'run_gen1')?.status, 'retired');
+    assert.equal(engine.getCoordinatorBinding('proj-alpha', 'run_gen2')?.status, 'active');
+    assert.equal(r8.record?.events.length, 8);
+    // Retired old Run ID remains permanently fenced even AFTER commit!
+    assert.equal(engine.checkDispatchFence({ runId: 'run_gen1' })?.fenced, true);
+    assert.match(engine.checkDispatchFence({ runId: 'run_gen1' })?.reason ?? '', /retired_run_fenced/);
+    assert.equal(engine.checkDispatchFence({ runId: 'run_gen2' }), null);
+  });
+
+  it('fails closed on Native Chat when hard fence is unavailable until explicit operator confirmation', () => {
+    const engine = new GenerationRotationEngine();
+    engine.registerCoordinatorBinding(makeBinding({ surface: 'chat', coordinatorHandle: null }));
+
+    engine.requestRotation({
+      rotationId: 'rot_chat',
+      projectId: 'proj-alpha',
+      worktreeId: 'repo::/wt/alpha',
+      role: 'coordinator',
+      oldRunId: 'run_gen1',
+      oldSessionId: 'sess_coord_1',
+      oldHandle: null,
+      fromGeneration: 1,
+      launchOperationId: 'op_chat',
+      fenceRequestId: 'fence_chat',
+      safetyGate: allowedSafetyGate(),
+      now: 100,
+    });
+    engine.startDrain({ rotationId: 'rot_chat', generation: 1, safetyGate: allowedSafetyGate(), now: 200 });
+    engine.evaluateDrain({
+      rotationId: 'rot_chat',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      workerListResult: { ok: true, items: [] },
+      sessionListResult: { ok: true, items: [] },
+      taskListResult: { ok: true, items: [] },
+      gateListResult: { ok: true, items: [] },
+      now: 300,
+    });
+    engine.prepareCandidate({
+      rotationId: 'rot_chat',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      candidate: makeCandidate({
+        surface: 'chat',
+        safeRetirementFenceCapability: 'manual_confirmation_required',
+      }),
+      now: 400,
+    });
+
+    const blocked = engine.fenceOldGeneration({
+      rotationId: 'rot_chat',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      fenceVerified: false,
+      now: 500,
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.record?.phase, 'blocked');
+    assert.equal(blocked.record?.blockReason, 'native_chat_hard_fence_unavailable');
+
+    // Safety hold clear MUST NOT bypass native_chat_hard_fence_unavailable.
+    const bypass = engine.resumeFromSafetyHold({
+      rotationId: 'rot_chat',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      now: 520,
+    });
+    assert.equal(bypass.ok, false);
+    assert.equal(bypass.reason, 'native_chat_hard_fence_unavailable');
+
+    // Refuse operator confirmation while old Native Chat is working or unknown!
+    const workingReject = engine.confirmOldGenerationFenced({
+      rotationId: 'rot_chat',
+      generation: 1,
+      operatorId: 'user-1',
+      oldSessionState: 'working',
+      safetyGate: allowedSafetyGate(),
+      now: 550,
+    });
+    assert.equal(workingReject.ok, false);
+    assert.equal(workingReject.reason, 'old_session_still_working');
+
+    const unknownReject = engine.confirmOldGenerationFenced({
+      rotationId: 'rot_chat',
+      generation: 1,
+      operatorId: 'user-1',
+      oldSessionState: 'unknown',
+      safetyGate: allowedSafetyGate(),
+      now: 560,
+    });
+    assert.equal(unknownReject.ok, false);
+    assert.equal(unknownReject.reason, 'old_session_state_unknown');
+
+    // Explicit operator confirmation with verified non-working state unblocks old_fenced -> new_active.
+    const confirmed = engine.confirmOldGenerationFenced({
+      rotationId: 'rot_chat',
+      generation: 1,
+      operatorId: 'user-1',
+      oldSessionState: 'idle',
+      safetyGate: allowedSafetyGate(),
+      now: 600,
+    });
+    assert.equal(confirmed.ok, true);
+    assert.equal(confirmed.record?.phase, 'old_fenced');
+    assert.equal(confirmed.record?.operatorFenceConfirmed, true);
+
+    const activated = engine.activateNewGeneration({
+      rotationId: 'rot_chat',
+      generation: 1,
+      launchOperationId: 'op_chat',
+      safetyGate: allowedSafetyGate(),
+      launchResult: { kind: 'launched', newRunId: 'run_chat_2', newSessionId: 'sess_chat_2', newHandle: null },
+      now: 700,
+    });
+    assert.equal(activated.ok, true);
+    assert.equal(activated.record?.phase, 'new_active');
+  });
+
+  it('preempts mid-rotation on all hard stop reasons and holds BOTH generations safely', () => {
+    const stopReasons: Array<keyof SharedSafetyGateInput> = [
+      'manualPaused',
+      'legacyConflictActive',
+      'quotaLatched',
+      'scheduleStopped',
+      'staleSafetyActive',
+    ];
+
+    for (const stopKey of stopReasons) {
+      const engine = new GenerationRotationEngine();
+      engine.registerCoordinatorBinding(makeBinding());
+      engine.requestRotation({
+        rotationId: `rot_stop_${stopKey}`,
+        projectId: 'proj-alpha',
+        worktreeId: 'repo::/wt/alpha',
+        role: 'coordinator',
+        oldRunId: 'run_gen1',
+        oldSessionId: 'sess_coord_1',
+        oldHandle: 'term_coord_1',
+        fromGeneration: 1,
+        launchOperationId: `op_${stopKey}`,
+        fenceRequestId: `fence_${stopKey}`,
+        safetyGate: allowedSafetyGate(),
+        now: 100,
+      });
+      engine.startDrain({
+        rotationId: `rot_stop_${stopKey}`,
+        generation: 1,
+        safetyGate: allowedSafetyGate(),
+        now: 200,
+      });
+      engine.evaluateDrain({
+        rotationId: `rot_stop_${stopKey}`,
+        generation: 1,
+        safetyGate: allowedSafetyGate(),
+        workerListResult: { ok: true, items: [] },
+        sessionListResult: { ok: true, items: [] },
+        taskListResult: { ok: true, items: [] },
+        gateListResult: { ok: true, items: [] },
+        now: 300,
+      });
+      engine.prepareCandidate({
+        rotationId: `rot_stop_${stopKey}`,
+        generation: 1,
+        safetyGate: allowedSafetyGate(),
+        candidate: makeCandidate(),
+        now: 400,
+      });
+
+      const preempted = engine.fenceOldGeneration({
+        rotationId: `rot_stop_${stopKey}`,
+        generation: 1,
+        safetyGate: allowedSafetyGate({ [stopKey]: true }),
+        fenceVerified: true,
+        now: 500,
+      });
+      assert.equal(preempted.ok, false);
+      assert.equal(preempted.record?.phase, 'blocked');
+      assert.equal(preempted.record?.holdBothGenerations, true);
+
+      // Even operator confirmation MUST NOT bypass an active safety stop!
+      const blockedConfirm = engine.confirmOldGenerationFenced({
+        rotationId: `rot_stop_${stopKey}`,
+        generation: 1,
+        safetyGate: allowedSafetyGate({ [stopKey]: true }),
+        now: 550,
+      });
+      assert.equal(blockedConfirm.ok, false);
+      assert.equal(blockedConfirm.record?.holdBothGenerations, true);
+
+      const fences = engine.getActiveDispatchFences();
+      assert.ok(fences.some((f) => f.scope === 'both_generations'));
+
+      // After stop clears, resumeFromSafetyHold restores candidate_prepared.
+      const resumed = engine.resumeFromSafetyHold({
+        rotationId: `rot_stop_${stopKey}`,
+        generation: 1,
+        safetyGate: allowedSafetyGate(),
+        now: 600,
+      });
+      assert.equal(resumed.ok, true);
+      assert.equal(resumed.record?.phase, 'candidate_prepared');
+      assert.equal(resumed.record?.holdBothGenerations, false);
+    }
+  });
+
+  it('fences uncertain launch outcomes permanently against auto-relaunch, handles rollback safely, and rejects stale events', () => {
+    const engine = new GenerationRotationEngine();
+    engine.registerCoordinatorBinding(makeBinding());
+    engine.requestRotation({
+      rotationId: 'rot_uncertain',
+      projectId: 'proj-alpha',
+      worktreeId: 'repo::/wt/alpha',
+      role: 'coordinator',
+      oldRunId: 'run_gen1',
+      oldSessionId: 'sess_coord_1',
+      oldHandle: 'term_coord_1',
+      fromGeneration: 1,
+      launchOperationId: 'op_uncertain',
+      fenceRequestId: 'fence_uncertain',
+      safetyGate: allowedSafetyGate(),
+      now: 100,
+    });
+    engine.startDrain({ rotationId: 'rot_uncertain', generation: 1, safetyGate: allowedSafetyGate(), now: 200 });
+    engine.evaluateDrain({
+      rotationId: 'rot_uncertain',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      workerListResult: { ok: true, items: [] },
+      sessionListResult: { ok: true, items: [] },
+      taskListResult: { ok: true, items: [] },
+      gateListResult: { ok: true, items: [] },
+      now: 300,
+    });
+    engine.prepareCandidate({
+      rotationId: 'rot_uncertain',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      candidate: makeCandidate(),
+      now: 400,
+    });
+    engine.fenceOldGeneration({
+      rotationId: 'rot_uncertain',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      fenceVerified: true,
+      now: 500,
+    });
+
+    const uncertain = engine.activateNewGeneration({
+      rotationId: 'rot_uncertain',
+      generation: 1,
+      launchOperationId: 'op_uncertain',
+      safetyGate: allowedSafetyGate(),
+      launchResult: { kind: 'uncertain', error: 'timeout_after_send', operationId: 'op_uncertain' },
+      now: 600,
+    });
+    assert.equal(uncertain.ok, false);
+    assert.equal(uncertain.record?.launchOutcomeUncertain, true);
+    assert.equal(uncertain.record?.phase, 'blocked');
+    assert.equal(engine.getActiveDispatchFences()[0]?.scope, 'uncertain_launch');
+
+    // Attempted relaunch MUST be rejected.
+    const relaunch = engine.activateNewGeneration({
+      rotationId: 'rot_uncertain',
+      generation: 1,
+      launchOperationId: 'op_uncertain',
+      safetyGate: allowedSafetyGate(),
+      launchResult: { kind: 'launched', newRunId: 'dup_run', newSessionId: 'dup_s', newHandle: 'dup_t' },
+      now: 700,
+    });
+    assert.equal(relaunch.ok, false);
+    assert.equal(relaunch.reason, 'launch_outcome_uncertain_fenced');
+
+    // Late event from older generation (0 < 1) MUST be rejected.
+    const staleGen = engine.beginCleanup({ rotationId: 'rot_uncertain', generation: 0, now: 800 });
+    assert.equal(staleGen.ok, false);
+    assert.equal(staleGen.reason, 'stale_event_rejected:obsolete_generation');
+
+    // Rollback after fence holds safely (does NOT re-enable old generation).
+    const rbAfterFence = engine.rollbackRotation({
+      rotationId: 'rot_uncertain',
+      generation: 1,
+      reason: 'operator_abort',
+      now: 900,
+    });
+    assert.equal(rbAfterFence.ok, true);
+    assert.equal(rbAfterFence.record?.holdBothGenerations, true);
+    assert.equal(engine.getCoordinatorBinding('proj-alpha', 'run_gen1')?.status, 'fenced');
+
+    // Rollback BEFORE fence re-enables old generation cleanly.
+    const engine2 = new GenerationRotationEngine();
+    engine2.registerCoordinatorBinding(makeBinding());
+    engine2.requestRotation({
+      rotationId: 'rot_pre_fence',
+      projectId: 'proj-alpha',
+      worktreeId: 'repo::/wt/alpha',
+      role: 'coordinator',
+      oldRunId: 'run_gen1',
+      oldSessionId: 'sess_coord_1',
+      oldHandle: 'term_coord_1',
+      fromGeneration: 1,
+      launchOperationId: 'op_pre',
+      fenceRequestId: 'fence_pre',
+      safetyGate: allowedSafetyGate(),
+      now: 100,
+    });
+    engine2.startDrain({ rotationId: 'rot_pre_fence', generation: 1, safetyGate: allowedSafetyGate(), now: 200 });
+    const rbBefore = engine2.rollbackRotation({
+      rotationId: 'rot_pre_fence',
+      generation: 1,
+      reason: 'cancelled_before_fence',
+      now: 300,
+    });
+    assert.equal(rbBefore.ok, true);
+    assert.equal(rbBefore.record?.holdBothGenerations, false);
+    assert.equal(engine2.getCoordinatorBinding('proj-alpha', 'run_gen1')?.status, 'active');
+    assert.equal(engine2.checkDispatchFence({ terminalId: 'term_coord_1' }), null);
+  });
+});
+
+describe('HookGuard + RotationFence Priority Invariants', () => {
+  it('blocks fenced old coordinator while self-exempting Usage Guard transactions and keeping policy priority above fence', () => {
+    const engine = new GenerationRotationEngine();
+    engine.registerCoordinatorBinding(makeBinding());
+    engine.requestRotation({
+      rotationId: 'rot_hook',
+      projectId: 'proj-alpha',
+      worktreeId: 'repo::/wt/alpha',
+      role: 'coordinator',
+      oldRunId: 'run_gen1',
+      oldSessionId: 'sess_coord_1',
+      oldHandle: 'term_coord_1',
+      fromGeneration: 1,
+      launchOperationId: 'op_hook',
+      fenceRequestId: 'fence_hook',
+      safetyGate: allowedSafetyGate(),
+      now: 100,
+    });
+    engine.startDrain({ rotationId: 'rot_hook', generation: 1, safetyGate: allowedSafetyGate(), now: 200 });
+
+    const tx = new ControlTransactionRegistry();
+    let currentPolicy: PolicyEvaluation = clearPolicy;
+    const guard = new HookGuard({
+      dryRun: false,
+      transactions: tx,
+      getPolicyForTerminal: () => currentPolicy,
+      getPolicyForLaunch: () => currentPolicy,
+      getRotationFence: (target) => engine.checkDispatchFence(target),
+    });
+
+    // Fenced old coordinator send/prompt/launch/tool are denied synchronously.
+    assert.equal(
+      guard.onTerminalSend({ terminalId: 'term_coord_1', text: 'dispatch more', enter: true }).action,
+      'deny',
+    );
+    assert.equal(
+      guard.onAgentPromptBefore({ terminalId: 'term_coord_1', prompt: 'keep going' }).action,
+      'deny',
+    );
+    assert.equal(
+      guard.onAgentLaunchBefore({ workspaceId: 'repo::/wt/alpha', agent: 'claude', runId: 'run_gen1' }).action,
+      'deny',
+    );
+    assert.equal(
+      guard.onAgentToolBefore({ terminalId: 'term_coord_1', agent: 'claude' }).action,
+      'deny',
+    );
+
+    // Self-origin Usage Guard transaction MUST still pass through.
+    tx.register({
+      kind: 'resume',
+      workspaceId: 'repo::/wt/alpha',
+      agent: 'claude',
+      runId: 'run_gen2',
+    });
+    const selfLaunch = guard.onAgentLaunchBefore({
+      workspaceId: 'repo::/wt/alpha',
+      agent: 'claude',
+      runId: 'run_gen2',
+    });
+    assert.equal(selfLaunch.action, 'allow');
+    assert.equal(selfLaunch.reason, 'self_origin_resume');
+
+    // PolicyEvaluation stop (quota) MUST take priority over rotation fence message.
+    currentPolicy = quotaBlockedPolicy;
+    const quotaDeny = guard.onTerminalSend({ terminalId: 'term_coord_1', text: 'hi', enter: true });
+    assert.equal(quotaDeny.action, 'deny');
+    if (quotaDeny.action === 'deny') {
+      assert.ok(quotaDeny.deny.includes('quota:codex:default:session'));
+    }
+
+    // dryRun=true reports dryRunWouldDeny without hard blocking.
+    const dryGuard = new HookGuard({
+      dryRun: true,
+      transactions: new ControlTransactionRegistry(),
+      getPolicyForTerminal: () => clearPolicy,
+      getPolicyForLaunch: () => clearPolicy,
+      getRotationFence: (target) => engine.checkDispatchFence(target),
+    });
+    const dryDecision = dryGuard.onTerminalSend({ terminalId: 'term_coord_1', text: 'hi', enter: true });
+    assert.equal(dryDecision.action, 'allow');
+    assert.equal(dryDecision.dryRunWouldDeny, true);
+  });
+});
+
+describe('PersistentGuardStore v1 -> v2 Seamless Migration', () => {
+  it('migrates v1 state with healthy=true, persists v2 fields, and still rejects corrupt/unknown versions', async () => {
+    const v1State = {
+      schemaVersion: 1,
+      config: {
+        enabled: true,
+        dryRun: false,
+        autoResume: true,
+        allowContinuationPrompt: false,
+        continuationPromptTemplate: '',
+        readIntervalSeconds: 30,
+        freshness: {
+          freshThresholdMs: 300_000,
+          staleThresholdMs: 900_000,
+          staleSafetyAction: 'warn_and_block_resume',
+        },
+        locale: 'ja',
+        statusBarMode: 'detailed',
+        providers: [{ providerId: 'codex', enabled: true }],
+        quotaRules: [],
+        scheduleRules: [],
+        authorizedCallersByRun: { run_1: 'term_1' },
+        autoBindVacantRuns: true,
+        allowedRunIds: ['run_1'],
+      },
+      quotaLatches: {},
+      activeScheduleStops: {},
+      trackedOrchestration: {},
+      sessionLedger: {},
+      observedIdentities: {},
+      manualPausedTargets: ['codex'],
+      overrides: [],
+      auditEntries: [],
+      lastReconciledAt: 1_700_000_000_000,
+    };
+
+    const mem = new Map<string, unknown>([[STORAGE_KEYS.state, v1State]]);
+    const backend: StorageBackend = {
+      async get(key) {
+        return mem.get(key) ?? null;
+      },
+      async set(key, value) {
+        mem.set(key, JSON.parse(JSON.stringify(value)));
+      },
+    };
+
+    const store = new PersistentGuardStore(backend);
+    const loaded = await store.loadWithStatus();
+    assert.equal(loaded.healthy, true);
+    assert.equal(loaded.error, null);
+    assert.equal(loaded.state.schemaVersion, STORE_SCHEMA_VERSION);
+    assert.equal(STORE_SCHEMA_VERSION, 2);
+    // All v1 fields preserved!
+    assert.equal(loaded.state.config.dryRun, false);
+    assert.equal(loaded.state.config.autoResume, true);
+    assert.equal(loaded.state.config.readIntervalSeconds, 30);
+    assert.equal(loaded.state.config.locale, 'ja');
+    assert.deepEqual(loaded.state.manualPausedTargets, ['codex']);
+    assert.deepEqual(loaded.state.config.authorizedCallersByRun, { run_1: 'term_1' });
+    // Opt-in safe defaults added!
+    assert.equal(loaded.state.config.contextGuard?.defaultMode, 'observe_only');
+    assert.deepEqual(loaded.state.config.contextGuard?.projectOverrides, {});
+    assert.deepEqual(loaded.state.coordinatorGenerations, {});
+    assert.deepEqual(loaded.state.activeRotations, {});
+    assert.deepEqual(loaded.state.projectMigrations, {});
+
+    // Persist v2 fields and reload.
+    const binding = makeBinding();
+    const bindingKey = makeCoordinatorBindingKey(binding.projectId, binding.runId);
+    const engine = new GenerationRotationEngine();
+    engine.registerCoordinatorBinding(binding);
+    const exported = engine.exportState();
+
+    await store.save({
+      ...loaded.state,
+      coordinatorGenerations: exported.coordinatorGenerations,
+      activeRotations: exported.activeRotations,
+      projectMigrations: {
+        'proj-alpha': {
+          projectRoot: '/wt/alpha',
+          lastDryRunAt: 1_000,
+          lastAppliedAt: null,
+          backupManifestPath: null,
+          lastHandoffHash: 'sha256:xyz',
+          status: 'dry_run_ready',
+          lastError: null,
+        },
+      },
+    });
+    const reloaded = await store.loadWithStatus();
+    assert.equal(reloaded.healthy, true);
+    assert.equal(reloaded.state.coordinatorGenerations?.[bindingKey]?.coordinatorSessionId, 'sess_coord_1');
+    assert.equal(reloaded.state.projectMigrations?.['proj-alpha']?.status, 'dry_run_ready');
+
+    // Corrupt / unknown schema versions MUST still fail safe!
+    for (const bad of [{ schemaVersion: 0 }, { schemaVersion: 99 }, { schemaVersion: '2' }, 'corrupt']) {
+      mem.set(STORAGE_KEYS.state, bad);
+      const res = await store.loadWithStatus();
+      assert.equal(res.healthy, false);
+      assert.equal(res.error, 'storage_schema_mismatch_or_corrupt');
+      assert.equal(res.state.config.dryRun, true);
+      assert.equal(res.state.config.autoResume, false);
+      assert.deepEqual(res.state.trackedOrchestration, createDefaultPersistedState().trackedOrchestration);
+      const direct = hydratePersistedState(bad);
+      assert.equal(direct.config.dryRun, true);
+      assert.equal(direct.config.autoResume, false);
+    }
+  });
+
+  it('H1 P1-8: rejects corrupt v2 shapes (activeRotations null entry / array / bad retiredRunIds)', async () => {
+    const mem = new Map<string, unknown>();
+    const backend: StorageBackend = {
+      async get(key) {
+        return mem.get(key) ?? null;
+      },
+      async set(key, value) {
+        mem.set(key, JSON.parse(JSON.stringify(value)));
+      },
+    };
+    const store = new PersistentGuardStore(backend);
+    const badV2Payloads = [
+      { schemaVersion: 2, activeRotations: { x: null } },
+      { schemaVersion: 2, activeRotations: [] },
+      { schemaVersion: 2, coordinatorGenerations: [] },
+      { schemaVersion: 2, projectMigrations: { p: null } },
+      { schemaVersion: 2, retiredRunIds: 'run_1' },
+      { schemaVersion: 2, retiredRunIds: [123] },
+    ];
+    for (const payload of badV2Payloads) {
+      mem.set(STORAGE_KEYS.state, payload);
+      const res = await store.loadWithStatus();
+      assert.equal(res.healthy, false, `Expected corrupt payload rejected: ${JSON.stringify(payload)}`);
+      assert.equal(res.error, 'storage_schema_mismatch_or_corrupt');
+      assert.equal(res.state.config.dryRun, true);
+      assert.equal(res.state.config.autoResume, false);
+    }
+
+    // GenerationRotationEngine tolerates corrupt input without throwing TypeError.
+    assert.doesNotThrow(() => new GenerationRotationEngine({ activeRotations: { x: null }, coordinatorGenerations: [] }));
+    assert.doesNotThrow(() => new GenerationRotationEngine(null));
+  });
+});
+
+describe('H1 Rotation & CLI Hardening (P1-7, P2-1, P2-2)', () => {
+  it('treats unknown gate status as OPEN and fences workspace across different candidate Run IDs while launchOutcomeUncertain', () => {
+    const engine = new GenerationRotationEngine();
+    engine.registerCoordinatorBinding(makeBinding());
+    engine.requestRotation({
+      rotationId: 'rot_h1',
+      projectId: 'proj-alpha',
+      worktreeId: 'repo::/wt/alpha',
+      role: 'coordinator',
+      oldRunId: 'run_gen1',
+      oldSessionId: 'sess_coord_1',
+      oldHandle: 'term_coord_1',
+      fromGeneration: 1,
+      launchOperationId: 'op_h1',
+      fenceRequestId: 'fence_h1',
+      safetyGate: allowedSafetyGate(),
+      now: 100,
+    });
+    engine.startDrain({ rotationId: 'rot_h1', generation: 1, safetyGate: allowedSafetyGate(), now: 200 });
+
+    // Unknown gate status MUST be treated as OPEN (blocking drain)!
+    const unknownGate = engine.evaluateDrain({
+      rotationId: 'rot_h1',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      workerListResult: { ok: true, items: [] },
+      sessionListResult: { ok: true, items: [] },
+      taskListResult: { ok: true, items: [] },
+      gateListResult: { ok: true, items: [{ id: 'g_weird', taskId: null, status: 'mystery_state' }] },
+      now: 250,
+    });
+    assert.equal(unknownGate.ok, false);
+    assert.equal(unknownGate.reason, 'drain_waiting');
+    assert.deepEqual(unknownGate.openGateIds, ['g_weird']);
+
+    // Explicitly closed gate settles drain
+    const closedGate = engine.evaluateDrain({
+      rotationId: 'rot_h1',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      workerListResult: { ok: true, items: [] },
+      sessionListResult: { ok: true, items: [] },
+      taskListResult: { ok: true, items: [] },
+      gateListResult: { ok: true, items: [{ id: 'g_weird', taskId: null, status: 'approved' }] },
+      now: 300,
+    });
+    assert.equal(closedGate.ok, true);
+
+    engine.prepareCandidate({
+      rotationId: 'rot_h1',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      candidate: makeCandidate(),
+      now: 350,
+    });
+    engine.fenceOldGeneration({
+      rotationId: 'rot_h1',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      fenceVerified: true,
+      now: 400,
+    });
+
+    // Durable pre-launch journal marks uncertainty BEFORE external launch side effect
+    const pending = engine.markLaunchPending('rot_h1', 'op_h1', 420);
+    assert.equal(pending.ok, true);
+    assert.equal(pending.record?.launchOutcomeUncertain, true);
+
+    // While launchOutcomeUncertain === true, workspace MUST be fenced EVEN for a different candidate runId!
+    const crossRunFence = engine.checkDispatchFence({
+      workspaceId: 'repo::/wt/alpha',
+      runId: 'run_different_candidate',
+      agent: 'claude',
+    });
+    assert.equal(crossRunFence?.fenced, true);
+
+    // Verified launch receipt clears uncertainty from pending journal
+    const activated = engine.activateNewGeneration({
+      rotationId: 'rot_h1',
+      generation: 1,
+      launchOperationId: 'op_h1',
+      safetyGate: allowedSafetyGate(),
+      launchResult: { kind: 'launched', newRunId: 'run_gen2', newSessionId: 'sess_2', newHandle: 'term_2' },
+      verifiedLaunchReceipt: true,
+      now: 450,
+    });
+    assert.equal(activated.ok, true);
+    assert.equal(activated.record?.launchOutcomeUncertain, false);
+  });
+
+  it('strict CLI parsers reject malformed success payloads missing agents/tasks/gates arrays', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'usage-guard-malformed-orca-'));
+    try {
+      const mockBin = join(dir, 'mock-orca.mjs');
+      writeFileSync(
+        mockBin,
+        `#!/usr/bin/env node
+process.stdout.write(JSON.stringify({ ok: true, result: { unexpected: true } }));
+`,
+      );
+      chmodSync(mockBin, 0o755);
+      const bridge = new OrcaOrchestrationCliBridge({ orcaBin: mockBin, timeoutMs: 5_000 });
+
+      const sessions = await bridge.listAgentSessionMetadataStrict();
+      assert.equal(sessions.ok, false);
+      if (!sessions.ok) assert.equal(sessions.error, 'malformed_response_shape');
+
+      const tasks = await bridge.listRunTasksStrict('run_1');
+      assert.equal(tasks.ok, false);
+      if (!tasks.ok) assert.equal(tasks.error, 'malformed_response_shape');
+
+      const gates = await bridge.listRunGatesStrict('run_1');
+      assert.equal(gates.ok, false);
+      if (!gates.ok) assert.equal(gates.error, 'malformed_response_shape');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+});

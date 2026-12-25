@@ -30,6 +30,20 @@ export const EN_MESSAGES = {
   tooltipNextReset: 'Next reset',
   tooltipNextTransition: 'Next schedule change',
   tooltipClickToOpen: 'Click to open Usage Guard panel',
+
+  // Context Guard
+  contextGuardTitle: 'Context Guard',
+  contextModeObserveOnly: 'Observe Only',
+  contextModeDryRun: 'Dry-Run',
+  contextModeActive: 'Active',
+  contextModePaused: 'Paused',
+  contextRotationBlockedNativeChat:
+    'Native Chat hard fence is unavailable on Orca 1.4.321; operator confirmation is required before activating a new generation.',
+  contextMigrationApprovalRequired:
+    'Explicit project migration approval is required before applying changes.',
+  contextEfficacyNegativeRoi:
+    'Optimization increased total estimated cost (negative ROI); auto-apply suppressed.',
+  contextMonitoringZeroAiCalls: 'Monitoring AI calls: 0 (deterministic)',
 } as const;
 
 export type I18nKey = keyof typeof EN_MESSAGES;

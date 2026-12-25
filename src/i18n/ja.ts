@@ -32,4 +32,18 @@ export const JA_MESSAGES: I18nCatalog = {
   tooltipNextReset: '次回リセット',
   tooltipNextTransition: '次回スケジュール切替',
   tooltipClickToOpen: 'クリックで設定パネルを開く',
+
+  // Context Guard
+  contextGuardTitle: 'Context Guard',
+  contextModeObserveOnly: '観測のみ',
+  contextModeDryRun: 'Dry-Run',
+  contextModeActive: '有効',
+  contextModePaused: '一時停止',
+  contextRotationBlockedNativeChat:
+    'Orca 1.4.321 では Native Chat のハードフェンスが利用できないため、新世代起動前にオペレーター確認が必要です。',
+  contextMigrationApprovalRequired:
+    'プロジェクト移行を適用するには明示的な承認が必要です。',
+  contextEfficacyNegativeRoi:
+    '最適化後の総コストが基準より増加したため（負のROI）、自動適用を抑止しました。',
+  contextMonitoringZeroAiCalls: '監視AI呼び出し: 0回（決定論的）',
 };

@@ -7,7 +7,8 @@ import { cp, lstat, mkdir, readdir, rm } from 'node:fs/promises';
 import { join, resolve } from 'node:path';
 
 const ROOT = resolve('.');
-const OUT = join(ROOT, 'dist-pkg');
+const OUT = process.env.USAGE_GUARD_PKG_OUT ? resolve(process.env.USAGE_GUARD_PKG_OUT) : join(ROOT, 'dist-pkg');
+const DIST_SRC = process.env.USAGE_GUARD_DIST_SRC ? resolve(process.env.USAGE_GUARD_DIST_SRC) : join(ROOT, 'dist/src');
 
 async function exists(path) {
   try {
@@ -42,7 +43,7 @@ await rm(OUT, { recursive: true, force: true });
 await mkdir(OUT, { recursive: true });
 
 // Copy compiled JS worker & core modules (excluding tests & source maps)
-await cp(join(ROOT, 'dist/src'), join(OUT, 'dist/src'), {
+await cp(DIST_SRC, join(OUT, 'dist/src'), {
   recursive: true,
   filter: (src) => !src.endsWith('.map') && !src.endsWith('.d.ts'),
 });
@@ -52,9 +53,14 @@ await mkdir(join(OUT, 'src'), { recursive: true });
 await cp(join(ROOT, 'src/panel.tsx'), join(OUT, 'src/panel.tsx'));
 await cp(join(ROOT, 'src/protocol.ts'), join(OUT, 'src/protocol.ts'));
 await cp(join(ROOT, 'src/core/types.ts'), join(OUT, 'src/core/types.ts'));
+await cp(join(ROOT, 'src/core/context-types.ts'), join(OUT, 'src/core/context-types.ts'));
+await cp(join(ROOT, 'src/core/generation-rotation.ts'), join(OUT, 'src/core/generation-rotation.ts'));
 await cp(join(ROOT, 'src/core/audit.ts'), join(OUT, 'src/core/audit.ts'));
 await cp(join(ROOT, 'src/core/store.ts'), join(OUT, 'src/core/store.ts'));
 await cp(join(ROOT, 'src/core/freshness.ts'), join(OUT, 'src/core/freshness.ts'));
+await cp(join(ROOT, 'src/core/health-monitor.ts'), join(OUT, 'src/core/health-monitor.ts'));
+await cp(join(ROOT, 'src/core/standalone-chat.ts'), join(OUT, 'src/core/standalone-chat.ts'));
+await cp(join(ROOT, 'src/core/transactions.ts'), join(OUT, 'src/core/transactions.ts'));
 await cp(join(ROOT, 'src/adapters/usage/types.ts'), join(OUT, 'src/adapters/usage/types.ts'));
 await cp(join(ROOT, 'src/adapters/execution/orchestration.ts'), join(OUT, 'src/adapters/execution/orchestration.ts'));
 await cp(join(ROOT, 'src/ui/status-bar.ts'), join(OUT, 'src/ui/status-bar.ts'));

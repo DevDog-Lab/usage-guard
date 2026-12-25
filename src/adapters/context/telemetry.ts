@@ -1,0 +1,1503 @@
+/**
+ * REQ-01: Zero-inference Context Observation parsers and incremental file readers.
+ *
+ * Supported sources:
+ * - Claude Code JSONL (`~/.claude/projects/*\/*.jsonl`)
+ * - Codex JSONL (`~/.codex/sessions/*\/*\/*\/*.jsonl`)
+ * - Antigravity sanitized per-session statusline JSON
+ *   (`~/.local/share/usage-guard/antigravity/sessions/*.json` or
+ *   `$USAGE_GUARD_AGY_REFRESH_DIR/sessions/*.json`)
+ *
+ * Safety invariants:
+ * - Missing numeric values ALWAYS remain `null` (never coerced to `0`).
+ * - Current context window occupancy is strictly separated from cumulative session totals.
+ * - Never retains raw prompts, message content, auth tokens, or email addresses.
+ * - Never infers Anthropic provider solely from harness `'claude'`.
+ * - Handles duplicate events, compact-post nulls, counter resets, session_id rollover,
+ *   and log rotation/truncation (via inode + byte offset check).
+ */
+
+import { createHash } from 'node:crypto';
+import {
+  closeSync,
+  existsSync,
+  openSync,
+  readFileSync,
+  readSync,
+  readdirSync,
+  statSync,
+} from 'node:fs';
+import { homedir } from 'node:os';
+import { join } from 'node:path';
+import { StringDecoder } from 'node:string_decoder';
+import type {
+  CompactionEvent,
+  CompactionTrigger,
+  ContextObservation,
+  CumulativeSessionTokens,
+  ObservationConfidence,
+  SessionCorrelationKey,
+} from '../../core/context-types.ts';
+
+const MAX_SEEN_EVENT_KEYS = 2048;
+const DEFAULT_MAX_BYTES_PER_READ = 4 * 1024 * 1024;
+const DEFAULT_MAX_INITIAL_TAIL_BYTES = 4 * 1024 * 1024;
+const DEFAULT_MAX_LINE_BYTES = 2 * 1024 * 1024;
+const DEFAULT_CHUNK_BYTES = 256 * 1024;
+const HEAD_FINGERPRINT_BYTES = 512;
+
+function isRecord(value: unknown): value is Record<string, unknown> {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function toNonNegativeFiniteOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value >= 0
+    ? value
+    : null;
+}
+
+function toPositiveFiniteOrNull(value: unknown): number | null {
+  return typeof value === 'number' && Number.isFinite(value) && value > 0
+    ? value
+    : null;
+}
+
+function toTimestampMs(value: unknown): number | null {
+  if (typeof value === 'number' && Number.isFinite(value) && value > 0) {
+    return value;
+  }
+  if (typeof value === 'string' && value.trim()) {
+    const parsed = Date.parse(value);
+    if (Number.isFinite(parsed) && parsed > 0) return parsed;
+  }
+  return null;
+}
+
+function toNonEmptyStringOrNull(value: unknown): string | null {
+  return typeof value === 'string' && value.trim() ? value.trim() : null;
+}
+
+function sumNullable(values: readonly (number | null)[]): number | null {
+  let seen = false;
+  let sum = 0;
+  for (const v of values) {
+    if (v !== null) {
+      seen = true;
+      sum += v;
+    }
+  }
+  return seen ? sum : null;
+}
+
+function addNullable(a: number | null, b: number | null): number | null {
+  if (a === null && b === null) return null;
+  return (a ?? 0) + (b ?? 0);
+}
+
+function computeRatio(numerator: number | null, denominator: number | null): number | null {
+  if (numerator === null || denominator === null || denominator <= 0) return null;
+  return numerator / denominator;
+}
+
+function computeCacheHitRatio(
+  cacheRead: number | null,
+  totalInput: number | null,
+): number | null {
+  if (cacheRead === null || totalInput === null || totalInput <= 0) return null;
+  return Math.min(1, Math.max(0, cacheRead / totalInput));
+}
+
+function buildCorrelationKey(
+  provider: string,
+  partial?: Partial<SessionCorrelationKey>,
+  overrides?: {
+    sessionId?: string | null;
+    accountFingerprint?: string | null;
+    model?: string | null;
+    effort?: string | null;
+  },
+): SessionCorrelationKey {
+  return {
+    projectId: partial?.projectId ?? null,
+    hostId: partial?.hostId ?? null,
+    worktreeId: partial?.worktreeId ?? null,
+    sessionId: overrides?.sessionId ?? partial?.sessionId ?? null,
+    provider: provider || partial?.provider || 'unknown',
+    accountFingerprint: overrides?.accountFingerprint ?? partial?.accountFingerprint ?? null,
+    model: overrides?.model ?? partial?.model ?? null,
+    effort: overrides?.effort ?? partial?.effort ?? null,
+    role: partial?.role ?? 'unknown',
+    runId: partial?.runId ?? null,
+    taskId: partial?.taskId ?? null,
+    dispatchId: partial?.dispatchId ?? null,
+    generation: partial?.generation ?? null,
+  };
+}
+
+function appendBoundedKey(keys: string[], key: string): void {
+  keys.push(key);
+  if (keys.length > MAX_SEEN_EVENT_KEYS) {
+    keys.splice(0, keys.length - MAX_SEEN_EVENT_KEYS);
+  }
+}
+
+// ============================================================================
+// Incremental JSONL Cursor & Reader
+// ============================================================================
+
+export interface IncrementalJsonlCursor {
+  readonly path: string;
+  readonly inode: number | null;
+  readonly offset: number;
+  readonly lastSize: number;
+  readonly partialLine: string;
+  readonly resetCount: number;
+  readonly headFingerprint?: string | null;
+  readonly headFingerprintBytes?: number;
+  readonly tailedFromOffset?: boolean;
+  readonly droppingOversizedLine?: boolean;
+}
+
+export function createIncrementalJsonlCursor(filePath: string): IncrementalJsonlCursor {
+  return {
+    path: filePath,
+    inode: null,
+    offset: 0,
+    lastSize: 0,
+    partialLine: '',
+    resetCount: 0,
+    headFingerprint: null,
+    headFingerprintBytes: 0,
+    tailedFromOffset: false,
+    droppingOversizedLine: false,
+  };
+}
+
+export interface ReadIncrementalJsonlOptions {
+  readonly maxBytesPerRead?: number;
+  readonly maxInitialTailBytes?: number;
+  readonly maxLineBytes?: number;
+  readonly chunkBytes?: number;
+}
+
+export interface IncrementalJsonlReadResult {
+  readonly lines: readonly string[];
+  readonly cursor: IncrementalJsonlCursor;
+  readonly rotated: boolean;
+  readonly truncated: boolean;
+  readonly rewritten?: boolean;
+  readonly tailedFromOffset?: boolean;
+  readonly missing: boolean;
+}
+
+function computeHeadFingerprint(
+  fd: number,
+  fileSize: number,
+  lengthCap: number = HEAD_FINGERPRINT_BYTES,
+): { readonly hash: string | null; readonly bytes: number } {
+  const len = Math.min(lengthCap, fileSize);
+  if (len <= 0) return { hash: null, bytes: 0 };
+  const buf = Buffer.allocUnsafe(len);
+  const read = readSync(fd, buf, 0, len, 0);
+  if (read <= 0) return { hash: null, bytes: 0 };
+  return {
+    hash: createHash('sha256').update(buf.subarray(0, read)).digest('hex'),
+    bytes: read,
+  };
+}
+
+/**
+ * Reads newly appended complete JSONL lines using bounded chunked streaming,
+ * inode + byte offset + head-fingerprint tracking.
+ *
+ * Safety invariants:
+ * - Never allocates a buffer sized to the whole file (safe on >512 MiB logs).
+ * - On initial open (`offset === 0`) when file exceeds `maxInitialTailBytes`, seeks to tail
+ *   and discards the first partial line up to `\n`.
+ * - Detects log rotation (inode change), truncation (size < offset), AND same-inode rewrite
+ *   (first-512-byte SHA-256 `headFingerprint` mismatch).
+ * - Enforces a per-line byte cap (`maxLineBytes`) so gigantic base64/tool lines are skipped without OOM.
+ */
+export function readIncrementalJsonlLines(
+  filePath: string,
+  priorCursor?: IncrementalJsonlCursor,
+  options?: ReadIncrementalJsonlOptions,
+): IncrementalJsonlReadResult {
+  const base = priorCursor ?? createIncrementalJsonlCursor(filePath);
+  if (!existsSync(filePath)) {
+    return {
+      lines: [],
+      cursor: { ...base, path: filePath },
+      rotated: false,
+      truncated: false,
+      rewritten: false,
+      tailedFromOffset: base.tailedFromOffset ?? false,
+      missing: true,
+    };
+  }
+
+  const maxBytesPerRead = Math.max(1024, options?.maxBytesPerRead ?? DEFAULT_MAX_BYTES_PER_READ);
+  const maxInitialTailBytes = Math.max(1024, options?.maxInitialTailBytes ?? DEFAULT_MAX_INITIAL_TAIL_BYTES);
+  const maxLineBytes = Math.max(1024, options?.maxLineBytes ?? DEFAULT_MAX_LINE_BYTES);
+  const chunkBytes = Math.max(1024, Math.min(maxBytesPerRead, options?.chunkBytes ?? DEFAULT_CHUNK_BYTES));
+
+  const stat = statSync(filePath);
+  const currentInode = stat.ino;
+  const currentSize = stat.size;
+
+  const fd = openSync(filePath, 'r');
+  try {
+    const headFp = computeHeadFingerprint(fd, currentSize, HEAD_FINGERPRINT_BYTES);
+    const rotated = base.inode !== null && base.inode !== currentInode;
+    let rewritten = false;
+    if (
+      !rotated &&
+      base.headFingerprint !== null &&
+      base.headFingerprint !== undefined &&
+      headFp.hash !== null
+    ) {
+      const priorLen = base.headFingerprintBytes ?? HEAD_FINGERPRINT_BYTES;
+      if (priorLen > 0 && priorLen < HEAD_FINGERPRINT_BYTES && currentSize >= priorLen) {
+        // File grew across the 512-byte boundary: compare the previously hashed prefix only.
+        const prefixCheck = computeHeadFingerprint(fd, currentSize, priorLen);
+        rewritten = prefixCheck.hash !== null && prefixCheck.hash !== base.headFingerprint;
+      } else if (priorLen === headFp.bytes) {
+        rewritten = headFp.hash !== base.headFingerprint;
+      }
+    }
+    const truncated = !rotated && (rewritten || currentSize < base.offset);
+
+    let startOffset = rotated || truncated ? 0 : base.offset;
+    let priorPartial = rotated || truncated ? '' : base.partialLine;
+    let droppingOversized = rotated || truncated ? false : (base.droppingOversizedLine ?? false);
+    let tailedFromOffset = rotated || truncated ? false : (base.tailedFromOffset ?? false);
+    let skipFirstPartialLine = false;
+    const resetCount = base.resetCount + (rotated || truncated ? 1 : 0);
+
+    // On initial read of a very large file, seek straight to the tail window.
+    if (startOffset === 0 && currentSize > maxInitialTailBytes) {
+      startOffset = currentSize - maxInitialTailBytes;
+      priorPartial = '';
+      droppingOversized = false;
+      tailedFromOffset = true;
+      skipFirstPartialLine = true;
+    }
+
+    if (currentSize === startOffset) {
+      return {
+        lines: [],
+        cursor: {
+          path: filePath,
+          inode: currentInode,
+          offset: startOffset,
+          lastSize: currentSize,
+          partialLine: priorPartial,
+          resetCount,
+          headFingerprint: headFp.hash,
+          headFingerprintBytes: headFp.bytes,
+          tailedFromOffset,
+          droppingOversizedLine: droppingOversized,
+        },
+        rotated,
+        truncated,
+        rewritten,
+        tailedFromOffset,
+        missing: false,
+      };
+    }
+
+    const totalBudget = Math.min(currentSize - startOffset, maxBytesPerRead);
+    const chunkBuf = Buffer.allocUnsafe(Math.min(chunkBytes, totalBudget));
+    const decoder = new StringDecoder('utf8');
+    const completeLines: string[] = [];
+
+    let position = startOffset;
+    let totalRead = 0;
+    let currentLineBytes = Buffer.byteLength(priorPartial, 'utf8');
+    let currentParts: string[] = priorPartial.length > 0 ? [priorPartial] : [];
+
+    while (totalRead < totalBudget) {
+      const remaining = totalBudget - totalRead;
+      const toRead = Math.min(chunkBuf.length, remaining);
+      const bytesRead = readSync(fd, chunkBuf, 0, toRead, position);
+      if (bytesRead <= 0) break;
+      position += bytesRead;
+      totalRead += bytesRead;
+
+      const text = decoder.write(chunkBuf.subarray(0, bytesRead));
+      let scanStart = 0;
+      while (scanStart < text.length) {
+        const nlIdx = text.indexOf('\n', scanStart);
+        if (nlIdx === -1) {
+          const tailSeg = text.slice(scanStart);
+          if (!droppingOversized && !skipFirstPartialLine) {
+            const segBytes = Buffer.byteLength(tailSeg, 'utf8');
+            if (currentLineBytes + segBytes > maxLineBytes) {
+              droppingOversized = true;
+              currentParts = [];
+              currentLineBytes = 0;
+            } else {
+              currentParts.push(tailSeg);
+              currentLineBytes += segBytes;
+            }
+          }
+          break;
+        }
+
+        const seg = text.slice(scanStart, nlIdx);
+        scanStart = nlIdx + 1;
+
+        if (skipFirstPartialLine) {
+          skipFirstPartialLine = false;
+          droppingOversized = false;
+          currentParts = [];
+          currentLineBytes = 0;
+          continue;
+        }
+
+        if (droppingOversized) {
+          droppingOversized = false;
+          currentParts = [];
+          currentLineBytes = 0;
+          continue;
+        }
+
+        const segBytes = Buffer.byteLength(seg, 'utf8');
+        if (currentLineBytes + segBytes > maxLineBytes) {
+          currentParts = [];
+          currentLineBytes = 0;
+          continue;
+        }
+
+        currentParts.push(seg);
+        let fullLine = currentParts.join('');
+        currentParts = [];
+        currentLineBytes = 0;
+        if (fullLine.endsWith('\r')) {
+          fullLine = fullLine.slice(0, -1);
+        }
+        if (fullLine.length > 0) {
+          completeLines.push(fullLine);
+        }
+      }
+    }
+
+    const flushed = decoder.end();
+    if (flushed.length > 0 && !droppingOversized && !skipFirstPartialLine) {
+      const flushedBytes = Buffer.byteLength(flushed, 'utf8');
+      if (currentLineBytes + flushedBytes > maxLineBytes) {
+        droppingOversized = true;
+        currentParts = [];
+        currentLineBytes = 0;
+      } else {
+        currentParts.push(flushed);
+      }
+    }
+
+    const nextPartial = droppingOversized || skipFirstPartialLine ? '' : currentParts.join('');
+
+    return {
+      lines: completeLines,
+      cursor: {
+        path: filePath,
+        inode: currentInode,
+        offset: position,
+        lastSize: currentSize,
+        partialLine: nextPartial,
+        resetCount,
+        headFingerprint: headFp.hash,
+        headFingerprintBytes: headFp.bytes,
+        tailedFromOffset,
+        droppingOversizedLine: droppingOversized,
+      },
+      rotated,
+      truncated,
+      rewritten,
+      tailedFromOffset,
+      missing: false,
+    };
+  } finally {
+    closeSync(fd);
+  }
+}
+
+// ============================================================================
+// Claude Code JSONL Parser & Reader
+// ============================================================================
+
+export interface ClaudeParseOptions {
+  /**
+   * Actual billing/quota provider (e.g., 'zai-glm', 'anthropic', 'unknown').
+   * Caller MUST resolve this from launch provenance — NEVER assume Anthropic for harness 'claude'.
+   */
+  readonly provider: string;
+  readonly accountFingerprint?: string | null;
+  readonly modelContextWindow?: number | null;
+  readonly autoCompactThresholdRatio?: number | null;
+  readonly correlation?: Partial<SessionCorrelationKey>;
+  readonly observedAt?: number;
+}
+
+export interface ClaudeSessionAccumulator {
+  readonly sessionId: string | null;
+  readonly model: string | null;
+  readonly cwd: string | null;
+  readonly cliVersion: string | null;
+  readonly currentContextTokens: number | null;
+  readonly lastCacheReadTokens: number | null;
+  readonly lastCacheWriteTokens: number | null;
+  readonly lastUncachedInputTokens: number | null;
+  readonly lastTtlSeconds: number | null;
+  readonly cumulative: CumulativeSessionTokens;
+  readonly compactionCount: number;
+  readonly lastCompaction: CompactionEvent | null;
+  readonly invalidationReasons: readonly string[];
+  readonly lastObservedAt: number;
+  readonly lastEventTimestampMs?: number | null;
+  readonly processedByteOffset?: number;
+  readonly hasUsageObservation: boolean;
+  readonly seenEventKeys: readonly string[];
+}
+
+export function createClaudeSessionAccumulator(observedAt = 0): ClaudeSessionAccumulator {
+  return {
+    sessionId: null,
+    model: null,
+    cwd: null,
+    cliVersion: null,
+    currentContextTokens: null,
+    lastCacheReadTokens: null,
+    lastCacheWriteTokens: null,
+    lastUncachedInputTokens: null,
+    lastTtlSeconds: null,
+    cumulative: {
+      input: null,
+      output: null,
+      reasoning: null,
+      cacheRead: null,
+      cacheWrite: null,
+      total: null,
+    },
+    compactionCount: 0,
+    lastCompaction: null,
+    invalidationReasons: [],
+    lastObservedAt: observedAt,
+    lastEventTimestampMs: null,
+    processedByteOffset: 0,
+    hasUsageObservation: false,
+    seenEventKeys: [],
+  };
+}
+
+function buildClaudeObservation(
+  acc: ClaudeSessionAccumulator,
+  options: ClaudeParseOptions,
+): ContextObservation {
+  const modelContextWindow = toPositiveFiniteOrNull(options.modelContextWindow ?? null);
+  const autoCompactThresholdRatio =
+    typeof options.autoCompactThresholdRatio === 'number' &&
+    Number.isFinite(options.autoCompactThresholdRatio) &&
+    options.autoCompactThresholdRatio > 0 &&
+    options.autoCompactThresholdRatio <= 1
+      ? options.autoCompactThresholdRatio
+      : null;
+
+  const cacheHitRatio = computeCacheHitRatio(
+    acc.lastCacheReadTokens,
+    acc.currentContextTokens,
+  );
+  const hasCacheTokens =
+    acc.lastCacheReadTokens !== null || acc.lastCacheWriteTokens !== null;
+  const cacheConfidence: ObservationConfidence = hasCacheTokens ? 'measured' : 'unknown';
+
+  const observedAt =
+    options.observedAt ?? (acc.lastObservedAt > 0 ? acc.lastObservedAt : Date.now());
+
+  const provenanceBase = {
+    source: 'claude-jsonl',
+    observedAt,
+    unit: 'tokens',
+    scope: 'session' as const,
+    confidence: (acc.hasUsageObservation ? 'measured' : 'unknown') as ObservationConfidence,
+  };
+  const provenance = acc.cliVersion
+    ? { ...provenanceBase, cliVersion: acc.cliVersion }
+    : provenanceBase;
+
+  return {
+    currentContextTokens: acc.currentContextTokens,
+    modelContextWindow,
+    occupancyRatio: computeRatio(acc.currentContextTokens, modelContextWindow),
+    autoCompactThresholdRatio,
+    cumulativeSessionTokens: acc.cumulative,
+    compactionCount: acc.compactionCount,
+    lastCompaction: acc.lastCompaction,
+    cache: {
+      cacheReadTokens: acc.lastCacheReadTokens,
+      cacheWriteTokens: acc.lastCacheWriteTokens,
+      uncachedInputTokens: acc.lastUncachedInputTokens,
+      cacheHitRatio,
+      ...(acc.lastTtlSeconds !== null ? { ttlSeconds: acc.lastTtlSeconds } : {}),
+      invalidationReasons: acc.invalidationReasons,
+      confidence: cacheConfidence,
+    },
+    provenance,
+    correlation: buildCorrelationKey(options.provider, options.correlation, {
+      sessionId: acc.sessionId,
+      accountFingerprint: options.accountFingerprint ?? options.correlation?.accountFingerprint ?? null,
+      model: acc.model,
+    }),
+  };
+}
+
+/**
+ * Parses Claude Code JSONL lines into a ContextObservation.
+ * Strictly strips message content, prompts, tool payloads, and emails.
+ */
+export function parseClaudeJsonlLines(
+  lines: readonly string[],
+  options: ClaudeParseOptions,
+  priorState?: ClaudeSessionAccumulator,
+): { readonly observation: ContextObservation; readonly state: ClaudeSessionAccumulator } {
+  const base = priorState ?? createClaudeSessionAccumulator(options.observedAt ?? 0);
+  let sessionId = base.sessionId;
+  let model = base.model;
+  let cwd = base.cwd;
+  let cliVersion = base.cliVersion;
+  let currentContextTokens = base.currentContextTokens;
+  let lastCacheReadTokens = base.lastCacheReadTokens;
+  let lastCacheWriteTokens = base.lastCacheWriteTokens;
+  let lastUncachedInputTokens = base.lastUncachedInputTokens;
+  let lastTtlSeconds = base.lastTtlSeconds;
+  let cumulativeInput = base.cumulative.input;
+  let cumulativeOutput = base.cumulative.output;
+  let cumulativeReasoning = base.cumulative.reasoning;
+  let cumulativeCacheRead = base.cumulative.cacheRead;
+  let cumulativeCacheWrite = base.cumulative.cacheWrite;
+  let cumulativeTotal = base.cumulative.total;
+  let compactionCount = base.compactionCount;
+  let lastCompaction = base.lastCompaction;
+  let lastObservedAt = base.lastObservedAt;
+  let lastEventTimestampMs = base.lastEventTimestampMs ?? null;
+  let processedByteOffset = base.processedByteOffset ?? 0;
+  let hasUsageObservation = base.hasUsageObservation;
+
+  const invalidationSet = new Set<string>(base.invalidationReasons);
+  const seenKeys = [...base.seenEventKeys];
+  const seenSet = new Set<string>(seenKeys);
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    let entry: unknown;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!isRecord(entry)) continue;
+
+    const entryTimestamp = toTimestampMs(entry['timestamp']);
+    if (entryTimestamp !== null && entryTimestamp > lastObservedAt) {
+      lastObservedAt = entryTimestamp;
+    }
+
+    const entryVersion = toNonEmptyStringOrNull(entry['version']);
+    if (entryVersion !== null) {
+      cliVersion = entryVersion;
+    }
+
+    const entrySessionId =
+      toNonEmptyStringOrNull(entry['sessionId']) ??
+      toNonEmptyStringOrNull(entry['session_id']);
+    if (entrySessionId !== null) {
+      if (sessionId !== null && sessionId !== entrySessionId) {
+        // Session ID rollover: reset current occupancy & cumulative counters safely.
+        sessionId = entrySessionId;
+        currentContextTokens = null;
+        lastCacheReadTokens = null;
+        lastCacheWriteTokens = null;
+        lastUncachedInputTokens = null;
+        lastTtlSeconds = null;
+        cumulativeInput = null;
+        cumulativeOutput = null;
+        cumulativeReasoning = null;
+        cumulativeCacheRead = null;
+        cumulativeCacheWrite = null;
+        cumulativeTotal = null;
+        compactionCount = 0;
+        lastCompaction = null;
+        lastEventTimestampMs = entryTimestamp;
+        hasUsageObservation = false;
+        seenKeys.length = 0;
+        seenSet.clear();
+        invalidationSet.add('session_id_rollover');
+      } else {
+        sessionId = entrySessionId;
+      }
+    }
+
+    const entryCwd = toNonEmptyStringOrNull(entry['cwd']);
+    if (entryCwd !== null) {
+      if (cwd !== null && cwd !== entryCwd) {
+        invalidationSet.add('cwd_changed');
+      }
+      cwd = entryCwd;
+    }
+
+    const entryType = toNonEmptyStringOrNull(entry['type']);
+
+    if (entryType === 'system') {
+      const subtype = toNonEmptyStringOrNull(entry['subtype']);
+      if (subtype === 'compact_boundary' || subtype === 'microcompact_boundary') {
+        if (
+          entryTimestamp !== null &&
+          lastEventTimestampMs !== null &&
+          entryTimestamp < lastEventTimestampMs
+        ) {
+          continue;
+        }
+        const uuid = toNonEmptyStringOrNull(entry['uuid']);
+        const eventKey = uuid
+          ? `sys:${subtype}:${uuid}`
+          : entryTimestamp !== null
+            ? `sys:${subtype}:${entryTimestamp}`
+            : null;
+        if (eventKey !== null && seenSet.has(eventKey)) continue;
+        if (eventKey !== null) {
+          seenSet.add(eventKey);
+          appendBoundedKey(seenKeys, eventKey);
+        }
+        if (
+          entryTimestamp !== null &&
+          (lastEventTimestampMs === null || entryTimestamp > lastEventTimestampMs)
+        ) {
+          lastEventTimestampMs = entryTimestamp;
+        }
+
+        const meta = isRecord(entry['compactMetadata'])
+          ? entry['compactMetadata']
+          : isRecord(entry['microcompactMetadata'])
+            ? entry['microcompactMetadata']
+            : null;
+
+        const preCompactTokens = meta
+          ? toNonNegativeFiniteOrNull(meta['preTokens'] ?? meta['pre_tokens'])
+          : null;
+        const postCompactTokens = meta
+          ? toNonNegativeFiniteOrNull(meta['postTokens'] ?? meta['post_tokens'])
+          : null;
+
+        let trigger: CompactionTrigger = 'unknown';
+        if (subtype === 'microcompact_boundary') {
+          trigger = 'microcompact';
+        } else if (meta) {
+          const rawTrigger = toNonEmptyStringOrNull(meta['trigger']);
+          if (rawTrigger === 'auto' || rawTrigger === 'manual' || rawTrigger === 'microcompact') {
+            trigger = rawTrigger;
+          }
+        }
+
+        compactionCount += 1;
+        lastCompaction = {
+          observedAt: entryTimestamp ?? lastObservedAt,
+          preCompactTokens,
+          postCompactTokens,
+          trigger,
+        };
+        // Post-compact occupancy is null if not explicitly measured — NEVER 0!
+        currentContextTokens = postCompactTokens;
+        lastCacheReadTokens = null;
+        lastCacheWriteTokens = null;
+        lastUncachedInputTokens = null;
+        invalidationSet.add(subtype);
+      }
+      continue;
+    }
+
+    if (entryType === 'assistant' && isRecord(entry['message'])) {
+      const message = entry['message'];
+      const msgModel = toNonEmptyStringOrNull(message['model']);
+      if (msgModel !== null) {
+        if (model !== null && model !== msgModel) {
+          invalidationSet.add('model_changed');
+        }
+        model = msgModel;
+      }
+
+      const usage = isRecord(message['usage']) ? message['usage'] : null;
+      if (!usage) continue;
+
+      // Monotonic timestamp high-water mark prevents double-counting replayed old lines
+      // even after their dedup key was evicted from the bounded 2,048-entry ring.
+      if (
+        entryTimestamp !== null &&
+        lastEventTimestampMs !== null &&
+        entryTimestamp < lastEventTimestampMs
+      ) {
+        continue;
+      }
+
+      const msgId = toNonEmptyStringOrNull(message['id']);
+      const reqId = toNonEmptyStringOrNull(entry['requestId']);
+      const uuid = toNonEmptyStringOrNull(entry['uuid']);
+      const dedupKey = msgId
+        ? `asst:msg:${msgId}`
+        : reqId
+          ? `asst:req:${reqId}`
+          : uuid
+            ? `asst:uuid:${uuid}`
+            : null;
+      if (dedupKey !== null && seenSet.has(dedupKey)) continue;
+      if (dedupKey !== null) {
+        seenSet.add(dedupKey);
+        appendBoundedKey(seenKeys, dedupKey);
+      }
+      if (
+        entryTimestamp !== null &&
+        (lastEventTimestampMs === null || entryTimestamp > lastEventTimestampMs)
+      ) {
+        lastEventTimestampMs = entryTimestamp;
+      }
+
+      const inputTokens = toNonNegativeFiniteOrNull(usage['input_tokens']);
+      const outputTokens = toNonNegativeFiniteOrNull(usage['output_tokens']);
+      const cacheReadTokens = toNonNegativeFiniteOrNull(usage['cache_read_input_tokens']);
+      const cacheWriteTokens = toNonNegativeFiniteOrNull(usage['cache_creation_input_tokens']);
+      const reasoningTokens = toNonNegativeFiniteOrNull(usage['reasoning_tokens']);
+
+      // Extract TTL only if explicitly present in cache_creation sub-fields (never guessed).
+      if (isRecord(usage['cache_creation'])) {
+        const eph1h = toNonNegativeFiniteOrNull(usage['cache_creation']['ephemeral_1h_input_tokens']);
+        const eph5m = toNonNegativeFiniteOrNull(usage['cache_creation']['ephemeral_5m_input_tokens']);
+        if (eph1h !== null && eph1h > 0) {
+          lastTtlSeconds = 3600;
+        } else if (eph5m !== null && eph5m > 0) {
+          lastTtlSeconds = 300;
+        }
+      }
+
+      const turnContextOccupancy = sumNullable([
+        inputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+      ]);
+      // Partial usage with only `{ input_tokens: 0 }` (missing cache fields and zero total)
+      // must report null rather than fabricating 0 occupancy.
+      const hasCompleteOccupancy =
+        turnContextOccupancy !== null &&
+        (turnContextOccupancy > 0 || (cacheReadTokens !== null && cacheWriteTokens !== null));
+      const resolvedTurnOccupancy = hasCompleteOccupancy ? turnContextOccupancy : null;
+
+      const turnTotal = sumNullable([
+        inputTokens,
+        outputTokens,
+        cacheReadTokens,
+        cacheWriteTokens,
+        reasoningTokens,
+      ]);
+
+      hasUsageObservation =
+        hasUsageObservation ||
+        resolvedTurnOccupancy !== null ||
+        outputTokens !== null;
+
+      currentContextTokens = resolvedTurnOccupancy;
+      lastUncachedInputTokens = inputTokens;
+      lastCacheReadTokens = cacheReadTokens;
+      lastCacheWriteTokens = cacheWriteTokens;
+
+      cumulativeInput = inputTokens !== null ? addNullable(cumulativeInput, inputTokens) : cumulativeInput;
+      cumulativeOutput = outputTokens !== null ? addNullable(cumulativeOutput, outputTokens) : cumulativeOutput;
+      cumulativeReasoning =
+        reasoningTokens !== null ? addNullable(cumulativeReasoning, reasoningTokens) : cumulativeReasoning;
+      cumulativeCacheRead =
+        cacheReadTokens !== null ? addNullable(cumulativeCacheRead, cacheReadTokens) : cumulativeCacheRead;
+      cumulativeCacheWrite =
+        cacheWriteTokens !== null ? addNullable(cumulativeCacheWrite, cacheWriteTokens) : cumulativeCacheWrite;
+      cumulativeTotal = turnTotal !== null ? addNullable(cumulativeTotal, turnTotal) : cumulativeTotal;
+    }
+  }
+
+  const state: ClaudeSessionAccumulator = {
+    sessionId,
+    model,
+    cwd,
+    cliVersion,
+    currentContextTokens,
+    lastCacheReadTokens,
+    lastCacheWriteTokens,
+    lastUncachedInputTokens,
+    lastTtlSeconds,
+    cumulative: {
+      input: cumulativeInput,
+      output: cumulativeOutput,
+      reasoning: cumulativeReasoning,
+      cacheRead: cumulativeCacheRead,
+      cacheWrite: cumulativeCacheWrite,
+      total: cumulativeTotal,
+    },
+    compactionCount,
+    lastCompaction,
+    invalidationReasons: [...invalidationSet],
+    lastObservedAt,
+    lastEventTimestampMs,
+    processedByteOffset,
+    hasUsageObservation,
+    seenEventKeys: seenKeys,
+  };
+
+  return {
+    observation: buildClaudeObservation(state, options),
+    state,
+  };
+}
+
+export function readClaudeSessionContext(
+  filePath: string,
+  options: ClaudeParseOptions,
+  cursor?: IncrementalJsonlCursor,
+  priorState?: ClaudeSessionAccumulator,
+  readOptions?: ReadIncrementalJsonlOptions,
+): {
+  readonly observation: ContextObservation;
+  readonly state: ClaudeSessionAccumulator;
+  readonly cursor: IncrementalJsonlCursor;
+  readonly rotated: boolean;
+  readonly truncated: boolean;
+  readonly rewritten?: boolean;
+  readonly tailedFromOffset?: boolean;
+  readonly missing: boolean;
+} {
+  const read = readIncrementalJsonlLines(filePath, cursor, readOptions);
+  const reset = read.rotated || read.truncated;
+  const startingState = reset ? createClaudeSessionAccumulator(options.observedAt ?? 0) : priorState;
+  const parsed = parseClaudeJsonlLines(read.lines, options, startingState);
+  const stateWithOffset: ClaudeSessionAccumulator = {
+    ...parsed.state,
+    processedByteOffset: read.cursor.offset,
+  };
+
+  if (!reset) {
+    return {
+      observation: buildClaudeObservation(stateWithOffset, options),
+      state: stateWithOffset,
+      cursor: read.cursor,
+      rotated: false,
+      truncated: false,
+      rewritten: false,
+      tailedFromOffset: read.tailedFromOffset ?? false,
+      missing: read.missing,
+    };
+  }
+
+  const extraReason = read.rotated ? 'log_rotated' : 'log_truncated';
+  const invalidationReasons = [...new Set([...stateWithOffset.invalidationReasons, extraReason])];
+  const nextState: ClaudeSessionAccumulator = {
+    ...stateWithOffset,
+    invalidationReasons,
+  };
+  return {
+    observation: buildClaudeObservation(nextState, options),
+    state: nextState,
+    cursor: read.cursor,
+    rotated: read.rotated,
+    truncated: read.truncated,
+    rewritten: read.rewritten ?? false,
+    tailedFromOffset: read.tailedFromOffset ?? false,
+    missing: read.missing,
+  };
+}
+
+// ============================================================================
+// Codex JSONL Parser & Reader
+// ============================================================================
+
+export interface CodexParseOptions {
+  readonly provider?: string;
+  readonly accountFingerprint?: string | null;
+  readonly autoCompactThresholdRatio?: number | null;
+  readonly correlation?: Partial<SessionCorrelationKey>;
+  readonly observedAt?: number;
+}
+
+export interface CodexSessionAccumulator {
+  readonly sessionId: string | null;
+  readonly model: string | null;
+  readonly effort: string | null;
+  readonly cwd: string | null;
+  readonly cliVersion: string | null;
+  readonly currentContextTokens: number | null;
+  readonly modelContextWindow: number | null;
+  readonly lastCacheReadTokens: number | null;
+  readonly lastCacheWriteTokens: number | null;
+  readonly lastUncachedInputTokens: number | null;
+  readonly lastUsageIncludesReasoning: boolean | null;
+  readonly cumulative: CumulativeSessionTokens;
+  readonly compactionCount: number;
+  readonly lastCompaction: CompactionEvent | null;
+  readonly invalidationReasons: readonly string[];
+  readonly lastObservedAt: number;
+  readonly lastEventTimestampMs?: number | null;
+  readonly processedByteOffset?: number;
+  readonly hasUsageObservation: boolean;
+  readonly seenEventKeys: readonly string[];
+}
+
+export function createCodexSessionAccumulator(observedAt = 0): CodexSessionAccumulator {
+  return {
+    sessionId: null,
+    model: null,
+    effort: null,
+    cwd: null,
+    cliVersion: null,
+    currentContextTokens: null,
+    modelContextWindow: null,
+    lastCacheReadTokens: null,
+    lastCacheWriteTokens: null,
+    lastUncachedInputTokens: null,
+    lastUsageIncludesReasoning: null,
+    cumulative: {
+      input: null,
+      output: null,
+      reasoning: null,
+      cacheRead: null,
+      cacheWrite: null,
+      total: null,
+    },
+    compactionCount: 0,
+    lastCompaction: null,
+    invalidationReasons: [],
+    lastObservedAt: observedAt,
+    lastEventTimestampMs: null,
+    processedByteOffset: 0,
+    hasUsageObservation: false,
+    seenEventKeys: [],
+  };
+}
+
+function buildCodexObservation(
+  acc: CodexSessionAccumulator,
+  options: CodexParseOptions,
+): ContextObservation {
+  const provider = options.provider ?? options.correlation?.provider ?? 'openai-codex';
+  const autoCompactThresholdRatio =
+    typeof options.autoCompactThresholdRatio === 'number' &&
+    Number.isFinite(options.autoCompactThresholdRatio) &&
+    options.autoCompactThresholdRatio > 0 &&
+    options.autoCompactThresholdRatio <= 1
+      ? options.autoCompactThresholdRatio
+      : null;
+
+  const cacheHitRatio = computeCacheHitRatio(
+    acc.lastCacheReadTokens,
+    acc.currentContextTokens,
+  );
+  const hasCacheTokens =
+    acc.lastCacheReadTokens !== null || acc.lastCacheWriteTokens !== null;
+  const cacheConfidence: ObservationConfidence = hasCacheTokens ? 'measured' : 'unknown';
+
+  const observedAt =
+    options.observedAt ?? (acc.lastObservedAt > 0 ? acc.lastObservedAt : Date.now());
+
+  const provenanceBase = {
+    source: 'codex-jsonl',
+    observedAt,
+    unit: 'tokens',
+    scope: 'session' as const,
+    confidence: (acc.hasUsageObservation ? 'measured' : 'unknown') as ObservationConfidence,
+  };
+  const provenance = acc.cliVersion
+    ? { ...provenanceBase, cliVersion: acc.cliVersion }
+    : provenanceBase;
+
+  return {
+    currentContextTokens: acc.currentContextTokens,
+    modelContextWindow: acc.modelContextWindow,
+    occupancyRatio: computeRatio(acc.currentContextTokens, acc.modelContextWindow),
+    autoCompactThresholdRatio,
+    cumulativeSessionTokens: acc.cumulative,
+    compactionCount: acc.compactionCount,
+    lastCompaction: acc.lastCompaction,
+    cache: {
+      cacheReadTokens: acc.lastCacheReadTokens,
+      cacheWriteTokens: acc.lastCacheWriteTokens,
+      uncachedInputTokens: acc.lastUncachedInputTokens,
+      cacheHitRatio,
+      invalidationReasons: acc.invalidationReasons,
+      confidence: cacheConfidence,
+    },
+    provenance,
+    correlation: buildCorrelationKey(provider, options.correlation, {
+      sessionId: acc.sessionId,
+      accountFingerprint: options.accountFingerprint ?? options.correlation?.accountFingerprint ?? null,
+      model: acc.model,
+      effort: acc.effort,
+    }),
+  };
+}
+
+const COMPACTION_DROP_MIN_PREV_TOKENS = 10_000;
+const COMPACTION_DROP_RATIO = 0.5;
+
+/**
+ * Parses Codex JSONL lines (`session_meta`, `turn_context`, `event_msg` `token_count`).
+ * Strictly strips message content, prompts, tool payloads, and emails.
+ */
+export function parseCodexJsonlLines(
+  lines: readonly string[],
+  options: CodexParseOptions = {},
+  priorState?: CodexSessionAccumulator,
+): { readonly observation: ContextObservation; readonly state: CodexSessionAccumulator } {
+  const base = priorState ?? createCodexSessionAccumulator(options.observedAt ?? 0);
+  let sessionId = base.sessionId;
+  let model = base.model;
+  let effort = base.effort;
+  let cwd = base.cwd;
+  let cliVersion = base.cliVersion;
+  let currentContextTokens = base.currentContextTokens;
+  let modelContextWindow = base.modelContextWindow;
+  let lastCacheReadTokens = base.lastCacheReadTokens;
+  let lastCacheWriteTokens = base.lastCacheWriteTokens;
+  let lastUncachedInputTokens = base.lastUncachedInputTokens;
+  let lastUsageIncludesReasoning = base.lastUsageIncludesReasoning;
+  let cumulative = base.cumulative;
+  let compactionCount = base.compactionCount;
+  let lastCompaction = base.lastCompaction;
+  let lastObservedAt = base.lastObservedAt;
+  let lastEventTimestampMs = base.lastEventTimestampMs ?? null;
+  let processedByteOffset = base.processedByteOffset ?? 0;
+  let hasUsageObservation = base.hasUsageObservation;
+
+  const invalidationSet = new Set<string>(base.invalidationReasons);
+  const seenKeys = [...base.seenEventKeys];
+  const seenSet = new Set<string>(seenKeys);
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+
+    let entry: unknown;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!isRecord(entry)) continue;
+
+    const entryTimestamp = toTimestampMs(entry['timestamp']);
+    if (entryTimestamp !== null && entryTimestamp > lastObservedAt) {
+      lastObservedAt = entryTimestamp;
+    }
+
+    const entryType = toNonEmptyStringOrNull(entry['type']);
+    const payload = isRecord(entry['payload']) ? entry['payload'] : null;
+    if (!payload) continue;
+
+    if (entryType === 'session_meta') {
+      const metaSessionId = toNonEmptyStringOrNull(payload['id']);
+      if (metaSessionId !== null) {
+        if (sessionId !== null && sessionId !== metaSessionId) {
+          sessionId = metaSessionId;
+          currentContextTokens = null;
+          lastCacheReadTokens = null;
+          lastCacheWriteTokens = null;
+          lastUncachedInputTokens = null;
+          cumulative = {
+            input: null,
+            output: null,
+            reasoning: null,
+            cacheRead: null,
+            cacheWrite: null,
+            total: null,
+          };
+          compactionCount = 0;
+          lastCompaction = null;
+          lastEventTimestampMs = entryTimestamp;
+          hasUsageObservation = false;
+          seenKeys.length = 0;
+          seenSet.clear();
+          invalidationSet.add('session_id_rollover');
+        } else {
+          sessionId = metaSessionId;
+        }
+      }
+      const metaVersion = toNonEmptyStringOrNull(payload['cli_version'] ?? payload['version']);
+      if (metaVersion !== null) cliVersion = metaVersion;
+      const metaCwd = toNonEmptyStringOrNull(payload['cwd']);
+      if (metaCwd !== null) {
+        if (cwd !== null && cwd !== metaCwd) invalidationSet.add('cwd_changed');
+        cwd = metaCwd;
+      }
+      continue;
+    }
+
+    if (entryType === 'turn_context') {
+      const ctxModel = toNonEmptyStringOrNull(payload['model']);
+      if (ctxModel !== null) {
+        if (model !== null && model !== ctxModel) invalidationSet.add('model_changed');
+        model = ctxModel;
+      }
+      const ctxEffort = toNonEmptyStringOrNull(payload['effort'] ?? payload['reasoning_effort']);
+      if (ctxEffort !== null) effort = ctxEffort;
+      const ctxCwd = toNonEmptyStringOrNull(payload['cwd']);
+      if (ctxCwd !== null) {
+        if (cwd !== null && cwd !== ctxCwd) invalidationSet.add('cwd_changed');
+        cwd = ctxCwd;
+      }
+      continue;
+    }
+
+    if (entryType === 'event_msg') {
+      const payloadType = toNonEmptyStringOrNull(payload['type']);
+
+      if (payloadType === 'context_compacted') {
+        if (
+          entryTimestamp !== null &&
+          lastEventTimestampMs !== null &&
+          entryTimestamp < lastEventTimestampMs
+        ) {
+          continue;
+        }
+        const eventKey = entryTimestamp !== null ? `codex:compact:${entryTimestamp}` : null;
+        if (eventKey !== null && seenSet.has(eventKey)) continue;
+        if (eventKey !== null) {
+          seenSet.add(eventKey);
+          appendBoundedKey(seenKeys, eventKey);
+        }
+        if (
+          entryTimestamp !== null &&
+          (lastEventTimestampMs === null || entryTimestamp > lastEventTimestampMs)
+        ) {
+          lastEventTimestampMs = entryTimestamp;
+        }
+        compactionCount += 1;
+        lastCompaction = {
+          observedAt: entryTimestamp ?? lastObservedAt,
+          preCompactTokens: currentContextTokens,
+          postCompactTokens: null,
+          trigger: 'auto',
+        };
+        currentContextTokens = null;
+        lastCacheReadTokens = null;
+        lastCacheWriteTokens = null;
+        lastUncachedInputTokens = null;
+        invalidationSet.add('context_compacted');
+        continue;
+      }
+
+      if (payloadType !== 'token_count') continue;
+      const info = isRecord(payload['info']) ? payload['info'] : null;
+      if (!info) continue;
+
+      const windowVal = toPositiveFiniteOrNull(info['model_context_window']);
+      if (windowVal !== null) {
+        modelContextWindow = windowVal;
+      }
+
+      if (typeof info['last_usage_includes_reasoning'] === 'boolean') {
+        lastUsageIncludesReasoning = info['last_usage_includes_reasoning'];
+      }
+
+      const lastUsage = isRecord(info['last_token_usage']) ? info['last_token_usage'] : null;
+      const totalUsage = isRecord(info['total_token_usage']) ? info['total_token_usage'] : null;
+
+      // Monotonic timestamp high-water mark prevents double-counting/overwriting from replayed old lines.
+      if (
+        entryTimestamp !== null &&
+        lastEventTimestampMs !== null &&
+        entryTimestamp < lastEventTimestampMs
+      ) {
+        continue;
+      }
+
+      // Deduplicate repeated token_count snapshots with identical counters and timestamp.
+      const dedupKey = `codex:tc:${entryTimestamp ?? ''}:${JSON.stringify(lastUsage ?? null)}:${JSON.stringify(totalUsage ?? null)}`;
+      if (seenSet.has(dedupKey)) continue;
+      seenSet.add(dedupKey);
+      appendBoundedKey(seenKeys, dedupKey);
+      if (
+        entryTimestamp !== null &&
+        (lastEventTimestampMs === null || entryTimestamp > lastEventTimestampMs)
+      ) {
+        lastEventTimestampMs = entryTimestamp;
+      }
+
+      if (lastUsage) {
+        const inputTokens = toNonNegativeFiniteOrNull(lastUsage['input_tokens']);
+        const cachedInputTokens = toNonNegativeFiniteOrNull(lastUsage['cached_input_tokens']);
+        const cacheWriteTokens = toNonNegativeFiniteOrNull(lastUsage['cache_write_input_tokens']);
+
+        const uncachedInputTokens =
+          inputTokens !== null && cachedInputTokens !== null
+            ? Math.max(0, inputTokens - cachedInputTokens)
+            : null;
+
+        // Detect sharp occupancy drop as inferred compaction/reset.
+        if (
+          currentContextTokens !== null &&
+          inputTokens !== null &&
+          currentContextTokens >= COMPACTION_DROP_MIN_PREV_TOKENS &&
+          inputTokens < currentContextTokens * COMPACTION_DROP_RATIO
+        ) {
+          compactionCount += 1;
+          lastCompaction = {
+            observedAt: entryTimestamp ?? lastObservedAt,
+            preCompactTokens: currentContextTokens,
+            postCompactTokens: inputTokens,
+            trigger: 'unknown',
+          };
+          invalidationSet.add('compaction_drop');
+        }
+
+        // Never retain stale occupancy or fabricate 0 when input_tokens is missing or partial 0.
+        if (inputTokens === null) {
+          currentContextTokens = null;
+        } else if (
+          inputTokens === 0 &&
+          cachedInputTokens === null &&
+          cacheWriteTokens === null
+        ) {
+          currentContextTokens = null;
+        } else {
+          currentContextTokens = inputTokens;
+          hasUsageObservation = true;
+        }
+        lastCacheReadTokens = cachedInputTokens;
+        lastCacheWriteTokens = cacheWriteTokens;
+        lastUncachedInputTokens = uncachedInputTokens;
+      } else {
+        // Newer token_count missing last_token_usage entirely: do not retain stale occupancy.
+        currentContextTokens = null;
+        lastCacheReadTokens = null;
+        lastCacheWriteTokens = null;
+        lastUncachedInputTokens = null;
+      }
+
+      if (totalUsage) {
+        const nextTotal: CumulativeSessionTokens = {
+          input: toNonNegativeFiniteOrNull(totalUsage['input_tokens']),
+          output: toNonNegativeFiniteOrNull(totalUsage['output_tokens']),
+          reasoning: toNonNegativeFiniteOrNull(totalUsage['reasoning_output_tokens']),
+          cacheRead: toNonNegativeFiniteOrNull(totalUsage['cached_input_tokens']),
+          cacheWrite: toNonNegativeFiniteOrNull(totalUsage['cache_write_input_tokens']),
+          total: toNonNegativeFiniteOrNull(totalUsage['total_tokens']),
+        };
+
+        if (
+          cumulative.total !== null &&
+          nextTotal.total !== null &&
+          nextTotal.total < cumulative.total
+        ) {
+          invalidationSet.add('counter_reset');
+        }
+        cumulative = nextTotal;
+        hasUsageObservation = hasUsageObservation || nextTotal.total !== null;
+      }
+    }
+  }
+
+  const state: CodexSessionAccumulator = {
+    sessionId,
+    model,
+    effort,
+    cwd,
+    cliVersion,
+    currentContextTokens,
+    modelContextWindow,
+    lastCacheReadTokens,
+    lastCacheWriteTokens,
+    lastUncachedInputTokens,
+    lastUsageIncludesReasoning,
+    cumulative,
+    compactionCount,
+    lastCompaction,
+    invalidationReasons: [...invalidationSet],
+    lastObservedAt,
+    lastEventTimestampMs,
+    processedByteOffset,
+    hasUsageObservation,
+    seenEventKeys: seenKeys,
+  };
+
+  return {
+    observation: buildCodexObservation(state, options),
+    state,
+  };
+}
+
+export function readCodexSessionContext(
+  filePath: string,
+  options: CodexParseOptions = {},
+  cursor?: IncrementalJsonlCursor,
+  priorState?: CodexSessionAccumulator,
+  readOptions?: ReadIncrementalJsonlOptions,
+): {
+  readonly observation: ContextObservation;
+  readonly state: CodexSessionAccumulator;
+  readonly cursor: IncrementalJsonlCursor;
+  readonly rotated: boolean;
+  readonly truncated: boolean;
+  readonly rewritten?: boolean;
+  readonly tailedFromOffset?: boolean;
+  readonly missing: boolean;
+} {
+  const read = readIncrementalJsonlLines(filePath, cursor, readOptions);
+  const reset = read.rotated || read.truncated;
+  const startingState = reset ? createCodexSessionAccumulator(options.observedAt ?? 0) : priorState;
+  const parsed = parseCodexJsonlLines(read.lines, options, startingState);
+  const stateWithOffset: CodexSessionAccumulator = {
+    ...parsed.state,
+    processedByteOffset: read.cursor.offset,
+  };
+
+  if (!reset) {
+    return {
+      observation: buildCodexObservation(stateWithOffset, options),
+      state: stateWithOffset,
+      cursor: read.cursor,
+      rotated: false,
+      truncated: false,
+      rewritten: false,
+      tailedFromOffset: read.tailedFromOffset ?? false,
+      missing: read.missing,
+    };
+  }
+
+  const extraReason = read.rotated ? 'log_rotated' : 'log_truncated';
+  const invalidationReasons = [...new Set([...stateWithOffset.invalidationReasons, extraReason])];
+  const nextState: CodexSessionAccumulator = {
+    ...stateWithOffset,
+    invalidationReasons,
+  };
+  return {
+    observation: buildCodexObservation(nextState, options),
+    state: nextState,
+    cursor: read.cursor,
+    rotated: read.rotated,
+    truncated: read.truncated,
+    rewritten: read.rewritten ?? false,
+    tailedFromOffset: read.tailedFromOffset ?? false,
+    missing: read.missing,
+  };
+}
+
+// ============================================================================
+// Antigravity Per-Session Statusline Context Reader
+// ============================================================================
+
+export function getDefaultAntigravitySessionsDir(): string {
+  const baseDir =
+    process.env['USAGE_GUARD_AGY_REFRESH_DIR'] ||
+    join(homedir(), '.local/share/usage-guard/antigravity');
+  return join(baseDir, 'sessions');
+}
+
+/**
+ * Converts a sanitized Antigravity per-session context JSON payload into a
+ * ContextObservation. Never reads or retains email or transcript_path.
+ */
+export function parseAntigravitySessionContext(
+  raw: unknown,
+  fallbackObservedAt = Date.now(),
+): ContextObservation | null {
+  if (!isRecord(raw)) return null;
+
+  const receivedAt = toTimestampMs(raw['receivedAt']) ?? fallbackObservedAt;
+  const sessionIdRef =
+    toNonEmptyStringOrNull(raw['sessionIdRef']) ??
+    toNonEmptyStringOrNull(raw['sessionHash']);
+  const accountFingerprint = toNonEmptyStringOrNull(raw['accountFingerprint']);
+  const model = toNonEmptyStringOrNull(raw['model']);
+
+  const cw = isRecord(raw['contextWindow']) ? raw['contextWindow'] : null;
+  const usedTokens = cw ? toNonNegativeFiniteOrNull(cw['usedTokens']) : null;
+  const totalTokens = cw ? toPositiveFiniteOrNull(cw['totalTokens']) : null;
+  const rawUsedFraction = cw ? toNonNegativeFiniteOrNull(cw['usedFraction']) : null;
+  const rawRemainingFraction = cw ? toNonNegativeFiniteOrNull(cw['remainingFraction']) : null;
+
+  const usedFraction =
+    rawUsedFraction !== null && rawUsedFraction <= 1
+      ? rawUsedFraction
+      : rawRemainingFraction !== null && rawRemainingFraction <= 1
+        ? 1 - rawRemainingFraction
+        : null;
+
+  const occupancyRatio =
+    usedFraction !== null ? usedFraction : computeRatio(usedTokens, totalTokens);
+
+  const confidence: ObservationConfidence =
+    usedTokens !== null || occupancyRatio !== null ? 'measured' : 'unknown';
+
+  return {
+    currentContextTokens: usedTokens,
+    modelContextWindow: totalTokens,
+    occupancyRatio,
+    autoCompactThresholdRatio: null,
+    // Official statusline does not report cumulative session tokens.
+    cumulativeSessionTokens: {
+      input: null,
+      output: null,
+      reasoning: null,
+      cacheRead: null,
+      cacheWrite: null,
+      total: null,
+    },
+    // Official statusline does not expose compaction count — unknown, never 0!
+    compactionCount: null,
+    lastCompaction: null,
+    // Official statusline does not expose prompt cache hit/read/write counts.
+    cache: {
+      cacheReadTokens: null,
+      cacheWriteTokens: null,
+      uncachedInputTokens: null,
+      cacheHitRatio: null,
+      invalidationReasons: [],
+      confidence: 'unknown',
+    },
+    provenance: {
+      source: 'antigravity-statusline',
+      observedAt: receivedAt,
+      unit: usedTokens !== null ? 'tokens' : 'fraction',
+      scope: 'session',
+      confidence,
+    },
+    correlation: buildCorrelationKey('antigravity-gemini', undefined, {
+      sessionId: sessionIdRef,
+      accountFingerprint,
+      model,
+    }),
+  };
+}
+
+export function readAntigravitySessionContext(filePath: string): ContextObservation | null {
+  try {
+    const content = readFileSync(filePath, 'utf8');
+    const parsed: unknown = JSON.parse(content);
+    return parseAntigravitySessionContext(parsed);
+  } catch {
+    return null;
+  }
+}
+
+export function listAntigravitySessionContexts(
+  sessionsDir: string = getDefaultAntigravitySessionsDir(),
+): readonly ContextObservation[] {
+  let entries: string[];
+  try {
+    entries = readdirSync(sessionsDir);
+  } catch {
+    return [];
+  }
+
+  const results: ContextObservation[] = [];
+  for (const name of entries) {
+    if (!name.endsWith('.json') || name.startsWith('.')) continue;
+    const obs = readAntigravitySessionContext(join(sessionsDir, name));
+    if (obs !== null) {
+      results.push(obs);
+    }
+  }
+  return results;
+}

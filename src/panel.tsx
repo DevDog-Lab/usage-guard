@@ -77,6 +77,10 @@ const quotaDraftsAtom = atom<Record<string, string>>({});
 const overrideMinsAtom = atom<string>('30');
 const overrideReasonAtom = atom<string>('');
 
+// Context Guard form atoms
+const ctxProjectPathAtom = atom<string>('');
+const ctxBudgetDraftAtom = atom<string>('');
+
 const UI_TEXT = {
   en: {
     title: 'Usage Guard',
@@ -84,6 +88,7 @@ const UI_TEXT = {
     tabOverview: 'Overview',
     tabUsage: 'Quotas',
     tabSchedules: 'Schedule',
+    tabContext: 'Context',
     tabMatrix: 'Support',
     tabAudit: 'Logs',
     loading: 'Loading Usage Guard...',
@@ -224,6 +229,62 @@ const UI_TEXT = {
       standalone_chat: 'Standalone Chat (Read-only)',
       standalone_terminal: 'Standalone Terminal',
     },
+    ctxConfigCard: 'Context Guard Settings',
+    ctxModeLabel: 'Default Mode',
+    ctxModeObserveOnly: 'Observe Only',
+    ctxModeDryRun: 'Dry-Run',
+    ctxModeActive: 'Active',
+    ctxModePaused: 'Paused',
+    ctxBudgetLabel: 'Soft Handoff Budget (tokens)',
+    ctxSaveBudget: 'Save',
+    ctxEfficacyCard: 'Measured Summary',
+    ctxMonitoringAiCalls: 'Monitoring AI Calls',
+    ctxZeroChangeSkips: 'Zero-Change Skips',
+    ctxArchivedTasks: 'Archived Tasks',
+    ctxEstSavings: 'Est. Migration Savings',
+    ctxMigrationCard: 'Project Migration & Opt-In',
+    ctxProjectPathLabel: 'Project Root Path',
+    ctxDryRunBtn: 'Dry-Run',
+    ctxApplyBtn: 'Apply',
+    ctxRollbackBtn: 'Rollback',
+    ctxApprovedMigration: 'Approve Migration',
+    ctxAllowAutoRotation: 'Allow Auto-Rotation',
+    ctxNoMigrations: 'No projects scanned yet.',
+    ctxConflictsLabel: 'Conflicts',
+    ctxTokensUnit: 'tokens',
+    ctxCoordinatorsCard: 'Coordinator Generations',
+    ctxNoCoordinators: 'No coordinator generations tracked yet.',
+    ctxOccupancyLabel: 'Context',
+    ctxCacheLabel: 'Cache',
+    ctxHoldBothWarning: 'Holding both generations (safety gate)',
+    ctxRequestRotation: 'Request Rotation',
+    ctxConfirmOldFence: 'Confirm Old Fence',
+    ctxCancelRotation: 'Cancel Rotation',
+    ctxSupportLabel: 'Context',
+    ctxSupportObs: 'Obs',
+    ctxSupportCache: 'Cache',
+    ctxSupportLaunch: 'Launch',
+    ctxSupportFence: 'Fence',
+    ctxSupportDocs: 'Docs',
+    ctxMigStatus: {
+      unscanned: 'Unscanned',
+      dry_run_ready: 'Dry-Run Ready',
+      migrated: 'Migrated',
+      rolled_back: 'Rolled Back',
+      blocked: 'Blocked',
+    },
+    ctxCapState: {
+      supported: 'Supported',
+      partial: 'Partial',
+      unsupported: 'Unsupported',
+      unknown: 'Unknown',
+    },
+    ctxBindStatus: {
+      active: 'Active',
+      draining: 'Draining',
+      fenced: 'Fenced',
+      retired: 'Retired',
+    },
   },
   ja: {
     title: 'Usage Guard',
@@ -231,6 +292,7 @@ const UI_TEXT = {
     tabOverview: '概要',
     tabUsage: '利用枠',
     tabSchedules: '時間帯',
+    tabContext: '文脈',
     tabMatrix: '対応',
     tabAudit: '履歴',
     loading: '読み込み中...',
@@ -370,6 +432,62 @@ const UI_TEXT = {
       coordinator_chat: '司令塔 Chat（読み取り専用）',
       standalone_chat: '独立 Chat（読み取り専用）',
       standalone_terminal: '独立 Terminal',
+    },
+    ctxConfigCard: 'Context Guard 設定',
+    ctxModeLabel: '既定モード',
+    ctxModeObserveOnly: '観測のみ',
+    ctxModeDryRun: 'Dry-Run',
+    ctxModeActive: '有効',
+    ctxModePaused: '一時停止',
+    ctxBudgetLabel: 'ハンドオフ目安上限（tokens）',
+    ctxSaveBudget: '保存',
+    ctxEfficacyCard: '実測サマリー',
+    ctxMonitoringAiCalls: '監視AI呼び出し',
+    ctxZeroChangeSkips: '変更なしスキップ',
+    ctxArchivedTasks: 'アーカイブ済みタスク',
+    ctxEstSavings: '推定移行削減量',
+    ctxMigrationCard: 'プロジェクト移行・オプトイン',
+    ctxProjectPathLabel: 'プロジェクトパス',
+    ctxDryRunBtn: 'Dry-Run',
+    ctxApplyBtn: '適用',
+    ctxRollbackBtn: 'ロールバック',
+    ctxApprovedMigration: '移行を承認',
+    ctxAllowAutoRotation: '自動ローテーションを許可',
+    ctxNoMigrations: 'まだスキャンされたプロジェクトはありません。',
+    ctxConflictsLabel: '競合・注意',
+    ctxTokensUnit: 'tokens',
+    ctxCoordinatorsCard: '司令塔の世代管理',
+    ctxNoCoordinators: '追跡中の司令塔世代はありません。',
+    ctxOccupancyLabel: '占有率',
+    ctxCacheLabel: 'キャッシュ',
+    ctxHoldBothWarning: '安全ゲートにより両世代を保留中',
+    ctxRequestRotation: '世代交代を要求',
+    ctxConfirmOldFence: '旧世代停止を確認',
+    ctxCancelRotation: '交代を中止',
+    ctxSupportLabel: 'コンテキスト対応',
+    ctxSupportObs: '観測',
+    ctxSupportCache: 'キャッシュ',
+    ctxSupportLaunch: '起動',
+    ctxSupportFence: '停止保護',
+    ctxSupportDocs: '文書',
+    ctxMigStatus: {
+      unscanned: '未スキャン',
+      dry_run_ready: 'Dry-Run済',
+      migrated: '移行済み',
+      rolled_back: '巻戻し済',
+      blocked: 'ブロック中',
+    },
+    ctxCapState: {
+      supported: '対応',
+      partial: '一部対応',
+      unsupported: '未対応',
+      unknown: '不明',
+    },
+    ctxBindStatus: {
+      active: '稼働中',
+      draining: '終了待ち',
+      fenced: '隔離済み',
+      retired: '退役済み',
     },
   },
 } as const;
@@ -613,9 +731,23 @@ async function callWorker(name: string, input?: unknown): Promise<void> {
   set(busyAtom, true);
   set(errorBannerAtom, null);
   try {
-    const next = (await plugin.request(name, input as never)) as unknown as DashboardSnapshot;
-    if (next && typeof next === 'object') {
-      set(dashboardAtom, next);
+    const raw = (await plugin.request(name, input as never)) as unknown;
+    if (raw && typeof raw === 'object') {
+      const obj = raw as Record<string, unknown>;
+      if (obj['dashboard'] && typeof obj['dashboard'] === 'object') {
+        set(dashboardAtom, obj['dashboard'] as DashboardSnapshot);
+      } else {
+        set(dashboardAtom, raw as DashboardSnapshot);
+      }
+      const nestedResult =
+        obj['result'] && typeof obj['result'] === 'object'
+          ? (obj['result'] as Record<string, unknown>)
+          : null;
+      if (nestedResult && nestedResult['ok'] === false && typeof nestedResult['error'] === 'string') {
+        set(errorBannerAtom, nestedResult['error']);
+      } else if (obj['ok'] === false && typeof obj['reason'] === 'string') {
+        set(errorBannerAtom, obj['reason']);
+      }
     }
   } catch (err) {
     set(errorBannerAtom, err instanceof Error ? err.message : String(err));
@@ -1660,7 +1792,411 @@ export default function UsageGuardPanel() {
           </Stack>
         </Tab>
 
-        {/* TAB 4: RESPONSIVE SUPPORT MATRIX (NO CLIPPING AT 250px) */}
+        {/* TAB 4: CONTEXT GUARD */}
+        <Tab value="context" label={L.tabContext}>
+          {(() => {
+            const cg = snap.contextGuard;
+            const cgCfg = cg?.config ?? {
+              defaultMode: 'observe_only' as const,
+              softHandoffTokenBudget: 8_000,
+              projectOverrides: {},
+            };
+            const budgetDraft =
+              read(ctxBudgetDraftAtom) || String(cgCfg.softHandoffTokenBudget);
+            const projectPathDraft = read(ctxProjectPathAtom);
+            const modeOptions = [
+              { value: 'observe_only', label: L.ctxModeObserveOnly },
+              { value: 'dry_run', label: L.ctxModeDryRun },
+              { value: 'active', label: L.ctxModeActive },
+              { value: 'paused', label: L.ctxModePaused },
+            ];
+            const migByRoot = new Map((cg?.migrations ?? []).map((m) => [m.projectRoot, m]));
+            const allProjectKeys = Array.from(
+              new Set([
+                ...Object.keys(cgCfg.projectOverrides),
+                ...(cg?.migrations ?? []).map((m) => m.projectRoot),
+              ]),
+            ).sort();
+            const activeRotByProjectRun = new Map<
+              string,
+              NonNullable<DashboardSnapshot['contextGuard']>['rotations'][number]
+            >();
+            for (const rot of cg?.rotations ?? []) {
+              const key = `${rot.projectId}::${rot.oldRunId}`;
+              const prev = activeRotByProjectRun.get(key);
+              if (!prev || rot.updatedAt >= prev.updatedAt) {
+                activeRotByProjectRun.set(key, rot);
+              }
+            }
+            const obsBySession = new Map(
+              (cg?.observations ?? [])
+                .filter((o) => Boolean(o.correlation.sessionId))
+                .map((o) => [o.correlation.sessionId!, o]),
+            );
+
+            return (
+              <Stack gap="sm">
+                <Card title={L.ctxConfigCard}>
+                  <Stack gap="sm">
+                    <Select
+                      label={L.ctxModeLabel}
+                      value={cgCfg.defaultMode}
+                      options={modeOptions}
+                      onChange={(val) =>
+                        void callWorker('context.setConfig', { defaultMode: val })
+                      }
+                    />
+                    <Row gap="xs" align="end">
+                      <Box grow>
+                        <Input
+                          label={L.ctxBudgetLabel}
+                          value={budgetDraft}
+                          disabled={busy}
+                          onChange={(val) => set(ctxBudgetDraftAtom, val)}
+                        />
+                      </Box>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={busy}
+                        onPress={() => {
+                          const parsed = Math.max(
+                            1_000,
+                            Math.round(Number(budgetDraft) || cgCfg.softHandoffTokenBudget),
+                          );
+                          set(ctxBudgetDraftAtom, String(parsed));
+                          void callWorker('context.setConfig', {
+                            softHandoffTokenBudget: parsed,
+                          });
+                        }}
+                      >
+                        {L.ctxSaveBudget}
+                      </Button>
+                    </Row>
+                  </Stack>
+                </Card>
+
+                <Card title={L.ctxEfficacyCard}>
+                  <KeyValue
+                    items={[
+                      {
+                        label: L.ctxMonitoringAiCalls,
+                        value: String(cg?.efficacy.monitoringAiCalls ?? 0),
+                        tone: 'success',
+                      },
+                      {
+                        label: L.ctxZeroChangeSkips,
+                        value: String(cg?.efficacy.zeroChangeSkips ?? 0),
+                      },
+                      {
+                        label: L.ctxArchivedTasks,
+                        value: String(cg?.efficacy.archivedTasksCount ?? 0),
+                      },
+                      {
+                        label: L.ctxEstSavings,
+                        value: `${cg?.efficacy.estimatedMigrationSavingsTokens ?? 0} ${L.ctxTokensUnit}`,
+                      },
+                    ]}
+                  />
+                </Card>
+
+                <Card title={L.ctxMigrationCard}>
+                  <Stack gap="sm">
+                    <Row gap="xs" align="end">
+                      <Box grow>
+                        <Input
+                          label={L.ctxProjectPathLabel}
+                          value={projectPathDraft}
+                          placeholder="/path/to/project"
+                          disabled={busy}
+                          onChange={(val) => set(ctxProjectPathAtom, val)}
+                        />
+                      </Box>
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={busy || !projectPathDraft.trim()}
+                        onPress={() =>
+                          void callWorker('context.runMigrationDryRun', {
+                            projectRoot: projectPathDraft.trim(),
+                          })
+                        }
+                      >
+                        {L.ctxDryRunBtn}
+                      </Button>
+                    </Row>
+
+                    {allProjectKeys.length === 0 ? (
+                      <Text size="xs" muted>{L.ctxNoMigrations}</Text>
+                    ) : (
+                      allProjectKeys.map((projKey) => {
+                        const mig = migByRoot.get(projKey);
+                        const ov = cgCfg.projectOverrides[projKey];
+                        const status = mig?.status ?? 'unscanned';
+                        const statusTone =
+                          status === 'migrated'
+                            ? 'success'
+                            : status === 'blocked'
+                              ? 'danger'
+                              : status === 'dry_run_ready'
+                                ? 'accent'
+                                : 'neutral';
+                        const labelName = projKey.split('/').filter(Boolean).pop() ?? projKey;
+                        const projMode = ov?.mode ?? cgCfg.defaultMode;
+                        const canApply =
+                          Boolean(mig) &&
+                          status === 'dry_run_ready' &&
+                          projMode === 'active' &&
+                          ov?.approvedMigration === true &&
+                          !snap.config.dryRun;
+
+                        return (
+                          <Box key={projKey} border radius="sm" padding="sm">
+                            <Stack gap="xs">
+                              <Row justify="between" align="center" wrap>
+                                <Text weight="semibold" size="xs">{labelName}</Text>
+                                <Badge tone={statusTone}>{L.ctxMigStatus[status]}</Badge>
+                              </Row>
+                              <Text size="xs" muted>{projKey}</Text>
+                              <Select
+                                label={L.ctxModeLabel}
+                                value={projMode}
+                                options={modeOptions}
+                                onChange={(val) =>
+                                  void callWorker('context.setConfig', {
+                                    projectId: projKey,
+                                    mode: val,
+                                  })
+                                }
+                              />
+                              <Switch
+                                label={L.ctxApprovedMigration}
+                                checked={ov?.approvedMigration === true}
+                                disabled={busy}
+                                onChange={(checked) =>
+                                  void callWorker('context.setConfig', {
+                                    projectId: projKey,
+                                    approvedMigration: checked,
+                                  })
+                                }
+                              />
+                              <Switch
+                                label={L.ctxAllowAutoRotation}
+                                checked={ov?.allowAutoRotation === true}
+                                disabled={busy}
+                                onChange={(checked) =>
+                                  void callWorker('context.setConfig', {
+                                    projectId: projKey,
+                                    allowAutoRotation: checked,
+                                  })
+                                }
+                              />
+                              {mig ? (
+                                <Row justify="between" align="center" wrap>
+                                  <Text size="xs" muted>
+                                    {L.ctxEstSavings}: {mig.estimatedTokenSavings ?? '—'}
+                                  </Text>
+                                  <Text size="xs" muted>
+                                    {L.ctxConflictsLabel}: {mig.conflictsCount}
+                                  </Text>
+                                </Row>
+                              ) : null}
+                              {mig?.lastError ? (
+                                <Text size="xs" tone="warning">{mig.lastError}</Text>
+                              ) : null}
+                              <Row gap="xs" wrap>
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  disabled={busy}
+                                  onPress={() =>
+                                    void callWorker('context.runMigrationDryRun', {
+                                      projectRoot: projKey,
+                                    })
+                                  }
+                                >
+                                  {L.ctxDryRunBtn}
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  tone="accent"
+                                  disabled={busy || !canApply}
+                                  onPress={() =>
+                                    void callWorker('context.applyMigration', {
+                                      projectRoot: projKey,
+                                    })
+                                  }
+                                >
+                                  {L.ctxApplyBtn}
+                                </Button>
+                                {mig?.backupManifestPath ? (
+                                  <Button
+                                    size="xs"
+                                    variant="outline"
+                                    tone="warning"
+                                    disabled={busy}
+                                    onPress={() =>
+                                      void callWorker('context.rollbackMigration', {
+                                        projectRoot: projKey,
+                                      })
+                                    }
+                                  >
+                                    {L.ctxRollbackBtn}
+                                  </Button>
+                                ) : null}
+                              </Row>
+                            </Stack>
+                          </Box>
+                        );
+                      })
+                    )}
+                  </Stack>
+                </Card>
+
+                <Card title={L.ctxCoordinatorsCard}>
+                  <Stack gap="xs">
+                    {(cg?.coordinatorBindings?.length ?? 0) === 0 ? (
+                      <Text size="xs" muted>{L.ctxNoCoordinators}</Text>
+                    ) : (
+                      (cg?.coordinatorBindings ?? []).map((b) => {
+                        const key = `${b.projectId}::${b.runId}`;
+                        const rot = activeRotByProjectRun.get(key) ?? null;
+                        const obs = b.coordinatorSessionId
+                          ? obsBySession.get(b.coordinatorSessionId) ?? null
+                          : null;
+                        const coordView = snap.coordinators.find((c) => c.runId === b.runId);
+                        const occText =
+                          obs?.occupancyRatio !== null && obs?.occupancyRatio !== undefined
+                            ? `${Math.round(obs.occupancyRatio * 100)}%`
+                            : '—';
+                        const cacheConf = obs?.cache.confidence ?? 'unknown';
+                        const isActiveRot =
+                          rot !== null &&
+                          rot.phase !== 'committed' &&
+                          rot.phase !== 'rolled_back';
+                        const needsFenceConfirm =
+                          rot?.phase === 'blocked' &&
+                          rot.blockReason === 'native_chat_hard_fence_unavailable';
+
+                        return (
+                          <Box key={key} border radius="sm" padding="sm">
+                            <Stack gap="xs">
+                              <Row justify="between" align="center" wrap>
+                                <Text weight="semibold" size="xs">
+                                  {b.projectId}
+                                </Text>
+                                <Row gap="xs" align="center">
+                                  <Badge tone="neutral">{`Gen ${b.generation}`}</Badge>
+                                  <Badge
+                                    tone={
+                                      b.status === 'active'
+                                        ? 'success'
+                                        : b.status === 'fenced'
+                                          ? 'warning'
+                                          : 'neutral'
+                                    }
+                                  >
+                                    {L.ctxBindStatus[b.status]}
+                                  </Badge>
+                                </Row>
+                              </Row>
+                              <Text size="xs" muted>
+                                {formatProviderName(b.provider, lang)}
+                                {b.model ? ` · ${b.model}` : ''}
+                                {` · ${coordView?.activeWorkerCount ?? 0} ${L.workerCountLabel}`}
+                              </Text>
+                              <Row justify="between" align="center" wrap>
+                                <Text size="xs" muted>
+                                  {L.ctxOccupancyLabel}: {occText}
+                                </Text>
+                                <Badge
+                                  tone={
+                                    cacheConf === 'measured'
+                                      ? 'success'
+                                      : cacheConf === 'estimated'
+                                        ? 'accent'
+                                        : 'neutral'
+                                  }
+                                >
+                                  {`${L.ctxCacheLabel}: ${cacheConf}`}
+                                </Badge>
+                              </Row>
+                              {rot ? (
+                                <Stack gap="none">
+                                  <Row justify="between" align="center" wrap>
+                                    <Text size="xs" muted>
+                                      {`Rot: ${rot.phase}`}
+                                    </Text>
+                                    {rot.holdBothGenerations ? (
+                                      <Badge tone="warning">{L.ctxHoldBothWarning}</Badge>
+                                    ) : null}
+                                  </Row>
+                                  {rot.blockReason ? (
+                                    <Text size="xs" tone="warning">{rot.blockReason}</Text>
+                                  ) : null}
+                                </Stack>
+                              ) : null}
+                              <Row gap="xs" wrap>
+                                {!isActiveRot ? (
+                                  <Button
+                                    size="xs"
+                                    variant="outline"
+                                    disabled={busy}
+                                    onPress={() =>
+                                      void callWorker('context.requestRotation', {
+                                        projectId: b.projectId,
+                                        runId: b.runId,
+                                      })
+                                    }
+                                  >
+                                    {L.ctxRequestRotation}
+                                  </Button>
+                                ) : null}
+                                {needsFenceConfirm && rot ? (
+                                  <Button
+                                    size="xs"
+                                    variant="outline"
+                                    tone="warning"
+                                    disabled={busy}
+                                    onPress={() =>
+                                      void callWorker('context.confirmOldFence', {
+                                        rotationId: rot.rotationId,
+                                      })
+                                    }
+                                  >
+                                    {L.ctxConfirmOldFence}
+                                  </Button>
+                                ) : null}
+                                {isActiveRot && rot ? (
+                                  <Button
+                                    size="xs"
+                                    variant="ghost"
+                                    tone="danger"
+                                    disabled={busy}
+                                    onPress={() =>
+                                      void callWorker('context.cancelRotation', {
+                                        rotationId: rot.rotationId,
+                                      })
+                                    }
+                                  >
+                                    {L.ctxCancelRotation}
+                                  </Button>
+                                ) : null}
+                              </Row>
+                            </Stack>
+                          </Box>
+                        );
+                      })
+                    )}
+                  </Stack>
+                </Card>
+              </Stack>
+            );
+          })()}
+        </Tab>
+
+        {/* TAB 5: RESPONSIVE SUPPORT MATRIX (NO CLIPPING AT 250px) */}
         <Tab value="matrix" label={L.tabMatrix}>
           <Stack gap="sm">
             <Callout tone="neutral">{L.matrixNote}</Callout>
@@ -1697,6 +2233,37 @@ export default function UsageGuardPanel() {
                         {formatVerificationTier(entry.controlSupport.tier, lang)}
                       </Badge>
                     </Row>
+                    {entry.contextSupport ? (
+                      <Stack gap="xs">
+                        <Separator />
+                        <Row justify="between" align="center" wrap>
+                          <Text size="xs" muted>{L.ctxSupportLabel}</Text>
+                          <Badge
+                            tone={
+                              entry.contextSupport.tier === 'live-verified'
+                                ? 'success'
+                                : entry.contextSupport.tier === 'unsupported'
+                                  ? 'neutral'
+                                  : 'warning'
+                            }
+                          >
+                            {formatVerificationTier(entry.contextSupport.tier, lang)}
+                          </Badge>
+                        </Row>
+                        <Text size="xs" muted>
+                          {[
+                            `${L.ctxSupportObs}: ${L.ctxCapState[entry.contextSupport.contextObservation]}`,
+                            `${L.ctxSupportCache}: ${L.ctxCapState[entry.contextSupport.cacheObservation]}`,
+                            `${L.ctxSupportLaunch}: ${L.ctxCapState[entry.contextSupport.freshSessionLaunch]}`,
+                            `${L.ctxSupportFence}: ${L.ctxCapState[entry.contextSupport.safeRetirementFence]}`,
+                            `${L.ctxSupportDocs}: ${L.ctxCapState[entry.contextSupport.documentManagement]}`,
+                          ].join(' · ')}
+                        </Text>
+                        <Collapsible title={L.techDetails}>
+                          <Text size="xs" muted>{entry.contextSupport.notes}</Text>
+                        </Collapsible>
+                      </Stack>
+                    ) : null}
                   </Stack>
                 </Box>
               ))}
