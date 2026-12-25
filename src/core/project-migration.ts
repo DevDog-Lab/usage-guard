@@ -244,6 +244,7 @@ export interface ProjectInventory {
 
 export type MigrationActionKind =
   | 'archive_completed'
+  | 'compact_source'
   | 'generate_index'
   | 'generate_handoff'
   | 'deduplicate_reference';
@@ -259,6 +260,7 @@ export interface MigrationAction {
   readonly preservesOriginals: true;
   readonly referencesToPreserve: readonly string[];
   readonly plannedContent?: string;
+  readonly resolvedBySemanticClassifier?: boolean;
 }
 
 export interface ConflictOrAmbiguousItem {
@@ -276,16 +278,36 @@ export interface ConflictOrAmbiguousItem {
   readonly classifierVerdict?: string;
 }
 
+export type SemanticConflictKind =
+  | 'ambiguous_duplicate'
+  | 'potentially_stale_doc'
+  | 'semantic_conflict';
+
+export type SemanticConflictDecision =
+  | 'deduplicate_keep_a'
+  | 'deduplicate_keep_b'
+  | 'archive_stale'
+  | 'keep_both'
+  | 'needs_human_review'
+  // Legacy aliases accepted for backward compatibility
+  | 'preserve_both'
+  | 'prefer_first'
+  | 'prefer_second'
+  | 'needs_user_review';
+
 export interface SemanticConflictInput {
   readonly id: string;
+  readonly kind?: SemanticConflictKind;
   readonly paths: readonly string[];
   readonly reason: string;
   readonly snippets: readonly string[];
+  readonly evidence?: readonly string[];
 }
 
 export interface SemanticConflictVerdict {
-  readonly decision: 'preserve_both' | 'prefer_first' | 'prefer_second' | 'needs_user_review';
+  readonly decision: SemanticConflictDecision;
   readonly rationale: string;
+  readonly confidence?: number;
 }
 
 /**
@@ -295,6 +317,8 @@ export interface SemanticConflictVerdict {
 export interface SemanticClassifier {
   readonly name: string;
   classifyConflict(input: SemanticConflictInput): Promise<SemanticConflictVerdict>;
+  /** Optional reporter of actual AI calls executed (used so gate-blocked calls report 0). */
+  getCallsMade?(): number;
 }
 
 export interface ScanProjectOptions {
@@ -412,6 +436,359 @@ export function slugifyHeading(heading: string): string {
     .replace(/\s+/g, '-')
     .replace(/-+/g, '-')
     .replace(/^-|-$/g, '');
+}
+
+const EXCERPT_SECRET_PATTERNS: readonly RegExp[] = [
+  /-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----[\s\S]*?-----END [A-Z0-9 ]*PRIVATE KEY-----/gi,
+  /eyJ[A-Za-z0-9_-]{10,}\.eyJ[A-Za-z0-9_-]{10,}\.[A-Za-z0-9_-]{10,}/g,
+  /sk-[A-Za-z0-9_-]{12,}/g,
+  /gh[pousr]_[A-Za-z0-9]{16,}/g,
+  /Bearer\s+[A-Za-z0-9._-]{12,}/gi,
+  /[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}/g,
+  /(?:api[_-]?key|access[_-]?token|auth[_-]?token|secret|password)\s*[=:]\s*['"]?[^\s'"]+['"]?/gi,
+];
+
+/**
+ * Redacts common secret patterns and strictly bounds excerpt length for external/AI inspection.
+ */
+export function redactBoundedExcerpt(input: string, maxChars = 2_000): string {
+  let out = input;
+  for (const pattern of EXCERPT_SECRET_PATTERNS) {
+    out = out.replace(pattern, '[REDACTED]');
+  }
+  if (out.length <= maxChars) return out;
+  return `${out.slice(0, Math.max(0, maxChars - 16))}\n...[truncated]`;
+}
+
+const CANONICAL_CATEGORY_PRIORITY: Readonly<Record<DocCategory, number>> = {
+  instruction: 0,
+  spec: 1,
+  adr: 2,
+  readme: 3,
+  plan: 4,
+  status: 5,
+  handoff: 6,
+  doc: 7,
+  archive: 8,
+};
+
+const CRITICAL_DIRECTIVE_BLOCK_RE =
+  /\b(?:CRITICAL_PROHIBITION|MUST\s+NOT|DO\s+NOT|NEVER|FORBIDDEN)\b|禁止|承認必須|絶対に変更しない/i;
+
+const GENERIC_CONFLICT_HEADINGS = new Set([
+  'overview',
+  'summary',
+  'notes',
+  'details',
+  'introduction',
+  'status',
+  'archived completed sections',
+  'decisions & rationale',
+  'open items & uncertainties',
+  'requirements & prohibitions',
+  'prohibitions',
+]);
+
+const NEGATIVE_POLARITY_RE = /\b(?:deprecated|obsolete|removed|deleted|retired|disabled)\b|廃止|削除済み|無効化/i;
+const POSITIVE_POLARITY_RE = /\b(?:active|enabled|canonical|supported|required|live)\b|有効|現行|必須/i;
+
+function isCriticalHeadingText(heading: string): boolean {
+  return CRITICAL_SECTION_PATTERNS.some((re) => re.test(heading));
+}
+
+function isProtectedInstructionFile(file: InventoryFileEntry): boolean {
+  return file.isBootContext || file.category === 'instruction';
+}
+
+function blockContainsCriticalHeadingOrRule(blockText: string): boolean {
+  const lines = blockText.split(/\r?\n/);
+  for (const line of lines) {
+    const trimmed = line.trim();
+    const headingMatch = /^(#{1,6})\s+(.+?)\s*$/.exec(trimmed);
+    if (headingMatch && isCriticalHeadingText(headingMatch[2]!)) {
+      return true;
+    }
+    if (/^\s*[-*]\s+/.test(line) && CRITICAL_DIRECTIVE_BLOCK_RE.test(trimmed)) {
+      return true;
+    }
+    if (/\bCRITICAL_PROHIBITION\b/.test(trimmed)) {
+      return true;
+    }
+  }
+  return false;
+}
+
+function blockContainsCriticalContent(blockText: string): boolean {
+  if (blockContainsCriticalHeadingOrRule(blockText)) return true;
+  return CRITICAL_DIRECTIVE_BLOCK_RE.test(blockText);
+}
+
+function pickCanonicalFile(files: readonly InventoryFileEntry[]): InventoryFileEntry {
+  return [...files].sort((a, b) => {
+    const pa = CANONICAL_CATEGORY_PRIORITY[a.category];
+    const pb = CANONICAL_CATEGORY_PRIORITY[b.category];
+    if (pa !== pb) return pa - pb;
+    return a.path.localeCompare(b.path);
+  })[0]!;
+}
+
+function findNearestHeadingSlug(file: InventoryFileEntry, startLine: number): string {
+  let nearest: MarkdownHeading | null = null;
+  for (const h of file.headings) {
+    if (h.line < startLine) nearest = h;
+    else break;
+  }
+  return nearest?.slug ?? '';
+}
+
+function makeCanonicalPointerLine(
+  secondaryPath: string,
+  primaryPath: string,
+  primarySlug: string,
+): string {
+  const relToPrimary = path.posix.relative(path.posix.dirname(secondaryPath), primaryPath);
+  const displayName = path.posix.basename(primaryPath);
+  const anchor = primarySlug ? `#${primarySlug}` : '';
+  return `> See canonical section in [${displayName}](${relToPrimary}${anchor}).`;
+}
+
+function makeStaleArchiveFileName(relPath: string): string {
+  const withoutExt = relPath.replace(/\.md$/i, '');
+  const slug = withoutExt
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64) || 'doc';
+  const shortHash = sha256Hex(relPath).slice(0, 8);
+  return `${slug}-${shortHash}.stale.md`;
+}
+
+interface LineRangeReplacement {
+  readonly startLine: number;
+  readonly endLine: number;
+  readonly replacementLines: readonly string[];
+  readonly kind: 'archive_completed' | 'deduplicate_reference' | 'semantic_dedup' | 'semantic_archive';
+  readonly actionId: string;
+  readonly reason: string;
+  readonly referencesToPreserve: readonly string[];
+  readonly resolvedBySemanticClassifier?: boolean;
+}
+
+function composeSourceEdits(
+  originalContent: string,
+  edits: readonly LineRangeReplacement[],
+): {
+  readonly compactedContent: string;
+  readonly appliedEdits: readonly LineRangeReplacement[];
+} {
+  const lines = originalContent.split(/\r?\n/);
+  const sorted = [...edits].sort((a, b) => {
+    if (a.startLine !== b.startLine) return a.startLine - b.startLine;
+    return b.endLine - a.endLine;
+  });
+
+  const accepted: LineRangeReplacement[] = [];
+  for (const edit of sorted) {
+    if (edit.startLine < 1 || edit.endLine > lines.length || edit.startLine > edit.endLine) {
+      continue;
+    }
+    const overlaps = accepted.some(
+      (prev) => edit.startLine <= prev.endLine && edit.endLine >= prev.startLine,
+    );
+    if (overlaps) continue;
+    accepted.push(edit);
+  }
+
+  if (accepted.length === 0) {
+    return { compactedContent: originalContent, appliedEdits: [] };
+  }
+
+  const out: string[] = [];
+  let cursor = 1;
+  for (const edit of accepted) {
+    while (cursor < edit.startLine) {
+      out.push(lines[cursor - 1]!);
+      cursor += 1;
+    }
+    out.push(...edit.replacementLines);
+    cursor = edit.endLine + 1;
+  }
+  while (cursor <= lines.length) {
+    out.push(lines[cursor - 1]!);
+    cursor += 1;
+  }
+
+  const compactedContent = out.join('\n').replace(/\n{3,}/g, '\n\n');
+  return { compactedContent, appliedEdits: accepted };
+}
+
+function verifyCriticalSectionsPreserved(
+  file: InventoryFileEntry,
+  originalContent: string,
+  compactedContent: string,
+): { readonly ok: true } | { readonly ok: false; readonly missing: readonly string[] } {
+  const missing: string[] = [];
+  for (const heading of file.criticalSections) {
+    const escaped = heading.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+    const headingRe = new RegExp(`^#{1,6}\\s+${escaped}\\s*$`, 'm');
+    if (!headingRe.test(compactedContent)) {
+      missing.push(heading);
+    }
+  }
+  const origLines = originalContent.split(/\r?\n/);
+  for (const line of origLines) {
+    const trimmed = line.trim();
+    if (!trimmed || /^#{1,6}\s/.test(trimmed)) continue;
+    if (/^\s*[-*]\s+/.test(line) && CRITICAL_DIRECTIVE_BLOCK_RE.test(trimmed)) {
+      if (!compactedContent.includes(trimmed)) {
+        missing.push(trimmed.slice(0, 80));
+      }
+    }
+  }
+  return missing.length === 0 ? { ok: true } : { ok: false, missing };
+}
+
+interface PotentialContradiction {
+  readonly id: string;
+  readonly paths: readonly [string, string];
+  readonly target: string;
+  readonly reason: string;
+  readonly snippetA: string;
+  readonly snippetB: string;
+  readonly evidence: readonly string[];
+}
+
+function extractMatchingSnippet(content: string, needle: string, maxChars = 700): string {
+  const lines = content.split(/\r?\n/);
+  const lowerNeedle = needle.toLowerCase();
+  const idx = lines.findIndex((l) => l.toLowerCase().includes(lowerNeedle));
+  if (idx < 0) return redactBoundedExcerpt(content, maxChars);
+  const start = Math.max(0, idx - 2);
+  const end = Math.min(lines.length, idx + 4);
+  return redactBoundedExcerpt(lines.slice(start, end).join('\n'), maxChars);
+}
+
+function detectPotentialContradictions(
+  inventory: ProjectInventory,
+  contentsByPath: ReadonlyMap<string, string>,
+): readonly PotentialContradiction[] {
+  const candidates = inventory.files.filter(
+    (f) => f.category !== 'archive' && !isProtectedInstructionFile(f),
+  );
+  const seenPairs = new Set<string>();
+  const results: PotentialContradiction[] = [];
+
+  for (let i = 0; i < candidates.length; i += 1) {
+    for (let j = i + 1; j < candidates.length; j += 1) {
+      const a = candidates[i]!;
+      const b = candidates[j]!;
+      const contentA = contentsByPath.get(a.path);
+      const contentB = contentsByPath.get(b.path);
+      if (!contentA || !contentB) continue;
+
+      const refsA = new Set([...a.liveRepoReferences, ...a.brokenRepoReferences]);
+      const refsB = new Set([...b.liveRepoReferences, ...b.brokenRepoReferences]);
+      const sharedRefs = [...refsA].filter((r) => refsB.has(r));
+
+      for (const ref of sharedRefs) {
+        const pairKey = `${a.path}|${b.path}|ref:${ref}`;
+        if (seenPairs.has(pairKey)) continue;
+        const snipA = extractMatchingSnippet(contentA, ref, 700);
+        const snipB = extractMatchingSnippet(contentB, ref, 700);
+        const aNeg = NEGATIVE_POLARITY_RE.test(snipA);
+        const aPos = POSITIVE_POLARITY_RE.test(snipA);
+        const bNeg = NEGATIVE_POLARITY_RE.test(snipB);
+        const bPos = POSITIVE_POLARITY_RE.test(snipB);
+        if ((aNeg && !aPos && bPos && !bNeg) || (aPos && !aNeg && bNeg && !bPos)) {
+          seenPairs.add(pairKey);
+          results.push({
+            id: `conflict_${sha256Hex(pairKey).slice(0, 8)}`,
+            paths: [a.path, b.path],
+            target: ref,
+            reason: `Conflicting status claims about shared reference ${ref}`,
+            snippetA: snipA,
+            snippetB: snipB,
+            evidence: [
+              `${a.path}: ${aNeg ? 'deprecated/removed/disabled' : 'active/enabled/required'}`,
+              `${b.path}: ${bNeg ? 'deprecated/removed/disabled' : 'active/enabled/required'}`,
+            ],
+          });
+        }
+      }
+
+      const headingsB = new Set(
+        b.headings
+          .map((h) => h.text.trim().toLowerCase())
+          .filter((h) => h.length >= 8 && !GENERIC_CONFLICT_HEADINGS.has(h)),
+      );
+      for (const ha of a.headings) {
+        const norm = ha.text.trim().toLowerCase();
+        if (!headingsB.has(norm)) continue;
+        const pairKey = `${a.path}|${b.path}|heading:${norm}`;
+        if (seenPairs.has(pairKey)) continue;
+        const snipA = extractMatchingSnippet(contentA, ha.text, 700);
+        const snipB = extractMatchingSnippet(contentB, ha.text, 700);
+        const aNeg = NEGATIVE_POLARITY_RE.test(snipA);
+        const aPos = POSITIVE_POLARITY_RE.test(snipA);
+        const bNeg = NEGATIVE_POLARITY_RE.test(snipB);
+        const bPos = POSITIVE_POLARITY_RE.test(snipB);
+        if ((aNeg && !aPos && bPos && !bNeg) || (aPos && !aNeg && bNeg && !bPos)) {
+          seenPairs.add(pairKey);
+          results.push({
+            id: `conflict_${sha256Hex(pairKey).slice(0, 8)}`,
+            paths: [a.path, b.path],
+            target: ha.text,
+            reason: `Conflicting status claims under shared heading "${ha.text}"`,
+            snippetA: snipA,
+            snippetB: snipB,
+            evidence: [
+              `${a.path}: ${aNeg ? 'deprecated/removed/disabled' : 'active/enabled/required'}`,
+              `${b.path}: ${bNeg ? 'deprecated/removed/disabled' : 'active/enabled/required'}`,
+            ],
+          });
+        }
+      }
+    }
+  }
+
+  return results;
+}
+
+function normalizeSemanticDecision(
+  verdict: SemanticConflictVerdict,
+  minConfidence = 0.7,
+): 'deduplicate_keep_a' | 'deduplicate_keep_b' | 'archive_stale' | 'keep_both' | 'needs_human_review' {
+  let decision: 'deduplicate_keep_a' | 'deduplicate_keep_b' | 'archive_stale' | 'keep_both' | 'needs_human_review';
+  switch (verdict.decision) {
+    case 'deduplicate_keep_a':
+    case 'prefer_first':
+      decision = 'deduplicate_keep_a';
+      break;
+    case 'deduplicate_keep_b':
+    case 'prefer_second':
+      decision = 'deduplicate_keep_b';
+      break;
+    case 'archive_stale':
+      decision = 'archive_stale';
+      break;
+    case 'keep_both':
+    case 'preserve_both':
+      decision = 'keep_both';
+      break;
+    case 'needs_human_review':
+    case 'needs_user_review':
+    default:
+      decision = 'needs_human_review';
+      break;
+  }
+  if (
+    verdict.confidence !== undefined &&
+    verdict.confidence < minConfidence &&
+    (decision === 'deduplicate_keep_a' || decision === 'deduplicate_keep_b' || decision === 'archive_stale')
+  ) {
+    return 'needs_human_review';
+  }
+  return decision;
 }
 
 function toPosixRelative(root: string, target: string): string {
@@ -1208,10 +1585,21 @@ function buildArchiveExtract(
   file: InventoryFileEntry,
   originalContent: string,
   archiveTarget: string,
-): { archiveContent: string; compactedSource: string; savedTokens: number } | null {
-  if (file.completedSections.length === 0) return null;
+): {
+  archiveContent: string;
+  compactedSource: string;
+  savedTokens: number;
+  replacements: LineRangeReplacement[];
+  archivedSectionCount: number;
+} | null {
+  // Never destructively archive out critical sections or instruction files.
+  if (isProtectedInstructionFile(file)) return null;
+  const archivableSections = file.completedSections.filter(
+    (sec) => !isCriticalHeadingText(sec.heading),
+  );
+  if (archivableSections.length === 0) return null;
+
   const lines = originalContent.split(/\r?\n/);
-  const toArchiveLines = new Set<number>();
   const archiveDir = path.posix.dirname(archiveTarget);
   const relBackToSource = path.posix.relative(archiveDir, file.path);
   const relToArchive = path.posix.relative(path.posix.dirname(file.path), archiveTarget);
@@ -1222,41 +1610,99 @@ function buildArchiveExtract(
     '',
   ];
   const pointers: string[] = [];
+  const replacements: LineRangeReplacement[] = [];
 
-  for (const sec of file.completedSections) {
-    for (let ln = sec.startLine; ln <= sec.endLine; ln += 1) {
-      toArchiveLines.add(ln);
-    }
+  const actionId = `archive_${sha256Hex(file.path).slice(0, 8)}`;
+  const refsToPreserve = file.criticalSections.map((h) => `${file.path}#${slugifyHeading(h)}`);
+
+  for (let idx = 0; idx < archivableSections.length; idx += 1) {
+    const sec = archivableSections[idx]!;
     const secBody = lines.slice(sec.startLine - 1, sec.endLine).join('\n').trim();
     archiveBlocks.push(secBody, '');
     pointers.push(`- [${sec.heading}](${relToArchive}#${sec.slug})`);
   }
 
-  const keptLines: string[] = [];
-  let insertedPointer = false;
-  for (let i = 0; i < lines.length; i += 1) {
-    const ln = i + 1;
-    if (toArchiveLines.has(ln)) {
-      if (!insertedPointer) {
-        keptLines.push('## Archived Completed Sections', ...pointers, '');
-        insertedPointer = true;
-      }
-      continue;
-    }
-    keptLines.push(lines[i]!);
+  // Build line-range replacements for each archived section (first section receives the pointer block)
+  for (let idx = 0; idx < archivableSections.length; idx += 1) {
+    const sec = archivableSections[idx]!;
+    replacements.push({
+      startLine: sec.startLine,
+      endLine: sec.endLine,
+      replacementLines: idx === 0 ? ['## Archived Completed Sections', ...pointers, ''] : [],
+      kind: 'archive_completed',
+      actionId,
+      reason: `Move ${archivableSections.length} completed section(s) from ${file.path} into ${archiveTarget} while keeping links and critical sections intact.`,
+      referencesToPreserve: refsToPreserve,
+    });
   }
 
   const archiveContent = archiveBlocks.join('\n');
-  const compactedSource = keptLines.join('\n').replace(/\n{3,}/g, '\n\n');
-  const savedTokens = Math.max(0, estimateTokens(originalContent) - estimateTokens(compactedSource));
+  const { compactedContent } = composeSourceEdits(originalContent, replacements);
+  const critCheck = verifyCriticalSectionsPreserved(file, originalContent, compactedContent);
+  if (!critCheck.ok) return null;
+  const savedTokens = Math.max(0, estimateTokens(originalContent) - estimateTokens(compactedContent));
   if (savedTokens <= 0) return null;
-  return { archiveContent, compactedSource, savedTokens };
+  return {
+    archiveContent,
+    compactedSource: compactedContent,
+    savedTokens,
+    replacements,
+    archivedSectionCount: archivableSections.length,
+  };
+}
+
+function buildStaleArchiveStub(
+  file: InventoryFileEntry,
+  originalContent: string,
+  archiveTarget: string,
+): { archiveContent: string; stubContent: string } {
+  const archiveDir = path.posix.dirname(archiveTarget);
+  const relBackToSource = path.posix.relative(archiveDir, file.path);
+  const relToArchive = path.posix.relative(path.posix.dirname(file.path), archiveTarget);
+  const titleHeading = file.headings.find((h) => h.level === 1)?.text ?? path.posix.basename(file.path);
+
+  const archiveContent = [
+    `# Stale Archive: ${file.path}`,
+    '',
+    `Original source: [${file.path}](${relBackToSource})`,
+    '',
+    '---',
+    '',
+    originalContent.trimEnd(),
+    '',
+  ].join('\n');
+
+  const preservedCriticalLines: string[] = [];
+  if (file.criticalSections.length > 0) {
+    const lines = originalContent.split(/\r?\n/);
+    for (const h of file.headings) {
+      if (!isCriticalHeadingText(h.text)) continue;
+      let endLine = lines.length;
+      for (const next of file.headings) {
+        if (next.line > h.line && next.level <= h.level) {
+          endLine = next.line - 1;
+          break;
+        }
+      }
+      preservedCriticalLines.push('', ...lines.slice(h.line - 1, endLine));
+    }
+  }
+
+  const stubContent = [
+    `# ${titleHeading}`,
+    '',
+    `> Archived stale document: [${path.posix.basename(archiveTarget)}](${relToArchive}).`,
+    ...preservedCriticalLines,
+    '',
+  ].join('\n').replace(/\n{3,}/g, '\n\n');
+
+  return { archiveContent, stubContent };
 }
 
 /**
  * Generates a read-only, deterministic dry-run migration plan from a scanned inventory.
  * Never forces renaming existing `AGENTS.md`/`CLAUDE.md`/directory layouts.
- * Zero AI calls unless an explicit `semanticClassifier` is provided.
+ * Zero AI calls unless an explicit `semanticClassifier` is provided AND unresolved ambiguous items exist.
  */
 export async function buildMigrationDryRunPlan(
   inventory: ProjectInventory,
@@ -1274,17 +1720,72 @@ export async function buildMigrationDryRunPlan(
   const expectedHashes: Record<string, string> = {};
   const expectedFiles: Record<string, ExpectedFilePrecondition> = {};
   const archiveTargetPaths: string[] = [];
+  const filesByPath = new Map<string, InventoryFileEntry>();
+  const contentsByPath = new Map<string, string>();
+  const pendingSourceEdits = new Map<string, LineRangeReplacement[]>();
+  const fullFileOverrides = new Map<
+    string,
+    {
+      readonly content: string;
+      readonly actionId: string;
+      readonly kind: 'compact_source' | 'deduplicate_reference';
+      readonly sourcePaths: readonly string[];
+      readonly reason: string;
+      readonly referencesToPreserve: readonly string[];
+      readonly resolvedBySemanticClassifier: boolean;
+    }
+  >();
 
-  let estimatedTokenSavings = 0;
-  let aiCallsMade = 0;
+  let manualClassifierCalls = 0;
+  const invokeClassifier = async (input: SemanticConflictInput): Promise<SemanticConflictVerdict> => {
+    manualClassifierCalls += 1;
+    try {
+      return await options.semanticClassifier!.classifyConflict({
+        ...input,
+        snippets: input.snippets.map((s) => redactBoundedExcerpt(s, 2_000)),
+        ...(input.evidence ? { evidence: input.evidence.map((e) => redactBoundedExcerpt(e, 240)) } : {}),
+      });
+    } catch (err) {
+      return {
+        decision: 'needs_human_review',
+        confidence: 0,
+        rationale: redactBoundedExcerpt(
+          `Semantic classifier error (fail-closed): ${err instanceof Error ? err.message : String(err)}`,
+          300,
+        ),
+      };
+    }
+  };
 
   for (const f of inventory.files) {
+    filesByPath.set(f.path, f);
     expectedHashes[f.path] = f.sha256;
     expectedFiles[f.path] = { exists: true, sha256: f.sha256 };
-    if (f.category === 'instruction') {
+    if (isProtectedInstructionFile(f)) {
       preservedExistingConventions.push(`Preserved existing instruction file: ${f.path}`);
     }
   }
+
+  // Preload non-secret markdown contents (already validated during scan, re-read with O_NOFOLLOW)
+  const getFileContent = async (relPath: string): Promise<string | null> => {
+    const cached = contentsByPath.get(relPath);
+    if (cached !== undefined) return cached;
+    try {
+      const abs = assertSafeRelativeTarget(inventory.realProjectRoot, relPath);
+      const buf = await readFileNoFollow(inventory.realProjectRoot, abs);
+      const text = buf.toString('utf8');
+      contentsByPath.set(relPath, text);
+      return text;
+    } catch {
+      return null;
+    }
+  };
+
+  const addSourceEdit = (relPath: string, edit: LineRangeReplacement): void => {
+    const list = pendingSourceEdits.get(relPath) ?? [];
+    list.push(edit);
+    pendingSourceEdits.set(relPath, list);
+  };
 
   // Ownership check: never overwrite an existing unowned handoff or index file.
   const checkOwnedTarget = async (
@@ -1346,41 +1847,14 @@ export async function buildMigrationDryRunPlan(
     }
   }
 
-  // Cross-check potentially stale docs by actual broken vs live repo references (NEVER mtime alone!)
+  // 1. Archive completed sections from non-instruction bloated docs (write archive file + schedule source compaction)
   for (const f of inventory.files) {
-    if (f.brokenRepoReferences.length > 0 && f.liveRepoReferences.length === 0) {
-      conflicts.push({
-        id: `stale_${sha256Hex(f.path).slice(0, 8)}`,
-        kind: 'potentially_stale_doc',
-        paths: [f.path],
-        message: `Document references missing repo paths (${f.brokenRepoReferences.length} broken, 0 live). Review before archiving.`,
-        evidence: f.brokenRepoReferences.map((p) => `missing: ${p}`),
-        resolvedBySemanticClassifier: false,
-      });
-    } else if (f.brokenRepoReferences.length > 0 && f.liveRepoReferences.length > 0) {
-      conflicts.push({
-        id: `mixed_refs_${sha256Hex(f.path).slice(0, 8)}`,
-        kind: 'potentially_stale_doc',
-        paths: [f.path],
-        message: `Document has mixed live (${f.liveRepoReferences.length}) and missing (${f.brokenRepoReferences.length}) path references.`,
-        evidence: [
-          ...f.brokenRepoReferences.map((p) => `missing: ${p}`),
-          ...f.liveRepoReferences.slice(0, 5).map((p) => `live: ${p}`),
-        ],
-        resolvedBySemanticClassifier: false,
-      });
-    }
-  }
-
-  // Archive completed sections from bloated status/plan/handoff docs (preserve originals via archive file + links)
-  for (const f of inventory.files) {
-    if (f.category === 'archive' || f.category === 'instruction') continue;
+    if (f.category === 'archive' || isProtectedInstructionFile(f)) continue;
     const completedTokens = f.completedSections.reduce((s, sec) => s + sec.approxTokens, 0);
     if (f.completedSections.length === 0 || completedTokens < minArchiveTokens) continue;
 
-    const sourceAbs = assertSafeRelativeTarget(inventory.realProjectRoot, f.path);
-    const originalBuf = await readFileNoFollow(inventory.realProjectRoot, sourceAbs);
-    const originalContent = originalBuf.toString('utf8');
+    const originalContent = await getFileContent(f.path);
+    if (originalContent === null) continue;
     const archiveName = makeArchiveFileName(f.path);
     const archiveTarget = path.posix.join(archiveDir, archiveName);
 
@@ -1388,67 +1862,377 @@ export async function buildMigrationDryRunPlan(
     if (!extracted) continue;
 
     archiveTargetPaths.push(archiveTarget);
-    estimatedTokenSavings += extracted.savedTokens;
 
     actions.push({
       id: `archive_${sha256Hex(f.path).slice(0, 8)}`,
       kind: 'archive_completed',
       sourcePaths: [f.path],
       targetPath: archiveTarget,
-      reason: `Move ${f.completedSections.length} completed section(s) from ${f.path} into ${archiveTarget} while keeping links and critical sections intact.`,
-      estimatedTokenSavings: extracted.savedTokens,
+      reason: `Move ${extracted.archivedSectionCount} completed section(s) from ${f.path} into ${archiveTarget} while keeping links and critical sections intact.`,
+      // Net token savings are attributed strictly to the compacted source document action (never double-counted).
+      estimatedTokenSavings: 0,
       reversible: true,
       preservesOriginals: true,
       referencesToPreserve: f.criticalSections.map((h) => `${f.path}#${slugifyHeading(h)}`),
       plannedContent: extracted.archiveContent,
     });
+
+    for (const rep of extracted.replacements) {
+      addSourceEdit(f.path, rep);
+    }
   }
 
-  // Duplicate blocks: recommend deduplication while preserving originals & references
+  // 2. Deterministic deduplication of exact duplicate blocks (and semantic fallback ONLY for ambiguous duplicates)
   for (const dup of inventory.duplicateBlocks) {
     const locPaths = Array.from(new Set(dup.locations.map((l) => l.path)));
-    const savings = dup.approxTokens * (dup.locations.length - 1);
-    estimatedTokenSavings += savings;
+    const involvedFiles = locPaths
+      .map((p) => filesByPath.get(p))
+      .filter((f): f is InventoryFileEntry => f !== undefined);
+    if (involvedFiles.length === 0) continue;
 
-    actions.push({
-      id: `dedup_${dup.hash.slice(0, 8)}`,
-      kind: 'deduplicate_reference',
-      sourcePaths: locPaths,
-      targetPath: locPaths[0]!,
-      reason: `Exact duplicate block (${dup.locations.length} occurrences, ~${dup.approxTokens} tokens each) can reference a single canonical section.`,
-      estimatedTokenSavings: savings,
-      reversible: true,
-      preservesOriginals: true,
-      referencesToPreserve: dup.locations.map((l) => `${l.path}:${l.startLine}-${l.endLine}`),
-    });
+    const primaryFile = pickCanonicalFile(involvedFiles);
+    const primaryLoc = dup.locations.find((l) => l.path === primaryFile.path) ?? dup.locations[0]!;
+    const primarySlug = findNearestHeadingSlug(primaryFile, primaryLoc.startLine);
+    const primaryContent = await getFileContent(primaryFile.path);
+    const primaryLines = primaryContent ? primaryContent.split(/\r?\n/) : [];
+    const primaryBlockText = primaryLines
+      .slice(primaryLoc.startLine - 1, primaryLoc.endLine)
+      .join('\n')
+      .trim();
 
-    if (options.semanticClassifier && locPaths.length >= 2) {
-      aiCallsMade += 1;
-      const verdict = await options.semanticClassifier.classifyConflict({
-        id: `dup_${dup.hash.slice(0, 8)}`,
-        paths: locPaths,
-        reason: 'Exact duplicate block detected across multiple documents',
-        snippets: [dup.preview],
+    let scheduledAnyDeterministic = false;
+    const ambiguousLocations: {
+      loc: { path: string; startLine: number; endLine: number };
+      reason: string;
+      blockText: string;
+    }[] = [];
+
+    for (const loc of dup.locations) {
+      // Keep the canonical primary occurrence intact.
+      if (loc.path === primaryFile.path && loc.startLine === primaryLoc.startLine) {
+        continue;
+      }
+      const secFile = filesByPath.get(loc.path);
+      if (!secFile) continue;
+
+      const secContent = await getFileContent(secFile.path);
+      if (secContent === null) continue;
+      const blockText = secContent
+        .split(/\r?\n/)
+        .slice(loc.startLine - 1, loc.endLine)
+        .join('\n')
+        .trim();
+
+      // NEVER modify boot/instruction files or archive files.
+      if (isProtectedInstructionFile(secFile) || secFile.category === 'archive') {
+        ambiguousLocations.push({
+          loc,
+          reason: `Protected or archive document (${secFile.path}) cannot be auto-deduplicated`,
+          blockText,
+        });
+        continue;
+      }
+
+      // NEVER auto-strip critical directive/prohibition/requirement/decision blocks.
+      if (blockContainsCriticalContent(blockText)) {
+        ambiguousLocations.push({
+          loc,
+          reason: `Duplicate block in ${secFile.path} contains critical/directive phrasing`,
+          blockText,
+        });
+        continue;
+      }
+
+      const pointerLine = makeCanonicalPointerLine(secFile.path, primaryFile.path, primarySlug);
+      // Only apply replacement when the pointer is strictly smaller than the duplicated block.
+      if (estimateTokens(pointerLine) >= estimateTokens(blockText)) {
+        continue;
+      }
+
+      addSourceEdit(secFile.path, {
+        startLine: loc.startLine,
+        endLine: loc.endLine,
+        replacementLines: [pointerLine],
+        kind: 'deduplicate_reference',
+        actionId: `dedup_${dup.hash.slice(0, 8)}`,
+        reason: `Replace exact duplicate block in ${secFile.path} with canonical pointer to ${primaryFile.path}${primarySlug ? `#${primarySlug}` : ''}.`,
+        referencesToPreserve: [
+          `${primaryFile.path}${primarySlug ? `#${primarySlug}` : ''}`,
+          `${loc.path}:${loc.startLine}-${loc.endLine}`,
+        ],
       });
+      scheduledAnyDeterministic = true;
+    }
+
+    if (ambiguousLocations.length > 0 && locPaths.length >= 2) {
+      if (options.semanticClassifier) {
+        const snippets = [
+          redactBoundedExcerpt(primaryBlockText || dup.preview, 900),
+          ...ambiguousLocations.slice(0, 2).map((a) => redactBoundedExcerpt(a.blockText, 500)),
+        ];
+        const verdict = await invokeClassifier({
+          id: `dup_${dup.hash.slice(0, 8)}`,
+          kind: 'ambiguous_duplicate',
+          paths: locPaths,
+          reason: ambiguousLocations[0]!.reason,
+          snippets,
+          evidence: ambiguousLocations.map((a) => `${a.loc.path}:${a.loc.startLine}-${a.loc.endLine}: ${a.reason}`),
+        });
+        const normalized = normalizeSemanticDecision(verdict);
+        let acted = false;
+        if (normalized === 'deduplicate_keep_a' || normalized === 'deduplicate_keep_b') {
+          const keepPath = normalized === 'deduplicate_keep_a' ? locPaths[0]! : locPaths[1]!;
+          const dropPath = normalized === 'deduplicate_keep_a' ? locPaths[1]! : locPaths[0]!;
+          const keepFile = filesByPath.get(keepPath);
+          const dropFile = filesByPath.get(dropPath);
+          const dropLoc = dup.locations.find((l) => l.path === dropPath);
+          const keepLoc = dup.locations.find((l) => l.path === keepPath);
+          if (
+            keepFile &&
+            dropFile &&
+            dropLoc &&
+            keepLoc &&
+            !isProtectedInstructionFile(dropFile) &&
+            dropFile.category !== 'archive'
+          ) {
+            const dropContent = await getFileContent(dropFile.path);
+            const dropBlock = dropContent
+              ? dropContent.split(/\r?\n/).slice(dropLoc.startLine - 1, dropLoc.endLine).join('\n').trim()
+              : '';
+            if (dropBlock && !blockContainsCriticalHeadingOrRule(dropBlock)) {
+              const keepSlug = findNearestHeadingSlug(keepFile, keepLoc.startLine);
+              const pointerLine = makeCanonicalPointerLine(dropFile.path, keepFile.path, keepSlug);
+              if (estimateTokens(pointerLine) < estimateTokens(dropBlock)) {
+                addSourceEdit(dropFile.path, {
+                  startLine: dropLoc.startLine,
+                  endLine: dropLoc.endLine,
+                  replacementLines: [pointerLine],
+                  kind: 'semantic_dedup',
+                  actionId: `sem_dedup_${dup.hash.slice(0, 8)}`,
+                  reason: `Semantic classifier (${options.semanticClassifier.name}) selected ${keepFile.path} as canonical; replacing redundant block in ${dropFile.path}.`,
+                  referencesToPreserve: [`${keepFile.path}${keepSlug ? `#${keepSlug}` : ''}`],
+                  resolvedBySemanticClassifier: true,
+                });
+                acted = true;
+              }
+            }
+          }
+        }
+        conflicts.push({
+          id: `semantic_dup_${dup.hash.slice(0, 8)}`,
+          kind: 'semantic_conflict',
+          paths: locPaths,
+          message: `Semantic classifier (${options.semanticClassifier.name}) reviewed ambiguous duplicate block: ${normalized}${acted ? ' (compaction scheduled)' : ' (originals preserved)'}`,
+          evidence: [verdict.rationale],
+          resolvedBySemanticClassifier: true,
+          classifierVerdict: `${normalized}: ${verdict.rationale}`,
+        });
+      } else if (!scheduledAnyDeterministic) {
+        conflicts.push({
+          id: `dup_notice_${dup.hash.slice(0, 8)}`,
+          kind: 'duplicate_divergence',
+          paths: locPaths,
+          message: `Duplicate block found across ${locPaths.length} files could not be auto-deduplicated safely; originals preserved for human review.`,
+          evidence: ambiguousLocations.map((a) => `${a.loc.path}:${a.loc.startLine}-${a.loc.endLine}: ${a.reason}`),
+          resolvedBySemanticClassifier: false,
+        });
+      }
+    }
+  }
+
+  // 3. Cross-check potentially stale docs by actual broken vs live repo references (NEVER mtime alone!)
+  for (const f of inventory.files) {
+    const isBrokenOnly = f.brokenRepoReferences.length > 0 && f.liveRepoReferences.length === 0;
+    const isMixed = f.brokenRepoReferences.length > 0 && f.liveRepoReferences.length > 0;
+    if (!isBrokenOnly && !isMixed) continue;
+
+    const evidence = [
+      ...f.brokenRepoReferences.map((p) => `missing: ${p}`),
+      ...(isMixed ? f.liveRepoReferences.slice(0, 5).map((p) => `live: ${p}`) : []),
+    ];
+
+    if (options.semanticClassifier && !isProtectedInstructionFile(f) && f.category !== 'archive') {
+      const content = (await getFileContent(f.path)) ?? '';
+      const verdict = await invokeClassifier({
+        id: `stale_${sha256Hex(f.path).slice(0, 8)}`,
+        kind: 'potentially_stale_doc',
+        paths: [f.path],
+        reason: isBrokenOnly
+          ? `Document references only missing repo paths (${f.brokenRepoReferences.length} broken, 0 live).`
+          : `Document has mixed live (${f.liveRepoReferences.length}) and missing (${f.brokenRepoReferences.length}) path references.`,
+        snippets: [redactBoundedExcerpt(content, 1_800)],
+        evidence,
+      });
+      const normalized = normalizeSemanticDecision(verdict);
+      let archived = false;
+      if (normalized === 'archive_stale' && !fullFileOverrides.has(f.path)) {
+        const archiveTarget = path.posix.join(archiveDir, makeStaleArchiveFileName(f.path));
+        const { archiveContent, stubContent } = buildStaleArchiveStub(f, content, archiveTarget);
+        const critCheck = verifyCriticalSectionsPreserved(f, content, stubContent);
+        if (critCheck.ok) {
+          archiveTargetPaths.push(archiveTarget);
+          actions.push({
+            id: `archive_stale_${sha256Hex(f.path).slice(0, 8)}`,
+            kind: 'archive_completed',
+            sourcePaths: [f.path],
+            targetPath: archiveTarget,
+            reason: `Semantic classifier (${options.semanticClassifier.name}) confirmed ${f.path} is stale; archiving original verbatim to ${archiveTarget}.`,
+            estimatedTokenSavings: 0,
+            reversible: true,
+            preservesOriginals: true,
+            referencesToPreserve: f.criticalSections.map((h) => `${f.path}#${slugifyHeading(h)}`),
+            plannedContent: archiveContent,
+            resolvedBySemanticClassifier: true,
+          });
+          fullFileOverrides.set(f.path, {
+            content: stubContent,
+            actionId: `compact_stale_${sha256Hex(f.path).slice(0, 8)}`,
+            kind: 'compact_source',
+            sourcePaths: [f.path],
+            reason: `Replace confirmed stale document ${f.path} with pointer stub to ${archiveTarget}.`,
+            referencesToPreserve: [archiveTarget, ...f.criticalSections.map((h) => `${f.path}#${slugifyHeading(h)}`)],
+            resolvedBySemanticClassifier: true,
+          });
+          archived = true;
+        }
+      }
       conflicts.push({
-        id: `semantic_dup_${dup.hash.slice(0, 8)}`,
-        kind: 'semantic_conflict',
-        paths: locPaths,
-        message: `Semantic classifier (${options.semanticClassifier.name}) reviewed duplicate block: ${verdict.decision}`,
-        evidence: [verdict.rationale],
+        id: `${isBrokenOnly ? 'stale' : 'mixed_refs'}_${sha256Hex(f.path).slice(0, 8)}`,
+        kind: 'potentially_stale_doc',
+        paths: [f.path],
+        message: `Semantic classifier (${options.semanticClassifier.name}) reviewed potentially stale doc: ${normalized}${archived ? ' (archive scheduled)' : ' (original preserved)'}`,
+        evidence: [verdict.rationale, ...evidence],
         resolvedBySemanticClassifier: true,
-        classifierVerdict: `${verdict.decision}: ${verdict.rationale}`,
+        classifierVerdict: `${normalized}: ${verdict.rationale}`,
       });
-    } else if (locPaths.length >= 2) {
+    } else {
       conflicts.push({
-        id: `dup_notice_${dup.hash.slice(0, 8)}`,
-        kind: 'duplicate_divergence',
-        paths: locPaths,
-        message: `Duplicate block found across ${locPaths.length} files; originals preserved until user confirms canonical source.`,
-        evidence: dup.locations.map((l) => `${l.path}:${l.startLine}-${l.endLine}`),
+        id: `${isBrokenOnly ? 'stale' : 'mixed_refs'}_${sha256Hex(f.path).slice(0, 8)}`,
+        kind: 'potentially_stale_doc',
+        paths: [f.path],
+        message: isBrokenOnly
+          ? `Document references missing repo paths (${f.brokenRepoReferences.length} broken, 0 live). Review before archiving.`
+          : `Document has mixed live (${f.liveRepoReferences.length}) and missing (${f.brokenRepoReferences.length}) path references.`,
+        evidence,
         resolvedBySemanticClassifier: false,
       });
     }
+  }
+
+  // 4. Detect potential semantic contradictions across non-instruction docs
+  for (const f of inventory.files) {
+    if (f.category === 'archive' || isProtectedInstructionFile(f)) continue;
+    await getFileContent(f.path);
+  }
+  const contradictions = detectPotentialContradictions(inventory, contentsByPath);
+  for (const ctr of contradictions) {
+    if (options.semanticClassifier) {
+      const verdict = await invokeClassifier({
+        id: ctr.id,
+        kind: 'semantic_conflict',
+        paths: ctr.paths,
+        reason: ctr.reason,
+        snippets: [ctr.snippetA, ctr.snippetB],
+        evidence: ctr.evidence,
+      });
+      const normalized = normalizeSemanticDecision(verdict);
+      conflicts.push({
+        id: ctr.id,
+        kind: 'semantic_conflict',
+        paths: ctr.paths,
+        message: `Semantic classifier (${options.semanticClassifier.name}) reviewed conflicting claims about "${ctr.target}": ${normalized}`,
+        evidence: [verdict.rationale, ...ctr.evidence],
+        resolvedBySemanticClassifier: true,
+        classifierVerdict: `${normalized}: ${verdict.rationale}`,
+      });
+    } else {
+      conflicts.push({
+        id: ctr.id,
+        kind: 'semantic_conflict',
+        paths: ctr.paths,
+        message: `${ctr.reason}. Originals preserved for review.`,
+        evidence: ctr.evidence,
+        resolvedBySemanticClassifier: false,
+      });
+    }
+  }
+
+  // 5. Compose ONE final plannedContent per modified source file and calculate ACTUAL net token savings.
+  let estimatedTokenSavings = 0;
+  const modifiedSourceTargets = new Set<string>([
+    ...pendingSourceEdits.keys(),
+    ...fullFileOverrides.keys(),
+  ]);
+
+  for (const relPath of [...modifiedSourceTargets].sort()) {
+    const file = filesByPath.get(relPath);
+    if (!file || isProtectedInstructionFile(file) || file.category === 'archive') continue;
+    const originalContent = await getFileContent(relPath);
+    if (originalContent === null) continue;
+
+    const override = fullFileOverrides.get(relPath);
+    if (override) {
+      const netSaved = Math.max(0, estimateTokens(originalContent) - estimateTokens(override.content));
+      estimatedTokenSavings += netSaved;
+      actions.push({
+        id: override.actionId,
+        kind: override.kind,
+        sourcePaths: override.sourcePaths,
+        targetPath: relPath,
+        reason: override.reason,
+        estimatedTokenSavings: netSaved,
+        reversible: true,
+        preservesOriginals: true,
+        referencesToPreserve: override.referencesToPreserve,
+        plannedContent: override.content,
+        ...(override.resolvedBySemanticClassifier ? { resolvedBySemanticClassifier: true } : {}),
+      });
+      continue;
+    }
+
+    const edits = pendingSourceEdits.get(relPath) ?? [];
+    if (edits.length === 0) continue;
+
+    const { compactedContent, appliedEdits } = composeSourceEdits(originalContent, edits);
+    if (appliedEdits.length === 0 || compactedContent === originalContent) continue;
+
+    const critCheck = verifyCriticalSectionsPreserved(file, originalContent, compactedContent);
+    if (!critCheck.ok) {
+      conflicts.push({
+        id: `crit_guard_${sha256Hex(relPath).slice(0, 8)}`,
+        kind: 'semantic_conflict',
+        paths: [relPath],
+        message: `Skipped compaction of ${relPath} because critical section verification failed (${critCheck.missing.join(', ')}).`,
+        evidence: critCheck.missing,
+        resolvedBySemanticClassifier: false,
+      });
+      continue;
+    }
+
+    const netSaved = Math.max(0, estimateTokens(originalContent) - estimateTokens(compactedContent));
+    if (netSaved <= 0) continue;
+
+    const hasArchiveEdit = appliedEdits.some((e) => e.kind === 'archive_completed');
+    const hasDedupOnly = !hasArchiveEdit && appliedEdits.every((e) => e.kind === 'deduplicate_reference' || e.kind === 'semantic_dedup');
+    const actionKind: MigrationActionKind = hasDedupOnly ? 'deduplicate_reference' : 'compact_source';
+    const anySemantic = appliedEdits.some((e) => e.resolvedBySemanticClassifier === true);
+    const mergedRefs = Array.from(new Set(appliedEdits.flatMap((e) => e.referencesToPreserve)));
+    const reasonSummary = appliedEdits.map((e) => e.reason).join(' ');
+
+    estimatedTokenSavings += netSaved;
+    actions.push({
+      id: `${actionKind}_${sha256Hex(relPath).slice(0, 8)}`,
+      kind: actionKind,
+      sourcePaths: [relPath],
+      targetPath: relPath,
+      reason: reasonSummary,
+      estimatedTokenSavings: netSaved,
+      reversible: true,
+      preservesOriginals: true,
+      referencesToPreserve: mergedRefs,
+      plannedContent: compactedContent,
+      ...(anySemantic ? { resolvedBySemanticClassifier: true } : {}),
+    });
   }
 
   const allowedTargets = new Set<string>([
@@ -1507,6 +2291,10 @@ export async function buildMigrationDryRunPlan(
     }
   }
 
+  const aiCallsMade = options.semanticClassifier?.getCallsMade
+    ? options.semanticClassifier.getCallsMade()
+    : manualClassifierCalls;
+
   return {
     planId: `migplan_${randomUUID().slice(0, 12)}`,
     projectRoot: inventory.projectRoot,
@@ -1518,7 +2306,7 @@ export async function buildMigrationDryRunPlan(
     irreversibleOperations: [],
     conflictsOrAmbiguous: conflicts,
     preservedExistingConventions,
-    usedSemanticClassifier: Boolean(options.semanticClassifier),
+    usedSemanticClassifier: aiCallsMade > 0,
     aiCallsMade,
     expectedHashes,
     expectedFiles,
@@ -1691,20 +2479,46 @@ export async function applyMigrationPlan(
     const nowMs = (options.now ?? Date.now)();
     const migrationId = `mig_${nowMs}_${randomUUID().slice(0, 8)}`;
 
-    // Determine exact file writes from planned actions
+    // Determine exact file writes from planned actions (reject conflicting duplicate targetPaths)
     const plannedWrites = new Map<string, string>();
     for (const action of plan.actions) {
       if (action.plannedContent !== undefined) {
+        if (plannedWrites.has(action.targetPath)) {
+          return {
+            ok: false,
+            status: 'aborted_verification',
+            migrationId: null,
+            backupManifestPath: null,
+            modifiedPaths: [],
+            createdPaths: [],
+            conflicts: [],
+            error: `Conflicting planned writes detected for target path: ${action.targetPath}`,
+          };
+        }
         plannedWrites.set(action.targetPath, action.plannedContent);
       }
     }
 
-    // 1. Validate all target paths & strict no-follow symlink safety
+    // 1. Validate all target paths, instruction-file protection & strict no-follow symlink safety
+    const invFilesByPath = new Map(plan.inventory.files.map((f) => [f.path, f]));
     const validatedTargets = new Map<string, string>();
     for (const relTarget of plannedWrites.keys()) {
       try {
         const abs = assertSafeRelativeTarget(realProjectRoot, relTarget);
         await assertNoSymlinkInChain(realProjectRoot, abs, { allowMissingLeaf: true });
+        const invFile = invFilesByPath.get(relTarget);
+        if (invFile && isProtectedInstructionFile(invFile)) {
+          return {
+            ok: false,
+            status: 'aborted_security',
+            migrationId: null,
+            backupManifestPath: null,
+            modifiedPaths: [],
+            createdPaths: [],
+            conflicts: [],
+            error: `Refusing to modify protected instruction file: ${relTarget}`,
+          };
+        }
         validatedTargets.set(relTarget, abs);
       } catch (err) {
         return {
@@ -1753,6 +2567,43 @@ export async function applyMigrationPlan(
         conflicts,
         error: `Concurrent edit conflict detected on ${conflicts.length} file(s); aborted without overwriting.`,
       };
+    }
+
+    // 2b. Verify critical section preservation BEFORE staging or swapping any modified source file
+    for (const [relTarget, plannedContent] of plannedWrites) {
+      const invFile = invFilesByPath.get(relTarget);
+      if (!invFile || invFile.category === 'archive') continue;
+      const targetAbs = validatedTargets.get(relTarget)!;
+      try {
+        const origBuf = await readFileNoFollow(realProjectRoot, targetAbs);
+        const origContent = origBuf.toString('utf8');
+        const critCheck = verifyCriticalSectionsPreserved(invFile, origContent, plannedContent);
+        if (!critCheck.ok) {
+          return {
+            ok: false,
+            status: 'aborted_verification',
+            migrationId: null,
+            backupManifestPath: null,
+            modifiedPaths: [],
+            createdPaths: [],
+            conflicts: [],
+            error: `Critical section preservation check failed for ${relTarget}: ${critCheck.missing.join(', ')}`,
+          };
+        }
+      } catch (err) {
+        if ((err as NodeJS.ErrnoException).code !== 'ENOENT') {
+          return {
+            ok: false,
+            status: 'aborted_security',
+            migrationId: null,
+            backupManifestPath: null,
+            modifiedPaths: [],
+            createdPaths: [],
+            conflicts: [],
+            error: err instanceof Error ? err.message : String(err),
+          };
+        }
+      }
     }
 
     // 3. Validate backup root, create staging & originals directories with no-follow checks

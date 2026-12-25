@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import { existsSync, mkdirSync, mkdtempSync, readFileSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { afterEach, describe, it } from 'node:test';
@@ -15,6 +16,8 @@ import {
   makeCoordinatorBindingKey,
   type CoordinatorGenerationBinding,
 } from '../src/core/generation-rotation.ts';
+import { DEFAULT_STATIC_BOOT_PREFIX } from '../src/core/handoff-guard.ts';
+import { GENERATED_HANDOFF_MARKER, sha256Hex } from '../src/core/project-migration.ts';
 import { TransientRateLimitRecoveryTracker } from '../src/core/rate-limit-recovery.ts';
 import { reconcileStandaloneChats, type TrackedStandaloneChat } from '../src/core/standalone-chat.ts';
 import {
@@ -39,6 +42,7 @@ import {
   reconcileActiveRotationsWithSafetyGate,
   sanitizeRotationReason,
   validateAllowedProjectRoot,
+  type GitWorktreeState,
 } from '../src/worker.ts';
 
 const tempDirs: string[] = [];
@@ -47,6 +51,42 @@ function createTempDir(prefix: string): string {
   const dir = mkdtempSync(join(tmpdir(), prefix));
   tempDirs.push(dir);
   return dir;
+}
+
+function writeTestHandoffFile(projectDir: string, relPath = 'docs/HANDOFF.md'): {
+  readonly absPath: string;
+  readonly content: string;
+  readonly sha256: string;
+} {
+  const absPath = join(projectDir, relPath);
+  mkdirSync(join(absPath, '..'), { recursive: true });
+  const content = [
+    DEFAULT_STATIC_BOOT_PREFIX,
+    '',
+    GENERATED_HANDOFF_MARKER,
+    '# Coordinator Handoff',
+    '',
+    '## Goal',
+    'Continue verified test orchestration cleanly.',
+    '',
+    '## Current Position',
+    'Ready at clean task boundary.',
+    '',
+    '## User Constraints & Prohibitions',
+    '- Never delete user files or leak secrets.',
+    '',
+    '## Next Priority Tasks',
+    '- Execute next independent task.',
+    '',
+    '## Uncommitted State',
+    '(clean)',
+    '',
+    '## Resume Instructions',
+    'Read this handoff and continue.',
+    '',
+  ].join('\n');
+  writeFileSync(absPath, content, 'utf8');
+  return { absPath, content, sha256: sha256Hex(content) };
 }
 
 afterEach(() => {
@@ -491,6 +531,7 @@ describe('W3 Worker & Context Guard integration', () => {
 
   it('Rotation RPC flow: Native Chat fail-closed block -> confirmOldFence / cancelRotation & mid-rotation safety hold', async () => {
     const projectDir = createTempDir('ug-rot-');
+    writeTestHandoffFile(projectDir);
     const h = makeTestHarness({ allowedRoots: [projectDir], dryRun: false });
 
     h.rotationEngine.registerCoordinatorBinding({
@@ -1000,6 +1041,7 @@ function makeOptionBHarness(opts: {
 
   const oldRunId = opts.oldRunId ?? 'run_old';
   const oldSessionId = opts.oldSessionId ?? 'sess_old';
+  writeTestHandoffFile(opts.projectDir);
   rotationEngine.registerCoordinatorBinding({
     projectId: 'proj-b',
     worktreeId: `wt::${opts.projectDir}`,
@@ -1488,5 +1530,829 @@ describe('Option B Cooperative Auto-Rotation Runtime Integration', () => {
     assert.equal(corrupt.error, 'storage_schema_mismatch_or_corrupt');
     assert.equal(corrupt.state.config.dryRun, true);
     assert.equal(corrupt.state.config.autoResume, false);
+  });
+});
+
+describe('F2 Runtime Wiring Integration (Findings 1-2, 1-3, 1-4, 1-5)', () => {
+  it('Finding 1-2: store v2 validates/hydrates semanticClassifier & managedHandoffPath and fails closed on invalid shapes', () => {
+    const base = createDefaultPersistedState();
+    const valid = {
+      ...base,
+      config: {
+        ...base.config,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          semanticClassifier: {
+            enabled: true,
+            policy: { harness: 'claude', provider: 'zai-glm', model: 'glm-5.3-flash', effort: 'low' },
+            maxCallsPerRun: 3,
+            minConfidence: 0.75,
+          },
+          projectOverrides: {
+            '/tmp/proj': {
+              mode: 'active',
+              approvedMigration: true,
+              allowAutoRotation: false,
+              semanticClassifier: {
+                enabled: false,
+                policy: { harness: 'codex', provider: 'openai', model: 'gpt-6-luna', effort: 'low' },
+              },
+            },
+          },
+        },
+      },
+      projectMigrations: {
+        '/tmp/proj': {
+          projectRoot: '/tmp/proj',
+          lastDryRunAt: 100,
+          lastAppliedAt: 200,
+          backupManifestPath: null,
+          lastHandoffHash: 'abc',
+          managedHandoffPath: 'docs/USAGE_GUARD_HANDOFF.md',
+          status: 'migrated',
+          lastError: null,
+        },
+      },
+    };
+    const hydrated = hydratePersistedState(valid);
+    assert.equal(hydrated.config.contextGuard?.semanticClassifier?.enabled, true);
+    assert.equal(
+      hydrated.config.contextGuard?.projectOverrides['/tmp/proj']?.semanticClassifier?.enabled,
+      false,
+    );
+    assert.equal(
+      hydrated.projectMigrations?.['/tmp/proj']?.managedHandoffPath,
+      'docs/USAGE_GUARD_HANDOFF.md',
+    );
+
+    // Invalid model name (shell injection attempt) must fail validation and fall back safely
+    const badModel = {
+      ...valid,
+      config: {
+        ...valid.config,
+        contextGuard: {
+          ...valid.config.contextGuard,
+          semanticClassifier: {
+            enabled: true,
+            policy: { harness: 'claude', provider: 'zai-glm', model: 'bad;rm -rf /', effort: 'low' },
+          },
+        },
+      },
+    };
+    const badHydrated = hydratePersistedState(badModel);
+    assert.equal(badHydrated.config.dryRun, true);
+    assert.equal(badHydrated.config.contextGuard?.semanticClassifier, undefined);
+  });
+
+  it('Finding 1-2: handleRunMigrationDryRun keeps 0 AI calls when disabled/clean/quota-blocked and invokes classifier only when opted in & allowed', async () => {
+    const projectDir = createTempDir('ug-f12-');
+    const softDup =
+      'Please do not forget to inspect the generated local index before editing historical notes because duplicated guidance prose drifts out of sync across team documents.';
+    mkdirSync(join(projectDir, 'docs'), { recursive: true });
+    writeFileSync(
+      join(projectDir, 'AGENTS.md'),
+      '# Rules\n- Keep user safety rules intact.\n',
+      'utf8',
+    );
+    writeFileSync(
+      join(projectDir, 'docs', 'ALPHA.md'),
+      `# Alpha Guide\n\n## Workflow\n\n${softDup}\n`,
+      'utf8',
+    );
+    writeFileSync(
+      join(projectDir, 'docs', 'BETA.md'),
+      `# Beta Guide\n\n## Workflow\n\n${softDup}\n`,
+      'utf8',
+    );
+
+    let runnerCalls = 0;
+    let quotaBlocked = false;
+    let state: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+      },
+    };
+    const mem = createMemoryStorage();
+    const store = new PersistentGuardStore(mem.backend);
+    const audit = new AuditLogger({ nowFn: () => 1_800_000_000_000 });
+    const rotationEngine = new GenerationRotationEngine();
+    const runtime = createContextGuardRuntime({
+      getState: () => state,
+      setState: (next) => { state = next; },
+      persistState: async () => {
+        state = { ...state, auditEntries: audit.list() };
+        await store.save(state);
+      },
+      getAudit: () => audit,
+      rotationEngine,
+      getAllowedWorkspaceRoots: () => [projectDir],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: quotaBlocked,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      getProviderQuotaStatus: () => ({
+        blocked: quotaBlocked,
+        reason: quotaBlocked ? 'quota:zai-glm-5h' : null,
+      }),
+      semanticClassifierExecRunner: async () => {
+        runnerCalls += 1;
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            decision: 'deduplicate_keep_a',
+            confidence: 0.92,
+            rationale: 'Guide A is the primary reference.',
+          }),
+          stderr: '',
+        };
+      },
+      buildDashboard: (ts) => ({
+        generatedAt: ts,
+        statusKind: 'normal',
+        health: {
+          healthy: true,
+          storageHealthy: true,
+          startedAt: ts,
+          lastTickAt: ts,
+          lastUsageReadAt: ts,
+          lastResetCheckAt: null,
+          lastResetCheckStatus: null,
+          lastResetCheckSummary: null,
+          nextResetCheckAt: null,
+          nextResetCheckProvider: null,
+          scheduledResetChecks: [],
+        },
+        config: state.config,
+        legacyConflict: {
+          active: false,
+          legacyStopActive: false,
+          legacyResumeActive: false,
+          launchAgentLoaded: false,
+          heartbeatAgeMs: null,
+          pendingLegacyHolds: [],
+          reason: 'inactive',
+        },
+        usage: [],
+        latches: [],
+        workers: [],
+        coordinators: [],
+        overrides: [],
+        manualPausedTargets: [],
+        nextTransitionAt: null,
+        supportMatrix: AGENT_CAPABILITY_MATRIX,
+        auditEntries: audit.list(),
+        lastError: null,
+        contextGuard: runtime.buildSummary(),
+      }),
+      nowFn: () => 1_800_000_000_000,
+    });
+
+    // 1. Disabled by default -> 0 AI calls
+    const resDisabled = await runtime.handleRunMigrationDryRun({ projectRoot: projectDir });
+    assert.equal(resDisabled.dryRunPlanSummary.aiCallsMade, 0);
+    assert.equal(runnerCalls, 0);
+
+    // 2. Enabled + quota blocked -> 0 AI calls
+    const realRoot = resDisabled.dryRunPlanSummary.projectRoot;
+    state = {
+      ...state,
+      config: {
+        ...state.config,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            [realRoot]: {
+              mode: 'active',
+              approvedMigration: true,
+              allowAutoRotation: false,
+              semanticClassifier: {
+                enabled: true,
+                policy: { harness: 'claude', provider: 'zai-glm', model: 'glm-5.3-flash', effort: 'low' },
+                maxCallsPerRun: 5,
+              },
+            },
+          },
+        },
+      },
+    };
+    quotaBlocked = true;
+    const resBlocked = await runtime.handleRunMigrationDryRun({ projectRoot: projectDir });
+    assert.equal(resBlocked.dryRunPlanSummary.aiCallsMade, 0);
+    assert.equal(runnerCalls, 0);
+
+    // 3. Enabled + quota & safety gate allow -> calls classifier only if ambiguous conflicts exist
+    quotaBlocked = false;
+    const resAllowed = await runtime.handleRunMigrationDryRun({ projectRoot: projectDir });
+    assert.equal(resAllowed.dryRunPlanSummary.aiCallsMade, runnerCalls);
+    assert.ok(resAllowed.dryRunPlanSummary.aiCallsMade >= 1, 'Expected ambiguous duplicate conflict to invoke opted-in classifier');
+    const lastAudit = audit.list()[audit.list().length - 1]!;
+    assert.match(lastAudit.outcome, new RegExp(`aiCalls=${resAllowed.dryRunPlanSummary.aiCallsMade}`));
+  });
+
+  it('Finding 1-3: reconcileProjectHandoffs auto-migrates, ingests settled workers deduplicated by dispatchId, skips unchanged writes, archives overflow, and preserves static prefix & unowned docs', async () => {
+    const projectDir = createTempDir('ug-f13-');
+    writeFileSync(join(projectDir, 'AGENTS.md'), '# Project Rules\n- Keep safety rules.\n', 'utf8');
+    // Unowned existing docs/HANDOFF.md MUST NOT be clobbered!
+    const unownedContent = '# My Custom Hand-Written Handoff\nDo not overwrite me.\n';
+    mkdirSync(join(projectDir, 'docs'), { recursive: true });
+    writeFileSync(join(projectDir, 'docs', 'HANDOFF.md'), unownedContent, 'utf8');
+
+    // Initialize real git repo with an untracked file to verify real git status capture
+    execFileSync('git', ['init', '-q'], { cwd: projectDir });
+    writeFileSync(join(projectDir, 'dirty.txt'), 'uncommitted change\n', 'utf8');
+
+    let workers = [
+      {
+        dispatchId: 'disp_1',
+        runId: 'run_h1',
+        taskId: 'task_1',
+        worktreeId: `wt::${projectDir}`,
+        agent: 'codex',
+        model: 'gpt-6-luna',
+        activity: 'done',
+        outcome: 'succeeded',
+        liveness: 'exited',
+        hostKind: 'local',
+        role: 'worker',
+        owned: true,
+      },
+    ];
+    let state: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            [projectDir]: { mode: 'active', approvedMigration: true, allowAutoRotation: false },
+          },
+        },
+      },
+    };
+    const mem = createMemoryStorage();
+    const store = new PersistentGuardStore(mem.backend);
+    const audit = new AuditLogger({ nowFn: () => 1_800_000_000_000 });
+    const rotationEngine = new GenerationRotationEngine();
+    rotationEngine.registerCoordinatorBinding({
+      projectId: 'proj-h',
+      worktreeId: `wt::${projectDir}`,
+      runId: 'run_h1',
+      coordinatorSessionId: 'sess_h1',
+      coordinatorHandle: null,
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model: 'glm-5.4',
+      effort: 'high',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: 1_800_000_000_000,
+    });
+
+    const runtime = createContextGuardRuntime({
+      getState: () => state,
+      setState: (next) => { state = next; },
+      persistState: async () => {
+        state = { ...state, auditEntries: audit.list() };
+        await store.save(state);
+      },
+      getAudit: () => audit,
+      rotationEngine,
+      getAllowedWorkspaceRoots: () => [projectDir],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      listWorkersStrict: async () => ({ ok: true, items: workers }),
+      listRunTasksStrict: async () => ({ ok: true, items: [] }),
+      listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      buildDashboard: (ts) => ({
+        generatedAt: ts,
+        statusKind: 'normal',
+        health: {
+          healthy: true,
+          storageHealthy: true,
+          startedAt: ts,
+          lastTickAt: ts,
+          lastUsageReadAt: ts,
+          lastResetCheckAt: null,
+          lastResetCheckStatus: null,
+          lastResetCheckSummary: null,
+          nextResetCheckAt: null,
+          nextResetCheckProvider: null,
+          scheduledResetChecks: [],
+        },
+        config: state.config,
+        legacyConflict: {
+          active: false,
+          legacyStopActive: false,
+          legacyResumeActive: false,
+          launchAgentLoaded: false,
+          heartbeatAgeMs: null,
+          pendingLegacyHolds: [],
+          reason: 'inactive',
+        },
+        usage: [],
+        latches: [],
+        workers: [],
+        coordinators: [],
+        overrides: [],
+        manualPausedTargets: [],
+        nextTransitionAt: null,
+        supportMatrix: AGENT_CAPABILITY_MATRIX,
+        auditEntries: audit.list(),
+        lastError: null,
+        contextGuard: runtime.buildSummary(),
+      }),
+      nowFn: () => 1_800_000_000_000,
+    });
+
+    // Tick 1: unattended migration + initial handoff sync
+    await runtime.reconcileProjectHandoffs(1_800_000_000_000);
+    // Unowned docs/HANDOFF.md must remain untouched
+    assert.equal(readFileSync(join(projectDir, 'docs', 'HANDOFF.md'), 'utf8'), unownedContent);
+    const managedPath = join(projectDir, 'docs', 'USAGE_GUARD_HANDOFF.md');
+    assert.equal(existsSync(managedPath), true);
+    const content1 = readFileSync(managedPath, 'utf8');
+    assert.equal(content1.startsWith(DEFAULT_STATIC_BOOT_PREFIX), true);
+    assert.match(content1, /dirty\.txt/);
+    assert.match(content1, /task_1/);
+    assert.equal((content1.match(/\*\*task_1\*\*/g) ?? []).length, 1);
+
+    const migRecord = Object.values(state.projectMigrations ?? {})[0];
+    assert.equal(migRecord?.status, 'migrated');
+    assert.equal(migRecord?.managedHandoffPath, 'docs/USAGE_GUARD_HANDOFF.md');
+    assert.equal(migRecord?.lastHandoffHash, sha256Hex(content1));
+
+    // Tick 2: identical state -> 0 writes, zeroChangeSkips increments, task_1 not duplicated
+    const skipsBefore = runtime.buildSummary().efficacy.zeroChangeSkips;
+    await runtime.reconcileProjectHandoffs(1_800_000_005_000);
+    const skipsAfter = runtime.buildSummary().efficacy.zeroChangeSkips;
+    assert.equal(skipsAfter, skipsBefore + 1);
+    assert.equal(runtime.buildSummary().efficacy.monitoringAiCalls, 0);
+    assert.equal(readFileSync(managedPath, 'utf8'), content1);
+
+    // Tick 3: add 6 more settled workers -> overflow archived & static prefix remains byte-identical
+    workers = [
+      ...workers,
+      ...Array.from({ length: 6 }, (_, i) => ({
+        dispatchId: `disp_${i + 2}`,
+        runId: 'run_h1',
+        taskId: `task_${i + 2}`,
+        worktreeId: `wt::${projectDir}`,
+        agent: 'codex',
+        model: 'gpt-6-luna',
+        activity: 'done',
+        outcome: 'succeeded',
+        liveness: 'exited',
+        hostKind: 'local',
+        role: 'worker',
+        owned: true,
+      })),
+    ];
+    await runtime.reconcileProjectHandoffs(1_800_000_010_000);
+    const content3 = readFileSync(managedPath, 'utf8');
+    assert.equal(content3.startsWith(DEFAULT_STATIC_BOOT_PREFIX), true);
+    assert.equal(existsSync(join(projectDir, 'docs', 'archive', 'completed-tasks.md')), true);
+    assert.match(content3, /Archived Completed Items/);
+  });
+
+  it('Finding 1-4: reconcileRotations triggers autonomously ONLY on rotate_at_boundary with positive net benefit, never on occupancy % alone or mid-task', async () => {
+    const projectDir = createTempDir('ug-f14-');
+    const agyDir = createTempDir('ug-f14-agy-');
+    const h = makeOptionBHarness({ projectDir });
+
+    let taskItems = [
+      { id: 't_done', status: 'completed', title: 'Phase 1', dependsOn: [] as readonly string[] },
+      { id: 't_inprog', status: 'in_progress', title: 'Phase 2 active', dependsOn: [] as readonly string[] },
+      { id: 't_next1', status: 'pending', title: 'Phase 3', dependsOn: [] as readonly string[] },
+      { id: 't_next2', status: 'pending', title: 'Phase 4', dependsOn: [] as readonly string[] },
+      { id: 't_next3', status: 'pending', title: 'Phase 5', dependsOn: [] as readonly string[] },
+    ];
+    let sessionState = 'working';
+    let workersList: Array<{
+      dispatchId: string; runId: string; taskId: string | null; worktreeId: string | null;
+      agent: string | null; model: string | null; activity: string | null; outcome: string | null;
+      liveness: string | null; hostKind: string | null; role: string | null; owned: boolean;
+    }> = [];
+    let gatesList: Array<{ id: string; taskId: string | null; status: string; title: string | null }> = [];
+    const launchCalls: string[] = [];
+    let state: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            'proj-auto': { mode: 'active', approvedMigration: true, allowAutoRotation: true },
+          },
+        },
+      },
+    };
+    const mem = createMemoryStorage();
+    const store = new PersistentGuardStore(mem.backend);
+    const audit = new AuditLogger({ nowFn: () => 1_800_000_000_000 });
+    const rotationEngine = new GenerationRotationEngine();
+    rotationEngine.registerCoordinatorBinding({
+      projectId: 'proj-auto',
+      worktreeId: `wt::${projectDir}`,
+      runId: 'run_auto_1',
+      coordinatorSessionId: 'sess_auto_1',
+      coordinatorHandle: null,
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model: 'glm-5.4',
+      effort: 'high',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: 1_800_000_000_000,
+    });
+    const claudeDir = createTempDir('ug-f14-claude-');
+    const encodedWs = projectDir.replace(/[^a-zA-Z0-9]/g, '-');
+    mkdirSync(join(claudeDir, encodedWs), { recursive: true });
+    // High context occupancy (150k / 200k) with high cache read tokens
+    writeFileSync(
+      join(claudeDir, encodedWs, 'sess_auto_1.jsonl'),
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'sess_auto_1',
+        cwd: projectDir,
+        message: {
+          model: 'glm-5.4',
+          usage: {
+            input_tokens: 15_000,
+            cache_read_input_tokens: 135_000,
+            cache_creation_input_tokens: 0,
+            output_tokens: 500,
+          },
+        },
+      }) + '\n',
+      'utf8',
+    );
+    const runtime = createContextGuardRuntime({
+      getState: () => state,
+      setState: (next) => { state = next; },
+      persistState: async () => {
+        state = { ...state, auditEntries: audit.list() };
+        await store.save(state);
+      },
+      getAudit: () => audit,
+      rotationEngine,
+      getAllowedWorkspaceRoots: () => [projectDir],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      listWorkersStrict: async () => ({ ok: true, items: workersList }),
+      listSessionsStrict: async () => ({ ok: true, items: [{ orcaSessionId: 'sess_auto_1', state: sessionState }] }),
+      listRunTasksStrict: async () => ({ ok: true, items: taskItems }),
+      listRunGatesStrict: async () => ({ ok: true, items: gatesList }),
+      sendAgentMessage: async () => ({ ok: true }),
+      createRun: async () => ({ ok: true, runId: 'run_auto_2' }),
+      launchFreshAgent: async (params) => {
+        launchCalls.push(params.retryLaunchId);
+        return { ok: true, sessionId: 'sess_auto_2', kind: 'launched' };
+      },
+      antigravitySessionsDir: agyDir,
+      claudeProjectsDir: claudeDir,
+      buildDashboard: (ts) => ({
+        generatedAt: ts,
+        statusKind: 'normal',
+        health: {
+          healthy: true,
+          storageHealthy: true,
+          startedAt: ts,
+          lastTickAt: ts,
+          lastUsageReadAt: ts,
+          lastResetCheckAt: null,
+          lastResetCheckStatus: null,
+          lastResetCheckSummary: null,
+          nextResetCheckAt: null,
+          nextResetCheckProvider: null,
+          scheduledResetChecks: [],
+        },
+        config: state.config,
+        legacyConflict: {
+          active: false,
+          legacyStopActive: false,
+          legacyResumeActive: false,
+          launchAgentLoaded: false,
+          heartbeatAgeMs: null,
+          pendingLegacyHolds: [],
+          reason: 'inactive',
+        },
+        usage: [],
+        latches: [],
+        workers: [],
+        coordinators: [],
+        overrides: [],
+        manualPausedTargets: [],
+        nextTransitionAt: null,
+        supportMatrix: AGENT_CAPABILITY_MATRIX,
+        auditEntries: audit.list(),
+        lastError: null,
+        contextGuard: runtime.buildSummary(),
+      }),
+      nowFn: () => 1_800_000_000_000,
+    });
+
+    // Observe real context (150k tokens)
+    const obs = runtime.collectObservations({
+      knownSessionIds: new Set(['sess_auto_1']),
+      knownWorkspacePaths: [projectDir],
+      claudeRoutedToZai: true,
+      now: 1_800_000_000_000,
+    });
+    assert.ok(obs.length >= 1);
+
+    // 1. Mid-task with high occupancy % -> MUST NOT rotate
+    await runtime.reconcileRotations(1_800_000_000_000);
+    assert.equal(launchCalls.length, 0);
+    assert.equal(rotationEngine.listRotations().length, 0);
+
+    // 2. Open gate even when session is done -> MUST NOT rotate
+    sessionState = 'done';
+    taskItems = taskItems.filter((t) => t.id !== 't_inprog');
+    gatesList = [{ id: 'g1', taskId: 't_done', status: 'open', title: 'Approval pending' }];
+    await runtime.reconcileRotations(1_800_000_001_000);
+    assert.equal(launchCalls.length, 0);
+    assert.equal(rotationEngine.listRotations().length, 0);
+
+    // 3. Clean task boundary + independent remaining tasks + positive net benefit -> autonomous Option B rotation commits!
+    gatesList = [];
+    workersList = [];
+    await runtime.reconcileRotations(1_800_000_002_000);
+    assert.equal(launchCalls.length, 1);
+    const rots = rotationEngine.listRotations();
+    assert.equal(rots.length, 1);
+    assert.equal(rots[0]?.phase, 'committed');
+    assert.equal(rots[0]?.newRunId, 'run_auto_2');
+    assert.equal(
+      audit.list().some((e) => e.reasonCodes.includes('autonomous_rotation_triggered')),
+      true,
+    );
+    // Keep unused helper reference clean
+    assert.ok(h.rotationEngine.listCoordinatorBindings().length >= 1);
+  });
+
+  it('Finding 1-5: real disk checkpoint verification fails closed on missing/empty/symlink/hash-mismatch/git-fail/conflicts and succeeds only with verified disk SHA-256', async () => {
+    // 1. Missing handoff file -> blocked with handoff_file_missing (NO fake pending: hash!)
+    const missingDir = createTempDir('ug-f15-missing-');
+    const hMissing = makeOptionBHarness({ projectDir: missingDir });
+    rmSync(join(missingDir, 'docs', 'HANDOFF.md'));
+    const rMissing = await hMissing.runtime.handleRequestRotation({ projectId: 'proj-b', runId: 'run_old' });
+    assert.equal(rMissing.ok, false);
+    assert.equal(rMissing.reason, 'handoff_file_missing');
+    assert.equal(rMissing.rotation?.phase, 'blocked');
+    assert.equal(rMissing.rotation?.candidate, null);
+    assert.equal(hMissing.launchCalls.length, 0);
+
+    // 2. Empty handoff file -> blocked with handoff_file_empty
+    const emptyDir = createTempDir('ug-f15-empty-');
+    const hEmpty = makeOptionBHarness({ projectDir: emptyDir });
+    writeFileSync(join(emptyDir, 'docs', 'HANDOFF.md'), '   \n', 'utf8');
+    const rEmpty = await hEmpty.runtime.handleRequestRotation({ projectId: 'proj-b', runId: 'run_old' });
+    assert.equal(rEmpty.ok, false);
+    assert.equal(rEmpty.reason, 'handoff_file_empty');
+    assert.equal(rEmpty.rotation?.phase, 'blocked');
+    assert.equal(hEmpty.launchCalls.length, 0);
+
+    // 3. Symlink escape -> blocked with handoff_symlink_or_escape
+    const symDir = createTempDir('ug-f15-sym-');
+    const outsideDir = createTempDir('ug-f15-out-');
+    const outsideFile = join(outsideDir, 'evil.md');
+    writeFileSync(outsideFile, `${GENERATED_HANDOFF_MARKER}\n# Outside\n`, 'utf8');
+    const hSym = makeOptionBHarness({ projectDir: symDir });
+    rmSync(join(symDir, 'docs', 'HANDOFF.md'));
+    symlinkSync(outsideFile, join(symDir, 'docs', 'HANDOFF.md'));
+    const rSym = await hSym.runtime.handleRequestRotation({ projectId: 'proj-b', runId: 'run_old' });
+    assert.equal(rSym.ok, false);
+    assert.equal(rSym.reason, 'handoff_symlink_or_escape');
+    assert.equal(hSym.launchCalls.length, 0);
+
+    // 4. Hash mismatch -> blocked with handoff_hash_mismatch
+    const mismatchDir = createTempDir('ug-f15-mismatch-');
+    const hMismatch = makeOptionBHarness({ projectDir: mismatchDir });
+    const rMismatch = await hMismatch.runtime.handleRequestRotation({
+      projectId: 'proj-b',
+      runId: 'run_old',
+      handoffPath: 'docs/HANDOFF.md',
+      handoffHash: 'deadbeef0000',
+    });
+    assert.equal(rMismatch.ok, false);
+    assert.equal(rMismatch.reason, 'handoff_hash_mismatch');
+    assert.equal(hMismatch.launchCalls.length, 0);
+
+    // 5. Real git status failure & merge conflict -> blocked fail-closed
+    const gitFailDir = createTempDir('ug-f15-gitfail-');
+    const handoffInfo = writeTestHandoffFile(gitFailDir);
+    const engine = new GenerationRotationEngine();
+    engine.registerCoordinatorBinding({
+      projectId: 'proj-g',
+      worktreeId: `wt::${gitFailDir}`,
+      runId: 'run_g1',
+      coordinatorSessionId: 'sess_g1',
+      coordinatorHandle: null,
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model: 'glm-5.4',
+      effort: 'high',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: 1_800_000_000_000,
+    });
+    let state: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            'proj-g': { mode: 'active', approvedMigration: false, allowAutoRotation: true },
+          },
+        },
+      },
+    };
+    let gitResult: GitWorktreeState = {
+      ok: false,
+      isGitRepo: true,
+      headCommit: null,
+      statusPorcelain: '',
+      hasConflicts: false,
+      conflictPaths: [],
+      summary: 'git_status_failed',
+      error: 'timeout',
+    };
+    const audit = new AuditLogger({ nowFn: () => 1_800_000_000_000 });
+    const rtGit = createContextGuardRuntime({
+      getState: () => state,
+      setState: (n) => { state = n; },
+      persistState: async () => {},
+      getAudit: () => audit,
+      rotationEngine: engine,
+      getAllowedWorkspaceRoots: () => [gitFailDir],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      inspectGitWorktreeState: async () => gitResult,
+      listWorkersStrict: async () => ({ ok: true, items: [] }),
+      listSessionsStrict: async () => ({ ok: true, items: [{ orcaSessionId: 'sess_g1', state: 'done' }] }),
+      listRunTasksStrict: async () => ({ ok: true, items: [] }),
+      listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      sendAgentMessage: async () => ({ ok: true }),
+      launchFreshAgent: async () => ({ ok: true, sessionId: 'sess_g2', kind: 'launched' }),
+      buildDashboard: (ts) => ({
+        generatedAt: ts,
+        statusKind: 'normal',
+        health: {
+          healthy: true,
+          storageHealthy: true,
+          startedAt: ts,
+          lastTickAt: ts,
+          lastUsageReadAt: ts,
+          lastResetCheckAt: null,
+          lastResetCheckStatus: null,
+          lastResetCheckSummary: null,
+          nextResetCheckAt: null,
+          nextResetCheckProvider: null,
+          scheduledResetChecks: [],
+        },
+        config: state.config,
+        legacyConflict: {
+          active: false,
+          legacyStopActive: false,
+          legacyResumeActive: false,
+          launchAgentLoaded: false,
+          heartbeatAgeMs: null,
+          pendingLegacyHolds: [],
+          reason: 'inactive',
+        },
+        usage: [],
+        latches: [],
+        workers: [],
+        coordinators: [],
+        overrides: [],
+        manualPausedTargets: [],
+        nextTransitionAt: null,
+        supportMatrix: AGENT_CAPABILITY_MATRIX,
+        auditEntries: audit.list(),
+        lastError: null,
+        contextGuard: rtGit.buildSummary(),
+      }),
+      nowFn: () => 1_800_000_000_000,
+    });
+
+    const rGitFail = await rtGit.handleRequestRotation({ projectId: 'proj-g', runId: 'run_g1' });
+    assert.equal(rGitFail.ok, false);
+    assert.equal(rGitFail.reason, 'uncommitted_state_unverified');
+
+    // Merge conflicts (UU) -> blocked with uncommitted_conflicts_present
+    gitResult = {
+      ok: true,
+      isGitRepo: true,
+      headCommit: 'abc1234',
+      statusPorcelain: 'UU conflicted.ts\n',
+      hasConflicts: true,
+      conflictPaths: ['conflicted.ts'],
+      summary: 'HEAD: abc1234; 1 changed path(s) (1 conflict(s))',
+      error: '',
+    };
+    engine.registerCoordinatorBinding({
+      projectId: 'proj-g',
+      worktreeId: `wt::${gitFailDir}`,
+      runId: 'run_g2',
+      coordinatorSessionId: 'sess_g2',
+      coordinatorHandle: null,
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model: 'glm-5.4',
+      effort: 'high',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: 1_800_000_000_000,
+    });
+    const rConflict = await rtGit.handleRequestRotation({ projectId: 'proj-g', runId: 'run_g2' });
+    assert.equal(rConflict.ok, false);
+    assert.equal(rConflict.reason, 'uncommitted_conflicts_present');
+
+    // 6. Clean real git + exact real SHA-256 -> commits with real verified digest!
+    gitResult = {
+      ok: true,
+      isGitRepo: true,
+      headCommit: 'abc1234',
+      statusPorcelain: '',
+      hasConflicts: false,
+      conflictPaths: [],
+      summary: 'HEAD: abc1234; clean',
+      error: '',
+    };
+    engine.registerCoordinatorBinding({
+      projectId: 'proj-g',
+      worktreeId: `wt::${gitFailDir}`,
+      runId: 'run_g3',
+      coordinatorSessionId: 'sess_g3',
+      coordinatorHandle: null,
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model: 'glm-5.4',
+      effort: 'high',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: 1_800_000_000_000,
+    });
+    // Replace session list check for sess_g3 by checking real handoff sha256 on hOk
+    const okDir = createTempDir('ug-f15-ok-');
+    const hOk = makeOptionBHarness({ projectDir: okDir });
+    const okHandoff = writeTestHandoffFile(okDir);
+    execFileSync('git', ['init', '-q'], { cwd: okDir });
+    const rOk = await hOk.runtime.handleRequestRotation({
+      projectId: 'proj-b',
+      runId: 'run_old',
+      handoffPath: 'docs/HANDOFF.md',
+      handoffHash: okHandoff.sha256,
+    });
+    assert.equal(rOk.ok, true);
+    assert.equal(rOk.rotation?.phase, 'committed');
+    assert.equal(rOk.rotation?.candidate?.handoffHash, okHandoff.sha256);
+    assert.equal(rOk.rotation?.candidate?.uncommittedStateVerified, true);
+    assert.equal(rOk.rotation?.candidate?.hasUncommittedConflicts, false);
+    assert.equal(rOk.rotation?.candidate?.handoffHash?.startsWith('pending:'), false);
+    assert.ok(handoffInfo.sha256.length === 64);
   });
 });

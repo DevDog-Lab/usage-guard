@@ -11,11 +11,26 @@
  * - 11-state EN/JA StatusBarPresenter
  */
 import { execFile, spawn } from 'node:child_process';
-import { existsSync, readdirSync, realpathSync } from 'node:fs';
+import {
+  closeSync,
+  constants as fsConstants,
+  existsSync,
+  fstatSync,
+  lstatSync,
+  openSync,
+  readdirSync,
+  readSync,
+  realpathSync,
+} from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join, relative, resolve, isAbsolute } from 'node:path';
 import { performance } from 'node:perf_hooks';
 import { promisify } from 'node:util';
+import {
+  createLightweightSemanticClassifier,
+  type ExecRunner,
+  type SemanticClassifierConfig,
+} from './adapters/context/semantic-classifier.ts';
 import {
   listAntigravitySessionContexts,
   readClaudeSessionContext,
@@ -54,7 +69,14 @@ import {
 } from './adapters/usage/runners.ts';
 import { AGENT_CAPABILITY_MATRIX } from './adapters/usage/types.ts';
 import { AuditLogger, redactSensitiveText } from './core/audit.ts';
-import type { ContextObservation, ObservationConfidence } from './core/context-types.ts';
+import { evaluateRotationEconomics } from './core/cache-policy.ts';
+import type {
+  ContextObservation,
+  ObservationConfidence,
+  RemainingWorkEstimate,
+  RotationEconomicsInput,
+  TaskRelatedness,
+} from './core/context-types.ts';
 import { evaluateFreshness } from './core/freshness.ts';
 import {
   COOPERATIVE_RETIREMENT_MAX_STOP_ATTEMPTS,
@@ -74,6 +96,17 @@ import {
   type StrictListResult,
 } from './core/generation-rotation.ts';
 import {
+  archiveCompletedTasks,
+  buildDocSearchIndex,
+  DEFAULT_STATIC_BOOT_PREFIX,
+  HandoffSyncController,
+  ingestSettledWorkerResults,
+  renderCoordinatorHandoff,
+  type HandoffState,
+  type HandoffTaskItem,
+  type SettledWorkerReport,
+} from './core/handoff-guard.ts';
+import {
   createDefaultHealthMonitorState,
   evaluatePostResetHealthChecks,
   getNextResetHealthCheckTarget,
@@ -86,6 +119,9 @@ import { evaluateTargetPolicy } from './core/policy.ts';
 import {
   applyMigrationPlan,
   buildMigrationDryRunPlan,
+  estimateTokens,
+  GENERATED_HANDOFF_MARKER,
+  GENERATED_INDEX_MARKER,
   isSecretFilename,
   rollbackMigration,
   scanProjectInventory,
@@ -726,6 +762,410 @@ export function reconcileActiveRotationsWithSafetyGate(
   return preempted;
 }
 
+export interface GitWorktreeState {
+  readonly ok: boolean;
+  readonly isGitRepo: boolean;
+  readonly headCommit: string | null;
+  readonly statusPorcelain: string;
+  readonly hasConflicts: boolean;
+  readonly conflictPaths: readonly string[];
+  readonly summary: string;
+  readonly error?: string;
+}
+
+export interface RotationCheckpointVerification {
+  readonly ok: boolean;
+  readonly handoffPath: string | null;
+  readonly handoffHash: string | null;
+  readonly uncommittedStateVerified: boolean;
+  readonly hasUncommittedConflicts: boolean;
+  readonly reason: string;
+}
+
+const O_NOFOLLOW_FLAG = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
+const MAX_SAFE_READ_BYTES = 2 * 1024 * 1024;
+const GIT_CONFLICT_STATUS_CODES: ReadonlySet<string> = new Set([
+  'UU',
+  'AA',
+  'DD',
+  'AU',
+  'UA',
+  'DU',
+  'UD',
+]);
+
+function normalizeQuotaProviderId(provider: string): string {
+  const p = provider.trim().toLowerCase();
+  if (p === 'google' || p === 'antigravity-gemini') return 'antigravity';
+  if (p === 'openai' || p === 'openai-codex') return 'codex';
+  if (p === 'zai' || p === 'zcode') return 'zai-glm';
+  return p;
+}
+
+function normalizeDigestForCompare(hash: string): string {
+  return hash.trim().toLowerCase().replace(/^sha256:/, '');
+}
+
+function resolveNoFollowPathInsideRoot(
+  realProjectRoot: string,
+  relPath: string,
+): { readonly ok: true; readonly absPath: string; readonly normalizedRel: string } | { readonly ok: false; readonly reason: string } {
+  const trimmed = relPath.trim();
+  if (!trimmed || trimmed.includes('\0')) {
+    return { ok: false, reason: 'handoff_path_invalid' };
+  }
+  if (isAbsolute(trimmed)) {
+    return { ok: false, reason: 'handoff_path_must_be_relative' };
+  }
+  const normalizedRel = trimmed.replace(/\\/g, '/').replace(/^\.\//, '');
+  const segments = normalizedRel.split('/').filter((s) => s.length > 0);
+  if (segments.length === 0 || segments.some((s) => s === '.' || s === '..')) {
+    return { ok: false, reason: 'handoff_path_escape' };
+  }
+  if (segments.some((s) => isSecretFilename(s))) {
+    return { ok: false, reason: 'handoff_path_secret_rejected' };
+  }
+
+  let current = realProjectRoot;
+  for (const seg of segments) {
+    current = join(current, seg);
+    let stat;
+    try {
+      stat = lstatSync(current);
+    } catch (err) {
+      const code = (err as NodeJS.ErrnoException | undefined)?.code;
+      if (code === 'ENOENT') {
+        break;
+      }
+      return { ok: false, reason: 'handoff_path_stat_failed' };
+    }
+    if (stat.isSymbolicLink()) {
+      return { ok: false, reason: 'handoff_symlink_or_escape' };
+    }
+  }
+
+  const absPath = resolve(realProjectRoot, ...segments);
+  const relBack = relative(realProjectRoot, absPath);
+  if (!relBack || relBack.startsWith('..') || isAbsolute(relBack)) {
+    return { ok: false, reason: 'handoff_symlink_or_escape' };
+  }
+  return { ok: true, absPath, normalizedRel: segments.join('/') };
+}
+
+function readFileNoFollowIfExists(
+  realProjectRoot: string,
+  relPath: string,
+): {
+  readonly ok: true;
+  readonly exists: boolean;
+  readonly absPath: string;
+  readonly normalizedRel: string;
+  readonly content: string | null;
+  readonly buffer: Buffer | null;
+  readonly sha256: string | null;
+} | {
+  readonly ok: false;
+  readonly reason: string;
+} {
+  const checked = resolveNoFollowPathInsideRoot(realProjectRoot, relPath);
+  if (!checked.ok) return checked;
+
+  let fd: number | null = null;
+  try {
+    fd = openSync(checked.absPath, fsConstants.O_RDONLY | O_NOFOLLOW_FLAG);
+    const st = fstatSync(fd);
+    if (!st.isFile()) {
+      return { ok: false, reason: 'handoff_not_regular_file' };
+    }
+    const readSize = Math.min(st.size, MAX_SAFE_READ_BYTES);
+    const buf = Buffer.alloc(readSize);
+    let offset = 0;
+    while (offset < readSize) {
+      const bytesRead = readSync(fd, buf, offset, readSize - offset, offset);
+      if (bytesRead <= 0) break;
+      offset += bytesRead;
+    }
+    const finalBuf = offset === readSize ? buf : buf.subarray(0, offset);
+    const content = finalBuf.toString('utf8');
+    return {
+      ok: true,
+      exists: true,
+      absPath: checked.absPath,
+      normalizedRel: checked.normalizedRel,
+      content,
+      buffer: finalBuf,
+      sha256: sha256Hex(finalBuf),
+    };
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT') {
+      return {
+        ok: true,
+        exists: false,
+        absPath: checked.absPath,
+        normalizedRel: checked.normalizedRel,
+        content: null,
+        buffer: null,
+        sha256: null,
+      };
+    }
+    if (code === 'ELOOP') {
+      return { ok: false, reason: 'handoff_symlink_or_escape' };
+    }
+    return { ok: false, reason: 'handoff_read_failed' };
+  } finally {
+    if (fd !== null) {
+      try {
+        closeSync(fd);
+      } catch {
+        // Ignore close errors
+      }
+    }
+  }
+}
+
+function hasRequiredHandoffSections(content: string): boolean {
+  const trimmed = content.trim();
+  if (!trimmed) return false;
+  if (trimmed.includes(GENERATED_HANDOFF_MARKER)) return true;
+
+  const lower = trimmed.toLowerCase();
+  let matched = 0;
+  if (/(?:^|\n)#+\s*(goal|objective|目的|ゴール)/m.test(lower)) matched += 1;
+  if (/(?:^|\n)#+\s*(current position|status|progress|現状|状況)/m.test(lower)) matched += 1;
+  if (/(?:^|\n)#+\s*(next|todo|priority|次のタスク|残作業)/m.test(lower)) matched += 1;
+  if (/(?:^|\n)#+\s*(.*constraint|.*prohibition|.*rule|制約|禁止)/m.test(lower)) matched += 1;
+  if (/(?:^|\n)#+\s*(resume|uncommitted|handoff|再開|未コミット|引継ぎ)/m.test(lower)) matched += 1;
+  return matched >= 3;
+}
+
+export async function inspectGitWorktreeState(realProjectRoot: string): Promise<GitWorktreeState> {
+  let hasGitEntry = false;
+  try {
+    const st = lstatSync(join(realProjectRoot, '.git'));
+    hasGitEntry = st.isDirectory() || st.isFile();
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException | undefined)?.code;
+    if (code === 'ENOENT') {
+      return {
+        ok: true,
+        isGitRepo: false,
+        headCommit: null,
+        statusPorcelain: '',
+        hasConflicts: false,
+        conflictPaths: [],
+        summary: '(non-git workspace)',
+      };
+    }
+    return {
+      ok: false,
+      isGitRepo: false,
+      headCommit: null,
+      statusPorcelain: '',
+      hasConflicts: false,
+      conflictPaths: [],
+      summary: 'git_entry_stat_failed',
+      error: code ?? 'stat_failed',
+    };
+  }
+
+  if (!hasGitEntry) {
+    return {
+      ok: false,
+      isGitRepo: true,
+      headCommit: null,
+      statusPorcelain: '',
+      hasConflicts: false,
+      conflictPaths: [],
+      summary: 'git_entry_invalid',
+      error: 'git_entry_invalid',
+    };
+  }
+
+  const gitEnv = { ...process.env, GIT_OPTIONAL_LOCKS: '0' };
+  let statusPorcelain = '';
+  try {
+    const { stdout } = await execFileAsync('git', ['status', '--porcelain'], {
+      cwd: realProjectRoot,
+      timeout: 5_000,
+      maxBuffer: 2 * 1024 * 1024,
+      env: gitEnv,
+    });
+    statusPorcelain = stdout;
+  } catch (err) {
+    return {
+      ok: false,
+      isGitRepo: true,
+      headCommit: null,
+      statusPorcelain: '',
+      hasConflicts: false,
+      conflictPaths: [],
+      summary: 'git_status_failed',
+      error: redactSensitiveText(err instanceof Error ? err.message : 'git_status_failed'),
+    };
+  }
+
+  const lines = statusPorcelain
+    .split(/\r?\n/)
+    .map((l) => l.trimEnd())
+    .filter((l) => l.length > 0);
+  const conflictPaths: string[] = [];
+  for (const line of lines) {
+    const code = line.slice(0, 2);
+    if (GIT_CONFLICT_STATUS_CODES.has(code)) {
+      conflictPaths.push(line.slice(3).trim());
+    }
+  }
+
+  let headCommit: string | null = null;
+  try {
+    const { stdout } = await execFileAsync('git', ['rev-parse', '--short', 'HEAD'], {
+      cwd: realProjectRoot,
+      timeout: 5_000,
+      maxBuffer: 64 * 1024,
+      env: gitEnv,
+    });
+    const trimmed = stdout.trim();
+    if (/^[0-9a-f]{4,40}$/i.test(trimmed)) headCommit = trimmed;
+  } catch {
+    headCommit = null;
+  }
+
+  const headPart = headCommit ? `HEAD: ${headCommit}` : 'HEAD: (unborn)';
+  let summary: string;
+  if (lines.length === 0) {
+    summary = `${headPart}; clean`;
+  } else {
+    const sample = lines.slice(0, 12).map((l) => redactSensitiveText(l));
+    const more = lines.length > 12 ? `\n- ... (+${lines.length - 12} more)` : '';
+    const conflictNote =
+      conflictPaths.length > 0 ? ` (${conflictPaths.length} conflict(s))` : '';
+    summary = `${headPart}; ${lines.length} changed path(s)${conflictNote}\n${sample.map((s) => `- \`${s}\``).join('\n')}${more}`;
+  }
+
+  return {
+    ok: true,
+    isGitRepo: true,
+    headCommit,
+    statusPorcelain,
+    hasConflicts: conflictPaths.length > 0,
+    conflictPaths,
+    summary,
+  };
+}
+
+function isSettledWorkerSnapshot(w: OrchestrationWorkerSnapshot): boolean {
+  const outcome = (w.outcome ?? '').trim().toLowerCase();
+  if (
+    outcome === 'succeeded' ||
+    outcome === 'failed' ||
+    outcome === 'blocked' ||
+    outcome === 'completed' ||
+    outcome === 'cancelled'
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function isActiveWorkerSnapshot(w: OrchestrationWorkerSnapshot): boolean {
+  if (isSettledWorkerSnapshot(w)) return false;
+  const liveness = (w.liveness ?? '').trim().toLowerCase();
+  const activity = (w.activity ?? '').trim().toLowerCase();
+  if (
+    liveness === 'exited' ||
+    liveness === 'dead' ||
+    liveness === 'stopped' ||
+    liveness === 'completed'
+  ) {
+    return false;
+  }
+  if (activity === 'done' || activity === 'completed' || activity === 'cancelled') {
+    return false;
+  }
+  return true;
+}
+
+function isOpenGateRecord(g: OrchestrationGateRecord): boolean {
+  const status = (g.status ?? '').trim().toLowerCase();
+  return !(
+    status === 'closed' ||
+    status === 'resolved' ||
+    status === 'approved' ||
+    status === 'passed' ||
+    status === 'cancelled' ||
+    status === 'canceled' ||
+    status === 'dismissed'
+  );
+}
+
+function normalizeSettledOutcome(raw: string | null): SettledWorkerReport['outcome'] {
+  const lower = (raw ?? '').trim().toLowerCase();
+  if (lower === 'succeeded' || lower === 'completed' || lower === 'done') return 'succeeded';
+  if (lower === 'blocked') return 'blocked';
+  return 'failed';
+}
+
+function extractPreservedConstraintLines(realProjectRoot: string): readonly string[] {
+  const lines: string[] = [];
+  for (const rel of ['AGENTS.md', 'CLAUDE.md', 'GEMINI.md']) {
+    const read = readFileNoFollowIfExists(realProjectRoot, rel);
+    if (!read.ok || !read.exists || !read.content) continue;
+    lines.push(`Preserve project instructions from \`${rel}\` (never delete or weaken user rules).`);
+  }
+  if (lines.length === 0) {
+    lines.push('Preserve all user instructions, safety rules, permissions, and required skills.');
+  }
+  return lines;
+}
+
+function renderDocIndexMarkdown(
+  entries: Awaited<ReturnType<typeof buildDocSearchIndex>>['entries'],
+): string {
+  const lines: string[] = [
+    GENERATED_INDEX_MARKER,
+    '# Documentation Index',
+    '',
+  ];
+  for (const entry of entries) {
+    const headingSuffix =
+      entry.headings.length > 0 ? ` — ${entry.headings.slice(0, 4).join(' / ')}` : '';
+    lines.push(`- [${entry.path}](${entry.path}) (~${entry.approxTokens} tok)${headingSuffix}`);
+  }
+  lines.push('');
+  return lines.join('\n');
+}
+
+function findCoordinatorObservation(
+  binding: CoordinatorGenerationBinding,
+  observations: readonly ContextObservation[],
+): ContextObservation | null {
+  if (binding.coordinatorSessionId && binding.coordinatorSessionId.trim()) {
+    const exact = observations.find(
+      (o) => o.correlation.sessionId === binding.coordinatorSessionId,
+    );
+    if (exact) return exact;
+  }
+  if (binding.worktreeId && binding.worktreeId.trim()) {
+    const byWt = observations.find(
+      (o) =>
+        o.correlation.worktreeId === binding.worktreeId &&
+        o.correlation.provider === binding.provider,
+    );
+    if (byWt) return byWt;
+  }
+  if (binding.projectId && binding.projectId.trim()) {
+    const byProj = observations.find(
+      (o) =>
+        o.correlation.projectId === binding.projectId &&
+        o.correlation.role === 'coordinator' &&
+        o.correlation.provider === binding.provider,
+    );
+    if (byProj) return byProj;
+  }
+  return null;
+}
+
 export interface ContextGuardRuntimeDeps {
   readonly getState: () => PersistedGuardState;
   readonly setState: (next: PersistedGuardState) => void;
@@ -741,6 +1181,19 @@ export interface ContextGuardRuntimeDeps {
     readonly staleSafetyActive: boolean;
     readonly dryRun: boolean;
   };
+  /** Optional provider quota status gate for opt-in SemanticClassifier (Finding 1-2). */
+  readonly getProviderQuotaStatus?: (provider: string) => {
+    readonly blocked: boolean;
+    readonly reason: string | null;
+  };
+  /** Optional deterministic CLI runner override for opt-in SemanticClassifier (Finding 1-2). */
+  readonly semanticClassifierExecRunner?: ExecRunner;
+  /** Optional read-only git worktree inspector override (Findings 1-3 & 1-5). */
+  readonly inspectGitWorktreeState?: (realProjectRoot: string) => Promise<GitWorktreeState>;
+  /** Optional rotation checkpoint verifier override (Finding 1-5). */
+  readonly verifyRotationCheckpoint?: (
+    record: GenerationRotationRecord,
+  ) => Promise<RotationCheckpointVerification>;
   readonly listWorkersStrict?: () => Promise<StrictListResult<OrchestrationWorkerSnapshot>>;
   readonly listSessionsStrict?: () => Promise<StrictListResult<{ orcaSessionId: string; state: string | null }>>;
   readonly listRunTasksStrict?: (runId: string) => Promise<StrictListResult<OrchestrationTaskRecord>>;
@@ -809,7 +1262,9 @@ export interface ContextGuardRuntime {
   }) => readonly ContextObservation[];
   readonly getObservations: () => readonly ContextObservation[];
   readonly buildSummary: () => ContextGuardDashboardSummary;
-  /** Async: drives the Option B cooperative lifecycle (drain re-check, retirement, launch). */
+  /** Async: drives continuous handoff sync & unattended first-time migration for opted-in projects. */
+  readonly reconcileProjectHandoffs: (now: number) => Promise<void>;
+  /** Async: drives autonomous rotation evaluation & Option B cooperative lifecycle. */
   readonly reconcileRotations: (now: number) => Promise<void>;
   readonly handleSetConfig: (input: unknown) => Promise<DashboardSnapshot>;
   readonly handleRunMigrationDryRun: (input: unknown) => Promise<{
@@ -907,6 +1362,594 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
   >();
   let latestObservations: readonly ContextObservation[] = [];
   let zeroChangeSkips = 0;
+  const handoffControllers = new Map<string, HandoffSyncController>();
+  const projectHandoffStates = new Map<string, HandoffState>();
+  let handoffReconcileInFlight = false;
+  const inspectGitState = deps.inspectGitWorktreeState ?? inspectGitWorktreeState;
+
+  const getHandoffController = (realRoot: string): HandoffSyncController => {
+    let ctrl = handoffControllers.get(realRoot);
+    if (!ctrl) {
+      ctrl = new HandoffSyncController({ debounceMs: 0 });
+      handoffControllers.set(realRoot, ctrl);
+    }
+    return ctrl;
+  };
+
+  const resolveSemanticClassifierConfig = (
+    cgCfg: ContextGuardConfig,
+    override: ProjectContextGuardOverride | null,
+  ): SemanticClassifierConfig | undefined => override?.semanticClassifier ?? cgCfg.semanticClassifier;
+
+  const createMigrationSemanticClassifier = (
+    realRoot: string,
+    override: ProjectContextGuardOverride | null,
+  ) => {
+    const state = deps.getState();
+    const cgCfg = getContextGuardConfig(state);
+    const cfg = resolveSemanticClassifierConfig(cgCfg, override);
+    if (!cfg || cfg.enabled !== true) return undefined;
+    const targetProviderNorm = normalizeQuotaProviderId(cfg.policy.provider);
+    return createLightweightSemanticClassifier({
+      config: {
+        ...cfg,
+        dryRunForbidsAi: cfg.dryRunForbidsAi === true || state.config.dryRun === true,
+      },
+      ...(deps.semanticClassifierExecRunner ? { execRunner: deps.semanticClassifierExecRunner } : {}),
+      checkQuotaAndSafety: () => {
+        const latestState = deps.getState();
+        if (latestState.config.dryRun) {
+          return { allowed: false, reason: 'dry_run_forbids_ai' };
+        }
+        const gate = evaluateSharedSafetyGate(
+          buildSafetyGateForProject('migration', realRoot, null, true),
+        );
+        if (!gate.allowed) {
+          return { allowed: false, reason: gate.blockingReason ?? gate.detail };
+        }
+        // Check quota latches directly as defense-in-depth
+        for (const latch of Object.values(latestState.quotaLatches)) {
+          if (!latch.latched) continue;
+          const latchProvider = latch.provider ? normalizeQuotaProviderId(latch.provider) : '';
+          const keyPrefix = normalizeQuotaProviderId(latch.quotaKey.split(':')[0] ?? '');
+          if (latchProvider === targetProviderNorm || keyPrefix === targetProviderNorm) {
+            return { allowed: false, reason: `quota_latched:${latch.quotaKey}` };
+          }
+        }
+        if (deps.getProviderQuotaStatus) {
+          const qs = deps.getProviderQuotaStatus(cfg.policy.provider);
+          if (qs.blocked) {
+            return { allowed: false, reason: qs.reason ?? 'provider_quota_blocked' };
+          }
+        }
+        return { allowed: true };
+      },
+    });
+  };
+
+  const resolveManagedHandoffPath = (realRoot: string): string => {
+    const mig = deps.getState().projectMigrations?.[realRoot];
+    if (mig?.managedHandoffPath && mig.managedHandoffPath.trim()) {
+      const checked = resolveNoFollowPathInsideRoot(realRoot, mig.managedHandoffPath);
+      if (checked.ok) return checked.normalizedRel;
+    }
+    const defaultRead = readFileNoFollowIfExists(realRoot, 'docs/HANDOFF.md');
+    if (defaultRead.ok && !defaultRead.exists) {
+      return 'docs/HANDOFF.md';
+    }
+    if (
+      defaultRead.ok &&
+      defaultRead.exists &&
+      defaultRead.content &&
+      (defaultRead.content.includes(GENERATED_HANDOFF_MARKER) ||
+        defaultRead.content.includes(DEFAULT_STATIC_BOOT_PREFIX))
+    ) {
+      return 'docs/HANDOFF.md';
+    }
+    return 'docs/USAGE_GUARD_HANDOFF.md';
+  };
+
+  const resolveOwnedIndexPath = (realRoot: string): string | null => {
+    const idxRead = readFileNoFollowIfExists(realRoot, 'docs/DOC_INDEX.md');
+    if (
+      idxRead.ok &&
+      idxRead.exists &&
+      idxRead.content &&
+      idxRead.content.includes(GENERATED_INDEX_MARKER)
+    ) {
+      return 'docs/DOC_INDEX.md';
+    }
+    return null;
+  };
+
+  const buildInitialHandoffState = (realRoot: string): HandoffState => ({
+    goal: `Maintain verified continuity for ${basename(realRoot) || realRoot}.`,
+    currentPosition: 'Active coordinated session.',
+    completedItems: [],
+    inProgressItems: [],
+    todoItems: [],
+    nextPriorityTasks: [],
+    dependenciesAndBlockers: [],
+    decisionsWithRationale: [],
+    userConstraintsAndProhibitions: extractPreservedConstraintLines(realRoot),
+    changedFilesAndRefs: [],
+    verificationStatus: {
+      passedTests: [],
+      remainingChecks: [],
+    },
+    uncommittedState: '(not inspected yet)',
+    resumeInstructions:
+      'Read this managed handoff document, inspect `git status`, verify active tasks/blockers, and continue without duplicating settled work.',
+    archivePath: 'docs/archive/completed-tasks.md',
+    ingestedDispatchIds: [],
+    ingestedTaskIds: [],
+  });
+
+  const syncSingleProjectHandoff = async (
+    realRoot: string,
+    now: number,
+    options?: { readonly allowAutoMigrate?: boolean },
+  ): Promise<{
+    readonly synced: boolean;
+    readonly written: boolean;
+    readonly skippedNoOp: boolean;
+    readonly handoffPath: string | null;
+    readonly contentHash: string | null;
+  }> => {
+    const state = deps.getState();
+    const cgCfg = getContextGuardConfig(state);
+    const override = resolveProjectOverrideForRoot(cgCfg, realRoot);
+    if (!override || override.mode !== 'active' || override.approvedMigration !== true) {
+      return { synced: false, written: false, skippedNoOp: false, handoffPath: null, contentHash: null };
+    }
+    if (state.config.dryRun) {
+      return { synced: false, written: false, skippedNoOp: false, handoffPath: null, contentHash: null };
+    }
+    const gate = evaluateSharedSafetyGate(
+      buildSafetyGateForProject('migration', realRoot, null, true),
+    );
+    if (!gate.allowed) {
+      return { synced: false, written: false, skippedNoOp: false, handoffPath: null, contentHash: null };
+    }
+
+    // 1. Unattended first-time migration after explicit project opt-in
+    if (options?.allowAutoMigrate !== false) {
+      const mig = deps.getState().projectMigrations?.[realRoot];
+      if (!mig || mig.status === 'unscanned' || mig.status === 'dry_run_ready') {
+        try {
+          if (!cachedPlans.has(realRoot) || !mig || mig.status === 'unscanned') {
+            await handleRunMigrationDryRun({ projectRoot: realRoot });
+          }
+          const postDryGate = evaluateSharedSafetyGate(
+            buildSafetyGateForProject('migration', realRoot, null, true),
+          );
+          if (postDryGate.allowed && !deps.getState().config.dryRun) {
+            await handleApplyMigration({ projectRoot: realRoot });
+          }
+        } catch (err) {
+          deps.getAudit().record({
+            eventKind: 'conflict_guard',
+            targetRef: basename(realRoot) || realRoot,
+            reasonCodes: ['auto_migration_failed'],
+            outcome: `Automatic opt-in migration failed: ${safeErrorText(err, 'migration_failed')}`,
+            dryRun: false,
+          });
+          await deps.persistState(nowFn());
+          return { synced: false, written: false, skippedNoOp: false, handoffPath: null, contentHash: null };
+        }
+      }
+    }
+
+    // 2. Collect settled workers, Run tasks, open gates, and real read-only git state
+    const bindings = deps.rotationEngine.listCoordinatorBindings().filter((b) => {
+      if (b.status === 'retired') return false;
+      const bRoot = extractWorkspacePathFromWorktreeId(b.worktreeId);
+      if (!bRoot) return false;
+      try {
+        return realpathSync(resolve(bRoot)) === realRoot;
+      } catch {
+        return false;
+      }
+    });
+    const runIds = new Set(bindings.map((b) => b.runId));
+
+    const settledReports: SettledWorkerReport[] = [];
+    if (deps.listWorkersStrict) {
+      try {
+        const wRes = await deps.listWorkersStrict();
+        if (wRes.ok) {
+          for (const w of wRes.items) {
+            let belongsToProject = runIds.has(w.runId);
+            if (!belongsToProject) {
+              const wPath = extractWorkspacePathFromWorktreeId(w.worktreeId);
+              if (wPath) {
+                try {
+                  belongsToProject = realpathSync(resolve(wPath)) === realRoot;
+                } catch {
+                  belongsToProject = false;
+                }
+              }
+            }
+            if (!belongsToProject || !isSettledWorkerSnapshot(w)) continue;
+            settledReports.push({
+              dispatchId: w.dispatchId,
+              ...(w.taskId ? { taskId: w.taskId } : {}),
+              ...(w.role ? { role: w.role } : {}),
+              outcome: normalizeSettledOutcome(w.outcome),
+              summary: redactSensitiveText(
+                `${w.agent ?? 'worker'} ${w.outcome ?? 'settled'}${w.taskId ? ` on task ${w.taskId}` : ''}`,
+              ),
+            });
+          }
+        }
+      } catch {
+        // Best-effort read; never crash handoff sync
+      }
+    }
+
+    const inProgressItems: HandoffTaskItem[] = [];
+    const todoItems: HandoffTaskItem[] = [];
+    const openGateLines: string[] = [];
+    for (const runId of runIds) {
+      if (deps.listRunTasksStrict) {
+        try {
+          const tRes = await deps.listRunTasksStrict(runId);
+          if (tRes.ok) {
+            for (const t of tRes.items) {
+              const st = t.status.trim().toLowerCase();
+              if (st === 'in_progress' || st === 'running' || st === 'active' || st === 'working') {
+                inProgressItems.push({
+                  id: t.id,
+                  title: redactSensitiveText(t.title ?? t.id),
+                  status: 'in_progress',
+                  taskId: t.id,
+                });
+              } else if (st === 'pending' || st === 'todo' || st === 'ready' || st === 'open' || st === 'queued') {
+                todoItems.push({
+                  id: t.id,
+                  title: redactSensitiveText(t.title ?? t.id),
+                  status: 'todo',
+                  taskId: t.id,
+                });
+              }
+            }
+          }
+        } catch {
+          // Best-effort read
+        }
+      }
+      if (deps.listRunGatesStrict) {
+        try {
+          const gRes = await deps.listRunGatesStrict(runId);
+          if (gRes.ok) {
+            for (const g of gRes.items) {
+              if (!isOpenGateRecord(g)) continue;
+              openGateLines.push(
+                `Open gate \`${g.id}\` (${g.status})${g.title ? `: ${redactSensitiveText(g.title)}` : ''}`,
+              );
+            }
+          }
+        } catch {
+          // Best-effort read
+        }
+      }
+    }
+
+    const gitState = await inspectGitState(realRoot);
+    const prevState = projectHandoffStates.get(realRoot) ?? buildInitialHandoffState(realRoot);
+    const ingested = ingestSettledWorkerResults(prevState, settledReports);
+    const mergedBlockers = Array.from(
+      new Set([...ingested.state.dependenciesAndBlockers, ...openGateLines]),
+    );
+    const updatedState: HandoffState = {
+      ...ingested.state,
+      currentPosition:
+        inProgressItems.length > 0
+          ? `${inProgressItems.length} task(s) in progress; ${ingested.state.completedItems.length} completed item(s) recorded.`
+          : todoItems.length > 0
+            ? `At task boundary: ${todoItems.length} remaining task(s); ${ingested.state.completedItems.length} completed item(s) recorded.`
+            : `${ingested.state.completedItems.length} completed item(s) recorded; no open tasks.`,
+      inProgressItems,
+      todoItems,
+      nextPriorityTasks: todoItems.slice(0, 5),
+      dependenciesAndBlockers: mergedBlockers,
+      userConstraintsAndProhibitions: extractPreservedConstraintLines(realRoot),
+      uncommittedState: gitState.ok ? gitState.summary : `git_status_unverified (${gitState.error ?? 'unknown'})`,
+      archivePath: 'docs/archive/completed-tasks.md',
+    };
+    projectHandoffStates.set(realRoot, updatedState);
+
+    // 3. Archive overflow completed items + render deterministically (zero AI calls!)
+    const archiveRelPath = 'docs/archive/completed-tasks.md';
+    const archived = archiveCompletedTasks(updatedState.completedItems, {
+      archivePath: archiveRelPath,
+      keepRecentCount: 5,
+    });
+    const rendered = renderCoordinatorHandoff(updatedState, {
+      softTokenBudget: cgCfg.softHandoffTokenBudget,
+      staticPrefix: DEFAULT_STATIC_BOOT_PREFIX,
+      archivePath: archiveRelPath,
+      maxCompletedInline: 5,
+    });
+
+    const allArchived = rendered.archivedCompletedItems.length > 0
+      ? rendered.archivedCompletedItems
+      : archived.archivedItems;
+    const archiveOutput = allArchived.length > archived.archivedItems.length
+      ? archiveCompletedTasks(allArchived, {
+          archivePath: archiveRelPath,
+          keepRecentCount: 0,
+        })
+      : archived;
+
+    const finalContent = `${rendered.staticPrefix}\n\n${GENERATED_HANDOFF_MARKER}\n${rendered.dynamicBody}\n`;
+    const finalHash = sha256Hex(finalContent);
+    const relHandoffPath = resolveManagedHandoffPath(realRoot);
+    const absHandoffCheck = resolveNoFollowPathInsideRoot(realRoot, relHandoffPath);
+    if (!absHandoffCheck.ok) {
+      return { synced: false, written: false, skippedNoOp: false, handoffPath: null, contentHash: null };
+    }
+
+    const ctrl = getHandoffController(realRoot);
+    let anyWritten = false;
+
+    if (allArchived.length > 0) {
+      const archiveCheck = resolveNoFollowPathInsideRoot(realRoot, archiveRelPath);
+      if (archiveCheck.ok) {
+        const archiveRes = await ctrl.syncContent(archiveCheck.absPath, archiveOutput.archiveMarkdown);
+        if (archiveRes.written) anyWritten = true;
+      }
+    }
+
+    const syncRes = await ctrl.syncContent(absHandoffCheck.absPath, finalContent, finalHash);
+    if (syncRes.written) {
+      anyWritten = true;
+    } else if (syncRes.skippedNoOp) {
+      zeroChangeSkips += 1;
+    }
+
+    // Update docs/DOC_INDEX.md only if Usage Guard owns it
+    const ownedIndexRel = resolveOwnedIndexPath(realRoot);
+    if (ownedIndexRel && anyWritten) {
+      try {
+        const idxCheck = resolveNoFollowPathInsideRoot(realRoot, ownedIndexRel);
+        if (idxCheck.ok) {
+          const index = await buildDocSearchIndex(realRoot, { now: () => 0 });
+          const idxMd = renderDocIndexMarkdown(index.entries);
+          await ctrl.syncContent(idxCheck.absPath, idxMd);
+        }
+      } catch {
+        // Best-effort index refresh
+      }
+    }
+
+    if (syncRes.written) {
+      const latestMig = deps.getState().projectMigrations?.[realRoot];
+      updateMigrationRecord(realRoot, {
+        projectRoot: realRoot,
+        lastDryRunAt: latestMig?.lastDryRunAt ?? null,
+        lastAppliedAt: latestMig?.lastAppliedAt ?? now,
+        backupManifestPath: latestMig?.backupManifestPath ?? null,
+        lastHandoffHash: syncRes.contentHash,
+        managedHandoffPath: absHandoffCheck.normalizedRel,
+        status: latestMig?.status ?? 'migrated',
+        lastError: null,
+      });
+      await deps.persistState(nowFn());
+    }
+
+    return {
+      synced: true,
+      written: syncRes.written,
+      skippedNoOp: syncRes.skippedNoOp,
+      handoffPath: absHandoffCheck.normalizedRel,
+      contentHash: syncRes.contentHash,
+    };
+  };
+
+  const reconcileProjectHandoffs = async (now: number): Promise<void> => {
+    if (handoffReconcileInFlight) return;
+    handoffReconcileInFlight = true;
+    try {
+      const state = deps.getState();
+      const cgCfg = getContextGuardConfig(state);
+      const allowedRoots = deps.getAllowedWorkspaceRoots();
+      const seenRoots = new Set<string>();
+      for (const [overrideKey, override] of Object.entries(cgCfg.projectOverrides)) {
+        if (override.mode !== 'active' || override.approvedMigration !== true) continue;
+        const check = validateAllowedProjectRoot(overrideKey, allowedRoots);
+        if (!check.ok || !check.realPath) continue;
+        if (seenRoots.has(check.realPath)) continue;
+        seenRoots.add(check.realPath);
+        await syncSingleProjectHandoff(check.realPath, now, { allowAutoMigrate: true });
+      }
+    } finally {
+      handoffReconcileInFlight = false;
+    }
+  };
+
+  const defaultVerifyRotationCheckpoint = async (
+    record: GenerationRotationRecord,
+  ): Promise<RotationCheckpointVerification> => {
+    const rawWsPath = extractWorkspacePathFromWorktreeId(record.worktreeId);
+    if (!rawWsPath) {
+      return {
+        ok: false,
+        handoffPath: null,
+        handoffHash: null,
+        uncommittedStateVerified: false,
+        hasUncommittedConflicts: false,
+        reason: 'checkpoint_worktree_invalid:missing_worktree_path',
+      };
+    }
+    const rootCheck = validateAllowedProjectRoot(rawWsPath, deps.getAllowedWorkspaceRoots());
+    if (!rootCheck.ok || !rootCheck.realPath) {
+      return {
+        ok: false,
+        handoffPath: null,
+        handoffHash: null,
+        uncommittedStateVerified: false,
+        hasUncommittedConflicts: false,
+        reason: `checkpoint_worktree_invalid:${rootCheck.reason ?? 'unknown'}`,
+      };
+    }
+    const realRoot = rootCheck.realPath;
+
+    // If continuous handoff sync is opted in & allowed, flush the managed handoff first
+    const cgCfg = getContextGuardConfig(deps.getState());
+    const override = resolveProjectOverrideForRoot(cgCfg, realRoot);
+    if (
+      override?.mode === 'active' &&
+      override.approvedMigration === true &&
+      !deps.getState().config.dryRun &&
+      evaluateSharedSafetyGate(buildSafetyGateForProject('migration', realRoot, null, true)).allowed
+    ) {
+      await syncSingleProjectHandoff(realRoot, nowFn(), { allowAutoMigrate: false });
+    }
+
+    // Resolve candidate handoff file path (NEVER invent a hash or fall back to fake text!)
+    const mig = deps.getState().projectMigrations?.[realRoot];
+    const candidateRelPaths: string[] = [];
+    if (record.requestedHandoffPath && record.requestedHandoffPath.trim()) {
+      candidateRelPaths.push(record.requestedHandoffPath.trim());
+    } else if (mig?.managedHandoffPath && mig.managedHandoffPath.trim()) {
+      candidateRelPaths.push(mig.managedHandoffPath.trim());
+    } else {
+      candidateRelPaths.push('docs/HANDOFF.md', 'docs/USAGE_GUARD_HANDOFF.md');
+    }
+
+    let resolvedRelPath: string | null = null;
+    let handoffContent: string | null = null;
+    let actualSha256: string | null = null;
+
+    for (const rel of candidateRelPaths) {
+      const readRes = readFileNoFollowIfExists(realRoot, rel);
+      if (!readRes.ok) {
+        return {
+          ok: false,
+          handoffPath: null,
+          handoffHash: null,
+          uncommittedStateVerified: false,
+          hasUncommittedConflicts: false,
+          reason: readRes.reason,
+        };
+      }
+      if (readRes.exists) {
+        resolvedRelPath = readRes.normalizedRel;
+        handoffContent = readRes.content;
+        actualSha256 = readRes.sha256;
+        break;
+      }
+    }
+
+    if (!resolvedRelPath || handoffContent === null || actualSha256 === null) {
+      return {
+        ok: false,
+        handoffPath: candidateRelPaths[0] ?? null,
+        handoffHash: null,
+        uncommittedStateVerified: false,
+        hasUncommittedConflicts: false,
+        reason: 'handoff_file_missing',
+      };
+    }
+
+    if (!handoffContent.trim()) {
+      return {
+        ok: false,
+        handoffPath: resolvedRelPath,
+        handoffHash: null,
+        uncommittedStateVerified: false,
+        hasUncommittedConflicts: false,
+        reason: 'handoff_file_empty',
+      };
+    }
+
+    if (!hasRequiredHandoffSections(handoffContent)) {
+      return {
+        ok: false,
+        handoffPath: resolvedRelPath,
+        handoffHash: null,
+        uncommittedStateVerified: false,
+        hasUncommittedConflicts: false,
+        reason: 'handoff_sections_incomplete',
+      };
+    }
+
+    if (record.requestedHandoffHash && record.requestedHandoffHash.trim()) {
+      if (normalizeDigestForCompare(actualSha256) !== normalizeDigestForCompare(record.requestedHandoffHash)) {
+        return {
+          ok: false,
+          handoffPath: resolvedRelPath,
+          handoffHash: null,
+          uncommittedStateVerified: false,
+          hasUncommittedConflicts: false,
+          reason: 'handoff_hash_mismatch',
+        };
+      }
+    }
+
+    const gitState = await inspectGitState(realRoot);
+    if (!gitState.ok) {
+      return {
+        ok: false,
+        handoffPath: resolvedRelPath,
+        handoffHash: actualSha256,
+        uncommittedStateVerified: false,
+        hasUncommittedConflicts: false,
+        reason: 'uncommitted_state_unverified',
+      };
+    }
+
+    if (gitState.hasConflicts) {
+      return {
+        ok: false,
+        handoffPath: resolvedRelPath,
+        handoffHash: actualSha256,
+        uncommittedStateVerified: true,
+        hasUncommittedConflicts: true,
+        reason: 'uncommitted_conflicts_present',
+      };
+    }
+
+    return {
+      ok: true,
+      handoffPath: resolvedRelPath,
+      handoffHash: actualSha256,
+      uncommittedStateVerified: true,
+      hasUncommittedConflicts: false,
+      reason: 'verified',
+    };
+  };
+
+  const verifyCheckpoint = deps.verifyRotationCheckpoint ?? defaultVerifyRotationCheckpoint;
+
+  const resolveProjectOverrideForRoot = (
+    cgCfg: ContextGuardConfig,
+    projectKey: string | null,
+  ): ProjectContextGuardOverride | null => {
+    if (!projectKey) return null;
+    const direct = getProjectOverride(cgCfg, projectKey);
+    if (direct) return direct;
+    // Match canonicalized key if caller registered symlink/non-normalized absolute path (e.g. macOS /var vs /private/var).
+    // NEVER match by bare basename across workspaces!
+    if (isAbsolute(projectKey)) {
+      let targetReal: string;
+      try {
+        targetReal = realpathSync(resolve(projectKey));
+      } catch {
+        return null;
+      }
+      for (const [key, val] of Object.entries(cgCfg.projectOverrides)) {
+        if (!isAbsolute(key)) continue;
+        try {
+          if (realpathSync(resolve(key)) === targetReal) return val;
+        } catch {
+          // Ignore stale paths
+        }
+      }
+    }
+    return null;
+  };
 
   const buildSafetyGateForProject = (
     operation: SharedSafetyGateInput['operation'],
@@ -916,7 +1959,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
   ): SharedSafetyGateInput => {
     const state = deps.getState();
     const cgCfg = getContextGuardConfig(state);
-    const override = getProjectOverride(cgCfg, projectId);
+    const override = resolveProjectOverrideForRoot(cgCfg, projectId);
     const flags = deps.getSafetyFlagsForProject(projectId, runId);
     return {
       operation,
@@ -1271,21 +2314,12 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     });
   };
 
-  const prepareRotationCandidate = (record: GenerationRotationRecord): RotationTransitionResult => {
-    const state = deps.getState();
-    const wsPath = extractWorkspacePathFromWorktreeId(record.worktreeId);
-    const mig =
-      (wsPath ? state.projectMigrations?.[wsPath] : undefined) ?? state.projectMigrations?.[record.projectId];
-    // The handoff location journaled at request time wins: the drain usually spans several ticks,
-    // so the RPC that created the rotation is typically no longer on the stack here.
-    const requestedPath = record.requestedHandoffPath;
-    const handoffPath = requestedPath ? requestedPath : 'docs/HANDOFF.md';
-    const requestedHash = record.requestedHandoffHash;
-    const handoffHash = requestedHash
-      ? requestedHash
-      : mig?.lastHandoffHash ?? sha256Hex(`pending:${record.projectId}:${record.oldRunId}`);
+  const prepareRotationCandidate = async (
+    record: GenerationRotationRecord,
+  ): Promise<RotationTransitionResult> => {
+    const verification = await verifyCheckpoint(record);
     const binding = deps.rotationEngine.getCoordinatorBinding(record.projectId, record.oldRunId);
-    return deps.rotationEngine.prepareCandidate({
+    const res = deps.rotationEngine.prepareCandidate({
       rotationId: record.rotationId,
       generation: record.fromGeneration,
       safetyGate: rotationSafetyGateFor(record),
@@ -1298,15 +2332,26 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         model: binding?.model ?? null,
         effort: binding?.effort ?? null,
         surface: binding?.surface ?? 'chat',
-        handoffPath,
-        handoffHash,
-        uncommittedStateVerified: true,
+        handoffPath: verification.handoffPath,
+        handoffHash: verification.handoffHash,
+        uncommittedStateVerified: verification.uncommittedStateVerified,
+        hasUncommittedConflicts: verification.hasUncommittedConflicts,
         safeRetirementFenceCapability: isCooperativeEligible(record)
           ? 'cooperative_now_fence'
           : 'manual_confirmation_required',
       },
       now: nowFn(),
     });
+    if (!verification.ok) {
+      auditHoldOnce(
+        record.rotationId,
+        `checkpoint_verify:${verification.reason}`,
+        verification.reason,
+        `Rotation checkpoint verification failed closed: ${verification.reason}`,
+      );
+      return { ok: false, record: res.record, reason: verification.reason };
+    }
+    return res;
   };
 
   /**
@@ -1779,7 +2824,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
             next = await runDrainCheck(before);
             break;
           case 'checkpoint_verified':
-            next = prepareRotationCandidate(before);
+            next = await prepareRotationCandidate(before);
             break;
           case 'candidate_prepared':
             next = await advanceCandidate(before);
@@ -1874,6 +2919,175 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         await deps.persistState(now);
       }
     }
+
+    // Autonomous rotation economics evaluation (Finding 1-4):
+    // Trigger ONLY when evaluateRotationEconomics returns 'rotate_at_boundary' at a verified
+    // task/phase boundary with positive net benefit and all safety gates allowing rotation.
+    if (
+      deps.listWorkersStrict &&
+      deps.listSessionsStrict &&
+      deps.listRunTasksStrict &&
+      deps.listRunGatesStrict
+    ) {
+      const stateNow = deps.getState();
+      const cgCfg = getContextGuardConfig(stateNow);
+      const activeRotations = deps.rotationEngine.listRotations();
+
+      for (const binding of deps.rotationEngine.listCoordinatorBindings()) {
+        if (binding.status !== 'active') continue;
+        if (deps.rotationEngine.isRunRetired(binding.runId)) continue;
+        const hasOpenRotation = activeRotations.some(
+          (r) =>
+            r.projectId === binding.projectId &&
+            r.oldRunId === binding.runId &&
+            r.phase !== 'committed' &&
+            r.phase !== 'rolled_back',
+        );
+        if (hasOpenRotation) continue;
+
+        const override = getProjectOverride(cgCfg, binding.projectId);
+        if (!override || override.mode !== 'active' || override.allowAutoRotation !== true) continue;
+
+        const gate = evaluateSharedSafetyGate(
+          buildSafetyGateForProject('rotation', binding.projectId, binding.runId, true),
+        );
+        if (!gate.allowed) continue;
+
+        const obs = findCoordinatorObservation(binding, latestObservations);
+        if (!obs) continue;
+
+        const [wRes, sRes, tRes, gRes] = await Promise.all([
+          deps.listWorkersStrict(),
+          deps.listSessionsStrict(),
+          deps.listRunTasksStrict(binding.runId),
+          deps.listRunGatesStrict(binding.runId),
+        ]);
+        if (!wRes.ok || !sRes.ok || !tRes.ok || !gRes.ok) continue;
+
+        const activeRunWorkers = wRes.items.filter(
+          (w) => w.runId === binding.runId && isActiveWorkerSnapshot(w),
+        );
+        const openRunGates = gRes.items.filter(isOpenGateRecord);
+        const matchedSession = binding.coordinatorSessionId
+          ? sRes.items.find((s) => s.orcaSessionId === binding.coordinatorSessionId)
+          : undefined;
+        const sessionState = (matchedSession?.state ?? '').trim().toLowerCase();
+        const repeatedCompactions = (obs.compactionCount ?? 0) >= 2;
+        const sessionAtCleanBoundary =
+          sessionState === 'done' ||
+          sessionState === 'idle' ||
+          (repeatedCompactions && sessionState !== 'unknown' && sessionState !== '');
+
+        const completedTasks = tRes.items.filter((t) => {
+          const st = t.status.trim().toLowerCase();
+          return st === 'completed' || st === 'done' || st === 'succeeded';
+        });
+        const inProgressTasks = tRes.items.filter((t) => {
+          const st = t.status.trim().toLowerCase();
+          return st === 'in_progress' || st === 'running' || st === 'active' || st === 'working';
+        });
+        const remainingTasks = tRes.items.filter((t) => {
+          const st = t.status.trim().toLowerCase();
+          return st === 'pending' || st === 'todo' || st === 'ready' || st === 'open' || st === 'queued';
+        });
+
+        const atTaskBoundary =
+          activeRunWorkers.length === 0 &&
+          openRunGates.length === 0 &&
+          inProgressTasks.length === 0 &&
+          sessionAtCleanBoundary;
+
+        let taskRelatedness: TaskRelatedness = 'unknown';
+        if (inProgressTasks.length > 0) {
+          taskRelatedness = 'same_task';
+        } else if (completedTasks.length > 0 && remainingTasks.length > 0) {
+          taskRelatedness = 'independent_task';
+        } else if (completedTasks.length > 0 && remainingTasks.length === 0) {
+          taskRelatedness = 'independent_task';
+        } else if (remainingTasks.length > 0 && completedTasks.length === 0) {
+          taskRelatedness = 'same_task';
+        }
+
+        const remainingWorkEstimate: RemainingWorkEstimate =
+          remainingTasks.length >= 3
+            ? 'high'
+            : remainingTasks.length >= 1
+              ? 'medium'
+              : tRes.items.length > 0
+                ? 'low'
+                : 'unknown';
+
+        // Measure actual managed handoff token cost when present on disk
+        let handoffCost = 2_000;
+        const rawWs = extractWorkspacePathFromWorktreeId(binding.worktreeId);
+        if (rawWs) {
+          const rootCheck = validateAllowedProjectRoot(rawWs, deps.getAllowedWorkspaceRoots());
+          if (rootCheck.ok && rootCheck.realPath) {
+            const relHandoff = resolveManagedHandoffPath(rootCheck.realPath);
+            const hRead = readFileNoFollowIfExists(rootCheck.realPath, relHandoff);
+            if (hRead.ok && hRead.exists && hRead.content) {
+              handoffCost = Math.max(100, estimateTokens(hRead.content));
+            }
+          }
+        }
+
+        const currentCtx = obs.currentContextTokens;
+        const remainingTurns =
+          remainingWorkEstimate === 'high'
+            ? 10
+            : remainingWorkEstimate === 'medium'
+              ? 5
+              : remainingWorkEstimate === 'low'
+                ? 1
+                : null;
+        const hasCosts = currentCtx !== null && currentCtx > 0 && remainingTurns !== null;
+        const launchCost = obs.costMetrics?.launchTokens ?? 1_500;
+        const cacheRebuildCost =
+          obs.cache.confidence === 'unknown'
+            ? handoffCost + launchCost
+            : Math.round((obs.cache.cacheReadTokens ?? 0) * 0.25);
+        const reResearchCost =
+          taskRelatedness === 'same_task' && currentCtx !== null
+            ? Math.round(currentCtx * 0.25)
+            : 1_500;
+        const drainWaitPenalty = 500;
+
+        const economicsInput: RotationEconomicsInput = {
+          context: obs,
+          atTaskBoundary,
+          taskRelatedness,
+          harness: binding.harness,
+          provider: binding.provider,
+          remainingWorkEstimate,
+          expectedContinueCost: hasCosts ? currentCtx * remainingTurns : null,
+          expectedFreshCost: hasCosts ? (handoffCost + launchCost) * remainingTurns : null,
+          handoffCost: hasCosts ? handoffCost : null,
+          launchCost: hasCosts ? launchCost : null,
+          reResearchCost: hasCosts ? reResearchCost : null,
+          cacheRebuildCost: hasCosts ? cacheRebuildCost : null,
+          drainWaitPenalty: hasCosts ? drainWaitPenalty : null,
+        };
+
+        const assessment = evaluateRotationEconomics(economicsInput);
+        if (assessment.recommendedAction === 'rotate_at_boundary') {
+          auditRotation(
+            `${binding.projectId}:${binding.runId}`,
+            [
+              'autonomous_rotation_triggered',
+              `confidence=${assessment.confidence}`,
+              `profile=${assessment.providerCacheProfileId}`,
+            ],
+            `Autonomous rotation triggered at boundary (netBenefit=${assessment.estimatedNetBenefit ?? 'unknown'}, confidence=${assessment.confidence}, cacheFallback=${assessment.usedCacheFallback})`,
+            false,
+          );
+          await handleRequestRotation({
+            projectId: binding.projectId,
+            runId: binding.runId,
+            reason: 'context_pressure',
+          });
+        }
+      }
+    }
   };
 
   const handleSetConfig: ContextGuardRuntime['handleSetConfig'] = async (input) => {
@@ -1898,6 +3112,9 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           ? Math.round(req.softHandoffTokenBudget)
           : current.softHandoffTokenBudget,
       projectOverrides: { ...current.projectOverrides },
+      ...(current.semanticClassifier !== undefined
+        ? { semanticClassifier: current.semanticClassifier }
+        : {}),
     };
 
     if (typeof req.projectId === 'string' && req.projectId.trim()) {
@@ -1918,6 +3135,9 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           : prev?.excludedPaths !== undefined
             ? { excludedPaths: prev.excludedPaths }
             : {}),
+        ...(prev?.semanticClassifier !== undefined
+          ? { semanticClassifier: prev.semanticClassifier }
+          : {}),
       };
       nextConfig = {
         ...nextConfig,
@@ -1965,18 +3185,23 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
 
     const state = deps.getState();
     const cgCfg = getContextGuardConfig(state);
-    const override = getProjectOverride(cgCfg, check.realPath);
+    const override = resolveProjectOverrideForRoot(cgCfg, check.realPath);
     const inventory = await scanProjectInventory(check.realPath, {
       ...(override?.excludedPaths ? { ignorePatterns: override.excludedPaths } : {}),
       now: () => now,
     });
-    const plan = await buildMigrationDryRunPlan(inventory, { now: () => now });
+    const semanticClassifier = createMigrationSemanticClassifier(check.realPath, override);
+    const plan = await buildMigrationDryRunPlan(inventory, {
+      ...(semanticClassifier ? { semanticClassifier } : {}),
+      now: () => now,
+    });
     cachedPlans.set(check.realPath, plan);
     cachedMigrationStats.set(check.realPath, {
       estimatedTokenSavings: plan.estimatedTokenSavings,
       conflictsCount: plan.conflictsOrAmbiguous.length,
     });
 
+    const handoffAction = plan.actions.find((a) => a.kind === 'generate_handoff');
     const prev = state.projectMigrations?.[check.realPath];
     updateMigrationRecord(check.realPath, {
       projectRoot: check.realPath,
@@ -1984,6 +3209,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       lastAppliedAt: prev?.lastAppliedAt ?? null,
       backupManifestPath: prev?.backupManifestPath ?? null,
       lastHandoffHash: prev?.lastHandoffHash ?? null,
+      managedHandoffPath: handoffAction?.targetPath ?? prev?.managedHandoffPath ?? null,
       status: 'dry_run_ready',
       lastError: null,
     });
@@ -2102,6 +3328,9 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       lastAppliedAt: result.ok ? now : (prev?.lastAppliedAt ?? null),
       backupManifestPath: result.backupManifestPath ?? deps.getState().projectMigrations?.[check.realPath]?.backupManifestPath ?? prev?.backupManifestPath ?? null,
       lastHandoffHash: result.ok ? handoffHash : (prev?.lastHandoffHash ?? null),
+      managedHandoffPath: result.ok
+        ? (handoffAction?.targetPath ?? prev?.managedHandoffPath ?? null)
+        : (prev?.managedHandoffPath ?? null),
       status: result.ok ? 'migrated' : 'blocked',
       lastError: result.ok ? null : (result.error ?? result.status),
     });
@@ -2418,6 +3647,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     collectObservations,
     getObservations: () => latestObservations,
     buildSummary,
+    reconcileProjectHandoffs,
     reconcileRotations,
     handleSetConfig,
     handleRunMigrationDryRun,
@@ -2871,6 +4101,33 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     rotationEngine,
     getAllowedWorkspaceRoots: getKnownWorkspaceRoots,
     getSafetyFlagsForProject,
+    getProviderQuotaStatus: (provider) => {
+      const normalized = normalizeQuotaProviderId(provider);
+      const pol = providerPolicyCache.get(normalized) ?? providerPolicyCache.get(provider);
+      if (!pol) {
+        return { blocked: true, reason: `provider_policy_unknown:${normalized}` };
+      }
+      if (pol.shouldStop) {
+        const first = pol.activeStopReasons[0];
+        return { blocked: true, reason: first ? `${first.kind}:${first.code}` : 'provider_policy_stopped' };
+      }
+      const matchingSnaps = latestSnapshots.filter(
+        (s) => normalizeQuotaProviderId(s.provider) === normalized,
+      );
+      if (matchingSnaps.length === 0) {
+        return { blocked: true, reason: `provider_usage_unknown:${normalized}` };
+      }
+      const now = Date.now();
+      const hasStaleOrBad = matchingSnaps.some((s) => {
+        if (s.status !== 'ok') return true;
+        const fresh = evaluateFreshness(s, now, state.config.freshness).state;
+        return fresh === 'stale' || fresh === 'unknown';
+      });
+      if (hasStaleOrBad) {
+        return { blocked: true, reason: `provider_usage_stale_or_unknown:${normalized}` };
+      }
+      return { blocked: false, reason: null };
+    },
     listWorkersStrict: async () => {
       try {
         const items = await orchBridge.listWorkers();
@@ -4032,7 +5289,13 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       } catch {
         // Context observation is strictly best-effort and never blocks Usage Guard ticks
       }
-      // 4d. Drive rotation lifecycle (Option B cooperative retirement / successor launch, safety
+      // 4d. Continuous automatic handoff sync & unattended first-time migration for opted-in projects (NO extra timer, NO AI calls)
+      try {
+        await contextGuardRuntime.reconcileProjectHandoffs(nowWall);
+      } catch (err) {
+        lastError = redactSensitiveText(err instanceof Error ? err.message : 'handoff_reconcile_failed');
+      }
+      // 4e. Drive autonomous rotation evaluation & lifecycle (Option B cooperative retirement / successor launch, safety
       // holds and resumes). Overlapping ticks are serialized per rotation inside the runtime.
       try {
         await contextGuardRuntime.reconcileRotations(nowWall);

@@ -14,11 +14,20 @@ import test from 'node:test';
 import {
   applyMigrationPlan,
   buildMigrationDryRunPlan,
+  estimateTokens,
   rollbackMigration,
   scanProjectInventory,
   sha256Hex,
+  slugifyHeading,
 } from '../src/core/project-migration.ts';
 import type { SemanticClassifier } from '../src/core/project-migration.ts';
+import {
+  DEFAULT_LIGHTWEIGHT_CLASSIFIER_POLICIES,
+  buildBoundedClassifierPrompt,
+  buildCliInvocation,
+  createLightweightSemanticClassifier,
+  parseClassifierVerdict,
+} from '../src/adapters/context/semantic-classifier.ts';
 import {
   HandoffSyncController,
   archiveCompletedTasks,
@@ -186,7 +195,7 @@ test('AC-B: scanProjectInventory excludes secrets, node_modules, and symlink esc
   }
 });
 
-test('AC-B: unapproved applyMigrationPlan fails closed; approved apply preserves critical sections and rollback restores byte-for-byte', async () => {
+test('AC-B: unapproved applyMigrationPlan fails closed; approved apply compacts sources, preserves critical sections, and rollback restores byte-for-byte', async () => {
   const fixture = await createBloatedFixture();
   try {
     const inv = await scanProjectInventory(fixture.projectDir);
@@ -198,9 +207,15 @@ test('AC-B: unapproved applyMigrationPlan fails closed; approved apply preserves
     assert.equal(rejected.status, 'rejected_unapproved');
     assert.equal(rejected.backupManifestPath, null);
 
-    // Capture original AGENTS.md and DEV_STATUS.md hashes
-    const origAgentsHash = sha256Hex(await readFile(path.join(fixture.projectDir, 'AGENTS.md')));
-    const origDevStatusHash = sha256Hex(await readFile(path.join(fixture.projectDir, 'docs', 'DEV_STATUS.md')));
+    // Capture original contents & SHA-256 hashes
+    const origAgentsBuf = await readFile(path.join(fixture.projectDir, 'AGENTS.md'));
+    const origDevStatusBuf = await readFile(path.join(fixture.projectDir, 'docs', 'DEV_STATUS.md'));
+    const origHandoffOldBuf = await readFile(path.join(fixture.projectDir, 'docs', 'HANDOFF_OLD.md'));
+    const origAgentsHash = sha256Hex(origAgentsBuf);
+    const origDevStatusHash = sha256Hex(origDevStatusBuf);
+    const origHandoffOldHash = sha256Hex(origHandoffOldBuf);
+    const beforeDevStatusTokens = estimateTokens(origDevStatusBuf.toString('utf8'));
+    const beforeHandoffOldTokens = estimateTokens(origHandoffOldBuf.toString('utf8'));
 
     // Approved apply
     const applied = await applyMigrationPlan(plan, { approved: true });
@@ -209,6 +224,10 @@ test('AC-B: unapproved applyMigrationPlan fails closed; approved apply preserves
     assert.ok(applied.backupManifestPath);
     assert.ok(applied.createdPaths.includes('docs/DOC_INDEX.md'));
     assert.ok(applied.createdPaths.includes('docs/HANDOFF.md'));
+    const archiveCreated = applied.createdPaths.find((p) => p.startsWith('docs/archive/') && p.endsWith('.completed.md'));
+    assert.ok(archiveCreated, 'Expected completed-sections archive file to be created');
+    assert.ok(applied.modifiedPaths.includes('docs/DEV_STATUS.md'));
+    assert.ok(applied.modifiedPaths.includes('docs/HANDOFF_OLD.md'));
 
     // Generated handoff preserves critical sections & references
     const handoffText = await readFile(path.join(fixture.projectDir, 'docs', 'HANDOFF.md'), 'utf8');
@@ -217,16 +236,55 @@ test('AC-B: unapproved applyMigrationPlan fails closed; approved apply preserves
     assert.match(handoffText, /Open Items & Uncertainties/);
     assert.match(handoffText, /Decisions & Rationale/);
 
-    // Original AGENTS.md and DEV_STATUS.md are untouched
+    // Protected instruction file AGENTS.md MUST remain untouched
     assert.equal(sha256Hex(await readFile(path.join(fixture.projectDir, 'AGENTS.md'))), origAgentsHash);
-    assert.equal(sha256Hex(await readFile(path.join(fixture.projectDir, 'docs', 'DEV_STATUS.md'))), origDevStatusHash);
 
-    // Rollback cleanly removes newly created files & verifies hashes
+    // Bloated docs/DEV_STATUS.md IS actually shrunk with working archive links & critical sections intact
+    const afterDevStatus = await readFile(path.join(fixture.projectDir, 'docs', 'DEV_STATUS.md'), 'utf8');
+    const afterDevStatusTokens = estimateTokens(afterDevStatus);
+    assert.ok(
+      afterDevStatusTokens < beforeDevStatusTokens,
+      `Expected DEV_STATUS.md tokens to shrink (${afterDevStatusTokens} < ${beforeDevStatusTokens})`,
+    );
+    assert.match(afterDevStatus, /## Requirements & Prohibitions/);
+    assert.match(afterDevStatus, /## Open Items & Uncertainties/);
+    assert.match(afterDevStatus, /## Archived Completed Sections/);
+    const relArchive = path.posix.relative('docs', archiveCreated!);
+    assert.ok(afterDevStatus.includes(`(${relArchive}#${slugifyHeading('[x] Completed Task 1')})`));
+    assert.ok(afterDevStatus.includes(`(${relArchive}#${slugifyHeading('[x] Completed Task 30')})`));
+    assert.ok(!afterDevStatus.includes('Detailed completion notes for task 1:'));
+
+    const archiveContent = await readFile(path.join(fixture.projectDir, archiveCreated!), 'utf8');
+    assert.match(archiveContent, /## \[x\] Completed Task 1/);
+    assert.match(archiveContent, /## \[x\] Completed Task 30/);
+    assert.match(archiveContent, /Detailed completion notes for task 1:/);
+
+    // Duplicate secondary doc docs/HANDOFF_OLD.md IS actually shrunk via canonical pointer
+    const afterHandoffOld = await readFile(path.join(fixture.projectDir, 'docs', 'HANDOFF_OLD.md'), 'utf8');
+    const afterHandoffOldTokens = estimateTokens(afterHandoffOld);
+    assert.ok(
+      afterHandoffOldTokens < beforeHandoffOldTokens,
+      `Expected HANDOFF_OLD.md tokens to shrink (${afterHandoffOldTokens} < ${beforeHandoffOldTokens})`,
+    );
+    assert.match(afterHandoffOld, /## Decisions & Rationale/);
+    assert.match(afterHandoffOld, /> See canonical section in \[DEV_STATUS\.md\]\(DEV_STATUS\.md#open-items-uncertainties\)\./);
+    assert.ok(!afterHandoffOld.includes('This is an intentionally duplicated handoff instruction block'));
+
+    // Plan savings match ACTUAL net token reduction of modified source docs exactly
+    const actualNetSavings =
+      (beforeDevStatusTokens - afterDevStatusTokens) + (beforeHandoffOldTokens - afterHandoffOldTokens);
+    assert.equal(plan.estimatedTokenSavings, actualNetSavings);
+
+    // Rollback restores modified source files byte-for-byte & removes newly created files
     const rollback = await rollbackMigration(applied.backupManifestPath!);
     assert.equal(rollback.ok, true);
     assert.deepEqual(rollback.errors, []);
+    assert.equal(sha256Hex(await readFile(path.join(fixture.projectDir, 'docs', 'DEV_STATUS.md'))), origDevStatusHash);
+    assert.equal(sha256Hex(await readFile(path.join(fixture.projectDir, 'docs', 'HANDOFF_OLD.md'))), origHandoffOldHash);
+    assert.equal(sha256Hex(await readFile(path.join(fixture.projectDir, 'AGENTS.md'))), origAgentsHash);
     await assert.rejects(() => readFile(path.join(fixture.projectDir, 'docs', 'DOC_INDEX.md')));
     await assert.rejects(() => readFile(path.join(fixture.projectDir, 'docs', 'HANDOFF.md')));
+    await assert.rejects(() => readFile(path.join(fixture.projectDir, archiveCreated!)));
   } finally {
     await fixture.cleanup();
   }
@@ -618,6 +676,421 @@ test('H1 P1-3: same-basename docs get distinct archive paths and unowned HANDOFF
     const applied = await applyMigrationPlan(plan, { approved: true });
     assert.equal(applied.ok, true);
     assert.equal(await readFile(path.join(base, 'docs', 'HANDOFF.md'), 'utf8'), unownedHandoff);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('Finding 1-1: combines completed-section archive and duplicate-block dedup into ONE write per file and protects post-migration edits on rollback', async () => {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'ug-mig-f11-combo-'));
+  try {
+    await mkdir(path.join(base, 'docs'), { recursive: true });
+    const sharedBlock =
+      'This shared explanatory architecture background paragraph is deliberately longer than one hundred and twenty characters so deterministic deduplication catches it cleanly.';
+
+    await writeFile(
+      path.join(base, 'docs', 'ARCHITECTURE_SPEC.md'),
+      ['# Architecture Spec', '', '## Overview', sharedBlock, ''].join('\n'),
+      'utf8',
+    );
+
+    const completed = Array.from({ length: 10 }, (_, i) => [
+      `## [x] Finished Step ${i + 1}`,
+      `- [x] Completed verification pass ${i + 1} with deterministic assertions across handlers.`,
+      '',
+    ].join('\n')).join('\n');
+
+    const origCombo = [
+      '# Combined Status',
+      '',
+      '## Requirements',
+      '- Keep all critical requirements visible inline.',
+      '',
+      sharedBlock,
+      '',
+      completed,
+    ].join('\n');
+    const comboPath = path.join(base, 'docs', 'STATUS_COMBO.md');
+    await writeFile(comboPath, origCombo, 'utf8');
+    const origComboHash = sha256Hex(origCombo);
+
+    const inv = await scanProjectInventory(base);
+    const plan = await buildMigrationDryRunPlan(inv);
+
+    // Must have exactly ONE planned write action targeting docs/STATUS_COMBO.md
+    const writesToCombo = plan.actions.filter(
+      (a) => a.targetPath === 'docs/STATUS_COMBO.md' && a.plannedContent !== undefined,
+    );
+    assert.equal(writesToCombo.length, 1);
+    assert.equal(writesToCombo[0]!.kind, 'compact_source');
+
+    const applied = await applyMigrationPlan(plan, { approved: true });
+    assert.equal(applied.ok, true);
+
+    const afterCombo = await readFile(comboPath, 'utf8');
+    assert.ok(estimateTokens(afterCombo) < estimateTokens(origCombo));
+    assert.match(afterCombo, /## Requirements/);
+    assert.match(afterCombo, /## Archived Completed Sections/);
+    assert.match(afterCombo, /\[ARCHITECTURE_SPEC\.md\]\(ARCHITECTURE_SPEC\.md#overview\)/);
+    assert.ok(!afterCombo.includes(sharedBlock));
+
+    // Post-migration user edit to compacted source doc MUST NOT be clobbered on rollback
+    const userEdit = `${afterCombo}\n## User Post-Migration Addition\n- Keep this.\n`;
+    await writeFile(comboPath, userEdit, 'utf8');
+    const rbBlocked = await rollbackMigration(applied.backupManifestPath!);
+    assert.equal(rbBlocked.ok, false);
+    assert.ok(rbBlocked.errors.some((e) => e.includes('post_migration_edit_conflict') && e.includes('docs/STATUS_COMBO.md')));
+    assert.equal(await readFile(comboPath, 'utf8'), userEdit);
+
+    // Restoring the exact compacted content allows clean byte-for-byte rollback
+    await writeFile(comboPath, afterCombo, 'utf8');
+    const rbOk = await rollbackMigration(applied.backupManifestPath!);
+    assert.equal(rbOk.ok, true);
+    assert.equal(sha256Hex(await readFile(comboPath)), origComboHash);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('Finding 1-2: clean deterministic migration makes 0 AI calls even when SemanticClassifier is configured', async () => {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'ug-mig-f12-zero-'));
+  try {
+    await mkdir(path.join(base, 'src'), { recursive: true });
+    await mkdir(path.join(base, 'docs'), { recursive: true });
+    await writeFile(path.join(base, 'src', 'app.ts'), 'export const ok = true;\n', 'utf8');
+    await writeFile(path.join(base, 'AGENTS.md'), '# Agents\n- NEVER commit secrets.\n', 'utf8');
+    await writeFile(path.join(base, 'docs', 'SPEC.md'), '# Spec\nImplemented in [app.ts](../src/app.ts).\n', 'utf8');
+    const dup =
+      'A clean exact duplicate paragraph over one hundred and twenty characters with zero prohibitions or conflicting status claims between documents.';
+    await writeFile(path.join(base, 'docs', 'GUIDE.md'), `# Guide\n\n## Usage\n\n${dup}\n`, 'utf8');
+    await writeFile(path.join(base, 'docs', 'NOTES.md'), `# Notes\n\n${dup}\n`, 'utf8');
+
+    let calls = 0;
+    const classifier: SemanticClassifier = {
+      name: 'should-not-be-called',
+      async classifyConflict() {
+        calls += 1;
+        return { decision: 'needs_human_review', rationale: 'unexpected call' };
+      },
+    };
+
+    const inv = await scanProjectInventory(base);
+    const plan = await buildMigrationDryRunPlan(inv, { semanticClassifier: classifier });
+    assert.equal(calls, 0);
+    assert.equal(plan.aiCallsMade, 0);
+    assert.equal(plan.usedSemanticClassifier, false);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('Finding 1-2: createLightweightSemanticClassifier enforces opt-in, dry-run, provider allowlist, quota gate, and maxCallsPerRun', async () => {
+  let execCalls = 0;
+  const fakeExec = async () => {
+    execCalls += 1;
+    return {
+      exitCode: 0,
+      stdout: JSON.stringify({
+        decision: 'keep_both',
+        confidence: 0.92,
+        rationale: 'Both excerpts remain relevant.',
+      }),
+      stderr: '',
+    };
+  };
+
+  const sampleConflict = {
+    id: 'c1',
+    kind: 'potentially_stale_doc' as const,
+    paths: ['docs/OLD.md'],
+    reason: 'Broken reference',
+    snippets: ['See removed module.'],
+  };
+
+  // 1. Disabled by default (enabled: false) -> 0 AI calls
+  const disabled = createLightweightSemanticClassifier({
+    config: {
+      enabled: false,
+      policy: DEFAULT_LIGHTWEIGHT_CLASSIFIER_POLICIES[0]!,
+    },
+    checkQuotaAndSafety: () => ({ allowed: true }),
+    execRunner: fakeExec,
+  });
+  const vDisabled = await disabled.classifyConflict(sampleConflict);
+  assert.equal(vDisabled.decision, 'needs_human_review');
+  assert.equal(execCalls, 0);
+  assert.equal(disabled.getStats().callsMade, 0);
+  assert.equal(disabled.getStats().lastBlockReason, 'disabled_opt_in_required');
+
+  // 2. dryRunForbidsAi -> 0 AI calls
+  const dryForbidden = createLightweightSemanticClassifier({
+    config: {
+      enabled: true,
+      dryRunForbidsAi: true,
+      policy: DEFAULT_LIGHTWEIGHT_CLASSIFIER_POLICIES[1]!,
+    },
+    checkQuotaAndSafety: () => ({ allowed: true }),
+    execRunner: fakeExec,
+  });
+  const vDry = await dryForbidden.classifyConflict(sampleConflict);
+  assert.equal(vDry.decision, 'needs_human_review');
+  assert.equal(execCalls, 0);
+  assert.equal(dryForbidden.getStats().lastBlockReason, 'dry_run_forbids_ai');
+
+  // 3. Unapproved provider -> 0 AI calls
+  const badProvider = createLightweightSemanticClassifier({
+    config: {
+      enabled: true,
+      policy: { harness: 'codex', provider: 'unapproved-vendor', model: 'some-model', effort: 'low' },
+      approvedProviders: ['zai-glm', 'google', 'openai'],
+    },
+    checkQuotaAndSafety: () => ({ allowed: true }),
+    execRunner: fakeExec,
+  });
+  const vProv = await badProvider.classifyConflict(sampleConflict);
+  assert.equal(vProv.decision, 'needs_human_review');
+  assert.equal(execCalls, 0);
+  assert.match(badProvider.getStats().lastBlockReason ?? '', /provider_not_approved/);
+
+  // 4. Quota/safety gate denies -> 0 AI calls
+  const quotaBlocked = createLightweightSemanticClassifier({
+    config: {
+      enabled: true,
+      policy: DEFAULT_LIGHTWEIGHT_CLASSIFIER_POLICIES[0]!,
+    },
+    checkQuotaAndSafety: () => ({ allowed: false, reason: 'quota_latched' }),
+    execRunner: fakeExec,
+  });
+  const vQuota = await quotaBlocked.classifyConflict(sampleConflict);
+  assert.equal(vQuota.decision, 'needs_human_review');
+  assert.equal(execCalls, 0);
+  assert.equal(quotaBlocked.getStats().lastBlockReason, 'quota_latched');
+
+  // 5. maxCallsPerRun strictly enforced
+  const budgeted = createLightweightSemanticClassifier({
+    config: {
+      enabled: true,
+      policy: DEFAULT_LIGHTWEIGHT_CLASSIFIER_POLICIES[2]!,
+      maxCallsPerRun: 1,
+    },
+    checkQuotaAndSafety: () => ({ allowed: true }),
+    execRunner: fakeExec,
+  });
+  const v1 = await budgeted.classifyConflict(sampleConflict);
+  const v2 = await budgeted.classifyConflict(sampleConflict);
+  assert.equal(v1.decision, 'keep_both');
+  assert.equal(v2.decision, 'needs_human_review');
+  assert.equal(execCalls, 1);
+  assert.equal(budgeted.getStats().callsMade, 1);
+  assert.equal(budgeted.getStats().callsBlocked, 1);
+  assert.match(budgeted.getStats().lastBlockReason ?? '', /max_calls_per_run_exceeded/);
+});
+
+test('Finding 1-2: bounded redacted prompt, CLI invocation builders, strict JSON parsing, and fail-closed fallbacks', () => {
+  // CLI invocations across all 3 harnesses (configurable model/effort)
+  const agy = buildCliInvocation({ harness: 'antigravity', provider: 'google', model: 'gemini-helium', effort: 'low' });
+  assert.equal(agy.ok, true);
+  if (agy.ok) {
+    assert.equal(agy.command, 'agy');
+    assert.deepEqual(agy.args, ['--print', '--output-format', 'json', '--model', 'gemini-helium', '--effort', 'low']);
+  }
+  const claude = buildCliInvocation({ harness: 'claude', provider: 'zai-glm', model: 'glm-5.3-flash', effort: 'low' });
+  assert.equal(claude.ok, true);
+  if (claude.ok) {
+    assert.equal(claude.command, 'claude');
+    assert.deepEqual(claude.args, ['-p', '--output-format', 'json', '--model', 'glm-5.3-flash', '--effort', 'low']);
+  }
+  const codex = buildCliInvocation({ harness: 'codex', provider: 'openai', model: 'gpt-6-luna', effort: 'low' });
+  assert.equal(codex.ok, true);
+  if (codex.ok) {
+    assert.equal(codex.command, 'codex');
+    assert.equal(codex.args[0], 'exec');
+  }
+  // Reject unsafe model identifier
+  const badModel = buildCliInvocation({ harness: 'claude', provider: 'zai-glm', model: 'glm; rm -rf /', effort: 'low' });
+  assert.equal(badModel.ok, false);
+
+  // Bounded & secret-redacted prompt
+  const hugeText = `api_key=sk-supersecretvalue1234567890 user@example.com ${'x'.repeat(5_000)}`;
+  const prompt = buildBoundedClassifierPrompt(
+    {
+      id: 'prompt-check',
+      kind: 'semantic_conflict',
+      paths: ['docs/A.md', 'docs/B.md'],
+      reason: 'Contradiction test',
+      snippets: [hugeText],
+    },
+    500,
+  );
+  assert.ok(!prompt.includes('sk-supersecretvalue'));
+  assert.ok(!prompt.includes('user@example.com'));
+  assert.ok(prompt.includes('[REDACTED]'));
+  assert.ok(prompt.length < 1_500);
+
+  // Valid envelope JSON (Claude/AGY wrapper)
+  const wrapped = parseClassifierVerdict(
+    JSON.stringify({
+      result: '```json\n{"decision":"archive_stale","confidence":0.95,"rationale":"All referenced files removed."}\n```',
+    }),
+  );
+  assert.equal(wrapped.decision, 'archive_stale');
+  assert.equal(wrapped.confidence, 0.95);
+
+  // Valid Codex JSONL output
+  const codexJsonl = [
+    JSON.stringify({ type: 'thread.started' }),
+    JSON.stringify({
+      type: 'item.completed',
+      item: { text: JSON.stringify({ decision: 'deduplicate_keep_a', confidence: 0.88, rationale: 'A is canonical.' }) },
+    }),
+  ].join('\n');
+  assert.equal(parseClassifierVerdict(codexJsonl).decision, 'deduplicate_keep_a');
+
+  // Fail closed on malformed JSON, invalid decision, and low confidence
+  assert.equal(parseClassifierVerdict('not json at all').decision, 'needs_human_review');
+  assert.equal(
+    parseClassifierVerdict(JSON.stringify({ decision: 'delete_everything', rationale: 'oops' })).decision,
+    'needs_human_review',
+  );
+  assert.equal(
+    parseClassifierVerdict(JSON.stringify({ decision: 'archive_stale', confidence: 0.3, rationale: 'guess' })).decision,
+    'needs_human_review',
+  );
+});
+
+test('Finding 1-2: semantic verdicts (archive_stale, deduplicate_keep_a, needs_human_review) and contradiction detection stay reversible', async () => {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'ug-mig-f12-e2e-'));
+  try {
+    await mkdir(path.join(base, 'src'), { recursive: true });
+    await mkdir(path.join(base, 'docs'), { recursive: true });
+    await writeFile(path.join(base, 'src', 'feature.ts'), 'export const feature = true;\n', 'utf8');
+
+    const staleOrig = [
+      '# Legacy Feature Spec',
+      '',
+      'This document describes the removed legacy subsystem in detail.',
+      'Reference: [old-feature.ts](../src/old-feature.ts).',
+      'Additional historical notes '.repeat(18),
+      '',
+    ].join('\n');
+    await writeFile(path.join(base, 'docs', 'STALE_LEGACY.md'), staleOrig, 'utf8');
+    const origStaleHash = sha256Hex(staleOrig);
+
+    // Two docs with contradictory status claims about src/feature.ts
+    await writeFile(
+      path.join(base, 'docs', 'DOC_A.md'),
+      '# Feature Module\n\n`src/feature.ts` is deprecated and removed from the pipeline.\n',
+      'utf8',
+    );
+    await writeFile(
+      path.join(base, 'docs', 'DOC_B.md'),
+      '# Feature Module\n\n`src/feature.ts` is active and canonical in the pipeline.\n',
+      'utf8',
+    );
+
+    // Ambiguous duplicate prose paragraph containing soft directive wording ("do not") across two non-instruction docs
+    const softDup =
+      'Please do not forget to inspect the generated local index before editing historical notes because duplicated guidance prose drifts out of sync across team documents.';
+    const origKeepA = ['# Alpha Guide', '', '## Workflow', '', softDup, ''].join('\n');
+    const origDropB = ['# Beta Guide', '', '## Workflow', '', softDup, ''].join('\n');
+    await writeFile(path.join(base, 'docs', 'ALPHA.md'), origKeepA, 'utf8');
+    await writeFile(path.join(base, 'docs', 'BETA.md'), origDropB, 'utf8');
+    const origBetaHash = sha256Hex(origDropB);
+
+    const seenKinds: string[] = [];
+    const classifier = createLightweightSemanticClassifier({
+      config: {
+        enabled: true,
+        policy: DEFAULT_LIGHTWEIGHT_CLASSIFIER_POLICIES[0]!,
+        maxCallsPerRun: 5,
+      },
+      checkQuotaAndSafety: () => ({ allowed: true }),
+      execRunner: async (req) => {
+        if (req.stdin.includes('Kind: potentially_stale_doc')) {
+          seenKinds.push('potentially_stale_doc');
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              decision: 'archive_stale',
+              confidence: 0.96,
+              rationale: 'Only references missing file src/old-feature.ts.',
+            }),
+            stderr: '',
+          };
+        }
+        if (req.stdin.includes('Kind: ambiguous_duplicate')) {
+          seenKinds.push('ambiguous_duplicate');
+          return {
+            exitCode: 0,
+            stdout: JSON.stringify({
+              decision: 'deduplicate_keep_a',
+              confidence: 0.94,
+              rationale: 'ALPHA.md is canonical; BETA.md can link to it.',
+            }),
+            stderr: '',
+          };
+        }
+        seenKinds.push('semantic_conflict');
+        return {
+          exitCode: 0,
+          stdout: JSON.stringify({
+            decision: 'needs_human_review',
+            confidence: 0.9,
+            rationale: 'Docs disagree on whether src/feature.ts is active or deprecated.',
+          }),
+          stderr: '',
+        };
+      },
+    });
+
+    const inv = await scanProjectInventory(base);
+    const plan = await buildMigrationDryRunPlan(inv, { semanticClassifier: classifier });
+    assert.ok(seenKinds.includes('potentially_stale_doc'));
+    assert.ok(seenKinds.includes('ambiguous_duplicate'));
+    assert.ok(seenKinds.includes('semantic_conflict'));
+    assert.equal(plan.usedSemanticClassifier, true);
+    assert.equal(plan.aiCallsMade, classifier.getStats().callsMade);
+
+    const staleConflict = plan.conflictsOrAmbiguous.find((c) => c.paths.includes('docs/STALE_LEGACY.md'));
+    assert.ok(staleConflict?.resolvedBySemanticClassifier);
+    assert.match(staleConflict?.classifierVerdict ?? '', /^archive_stale:/);
+
+    const dupConflict = plan.conflictsOrAmbiguous.find(
+      (c) => c.paths.includes('docs/ALPHA.md') && c.paths.includes('docs/BETA.md'),
+    );
+    assert.ok(dupConflict?.resolvedBySemanticClassifier);
+    assert.match(dupConflict?.classifierVerdict ?? '', /^deduplicate_keep_a:/);
+
+    const contradiction = plan.conflictsOrAmbiguous.find(
+      (c) => c.kind === 'semantic_conflict' && c.paths.includes('docs/DOC_A.md') && c.paths.includes('docs/DOC_B.md'),
+    );
+    assert.ok(contradiction?.resolvedBySemanticClassifier);
+    assert.match(contradiction?.classifierVerdict ?? '', /^needs_human_review:/);
+
+    const applied = await applyMigrationPlan(plan, { approved: true });
+    assert.equal(applied.ok, true);
+    const staleArchive = applied.createdPaths.find((p) => p.endsWith('.stale.md'));
+    assert.ok(staleArchive);
+
+    const stubAfter = await readFile(path.join(base, 'docs', 'STALE_LEGACY.md'), 'utf8');
+    assert.ok(estimateTokens(stubAfter) < estimateTokens(staleOrig));
+    assert.match(stubAfter, /Archived stale document:/);
+
+    const betaAfter = await readFile(path.join(base, 'docs', 'BETA.md'), 'utf8');
+    assert.ok(estimateTokens(betaAfter) < estimateTokens(origDropB));
+    assert.match(betaAfter, /> See canonical section in \[ALPHA\.md\]\(ALPHA\.md#workflow\)\./);
+    assert.equal(await readFile(path.join(base, 'docs', 'ALPHA.md'), 'utf8'), origKeepA);
+
+    assert.equal(
+      await readFile(path.join(base, 'docs', 'DOC_A.md'), 'utf8'),
+      '# Feature Module\n\n`src/feature.ts` is deprecated and removed from the pipeline.\n',
+    );
+
+    const rb = await rollbackMigration(applied.backupManifestPath!);
+    assert.equal(rb.ok, true);
+    assert.equal(sha256Hex(await readFile(path.join(base, 'docs', 'STALE_LEGACY.md'))), origStaleHash);
+    assert.equal(sha256Hex(await readFile(path.join(base, 'docs', 'BETA.md'))), origBetaHash);
+    await assert.rejects(() => readFile(path.join(base, staleArchive!)));
   } finally {
     await rm(base, { recursive: true, force: true });
   }

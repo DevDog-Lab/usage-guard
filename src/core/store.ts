@@ -1,4 +1,5 @@
 import type { AuditEntry } from './audit.ts';
+import type { SemanticClassifierConfig } from '../adapters/context/semantic-classifier.ts';
 import type { TrackedOrchestrationWorker } from '../adapters/execution/orchestration.ts';
 import type { TrackedStandaloneChat } from './standalone-chat.ts';
 import {
@@ -30,12 +31,14 @@ export interface ProjectContextGuardOverride {
   readonly approvedMigration: boolean;
   readonly allowAutoRotation: boolean;
   readonly excludedPaths?: readonly string[];
+  readonly semanticClassifier?: SemanticClassifierConfig;
 }
 
 export interface ContextGuardConfig {
   readonly defaultMode: ProjectContextGuardMode;
   readonly softHandoffTokenBudget: number;
   readonly projectOverrides: Record<string, ProjectContextGuardOverride>;
+  readonly semanticClassifier?: SemanticClassifierConfig;
 }
 
 export type ProjectMigrationStatus =
@@ -51,6 +54,7 @@ export interface PersistedProjectMigrationRecord {
   readonly lastAppliedAt: number | null;
   readonly backupManifestPath: string | null;
   readonly lastHandoffHash: string | null;
+  readonly managedHandoffPath?: string | null;
   readonly status: ProjectMigrationStatus;
   readonly lastError: string | null;
 }
@@ -212,6 +216,103 @@ function isContextGuardMode(value: unknown): value is ProjectContextGuardMode {
   return value === 'observe_only' || value === 'dry_run' || value === 'active' || value === 'paused';
 }
 
+const VALID_CLASSIFIER_HARNESSES: ReadonlySet<string> = new Set([
+  'claude',
+  'antigravity',
+  'codex',
+]);
+const VALID_CLASSIFIER_EFFORTS: ReadonlySet<string> = new Set(['low', 'medium', 'high']);
+const SAFE_CLASSIFIER_MODEL_RE = /^[A-Za-z0-9._:/-]+$/;
+
+function isValidSemanticClassifierConfig(value: unknown): value is SemanticClassifierConfig {
+  if (!isRecord(value)) return false;
+  if (typeof value['enabled'] !== 'boolean') return false;
+  const policy = value['policy'];
+  if (!isRecord(policy)) return false;
+  if (typeof policy['harness'] !== 'string' || !VALID_CLASSIFIER_HARNESSES.has(policy['harness'])) {
+    return false;
+  }
+  if (typeof policy['provider'] !== 'string' || !policy['provider'].trim()) return false;
+  if (
+    typeof policy['model'] !== 'string' ||
+    !policy['model'].trim() ||
+    !SAFE_CLASSIFIER_MODEL_RE.test(policy['model'])
+  ) {
+    return false;
+  }
+  if (typeof policy['effort'] !== 'string' || !VALID_CLASSIFIER_EFFORTS.has(policy['effort'])) {
+    return false;
+  }
+  if (value['approvedProviders'] !== undefined) {
+    if (
+      !Array.isArray(value['approvedProviders']) ||
+      !value['approvedProviders'].every((x) => typeof x === 'string')
+    ) {
+      return false;
+    }
+  }
+  if (value['approvedHarnesses'] !== undefined) {
+    if (
+      !Array.isArray(value['approvedHarnesses']) ||
+      !value['approvedHarnesses'].every(
+        (x) => typeof x === 'string' && VALID_CLASSIFIER_HARNESSES.has(x),
+      )
+    ) {
+      return false;
+    }
+  }
+  if (
+    value['maxCallsPerRun'] !== undefined &&
+    (!isFiniteNumber(value['maxCallsPerRun']) || value['maxCallsPerRun'] < 0)
+  ) {
+    return false;
+  }
+  if (
+    value['maxExcerptChars'] !== undefined &&
+    (!isFiniteNumber(value['maxExcerptChars']) || value['maxExcerptChars'] < 100)
+  ) {
+    return false;
+  }
+  if (
+    value['timeoutMs'] !== undefined &&
+    (!isFiniteNumber(value['timeoutMs']) || value['timeoutMs'] < 1)
+  ) {
+    return false;
+  }
+  if (value['dryRunForbidsAi'] !== undefined && typeof value['dryRunForbidsAi'] !== 'boolean') {
+    return false;
+  }
+  if (
+    value['minConfidence'] !== undefined &&
+    (!isFiniteNumber(value['minConfidence']) ||
+      value['minConfidence'] < 0 ||
+      value['minConfidence'] > 1)
+  ) {
+    return false;
+  }
+  return true;
+}
+
+function hydrateSemanticClassifierConfig(raw: unknown): SemanticClassifierConfig | undefined {
+  if (!isValidSemanticClassifierConfig(raw)) return undefined;
+  return {
+    enabled: raw.enabled,
+    policy: {
+      harness: raw.policy.harness,
+      provider: raw.policy.provider,
+      model: raw.policy.model,
+      effort: raw.policy.effort,
+    },
+    ...(raw.approvedProviders !== undefined ? { approvedProviders: [...raw.approvedProviders] } : {}),
+    ...(raw.approvedHarnesses !== undefined ? { approvedHarnesses: [...raw.approvedHarnesses] } : {}),
+    ...(raw.maxCallsPerRun !== undefined ? { maxCallsPerRun: raw.maxCallsPerRun } : {}),
+    ...(raw.maxExcerptChars !== undefined ? { maxExcerptChars: raw.maxExcerptChars } : {}),
+    ...(raw.timeoutMs !== undefined ? { timeoutMs: raw.timeoutMs } : {}),
+    ...(raw.dryRunForbidsAi !== undefined ? { dryRunForbidsAi: raw.dryRunForbidsAi } : {}),
+    ...(raw.minConfidence !== undefined ? { minConfidence: raw.minConfidence } : {}),
+  };
+}
+
 function hydrateContextGuardConfig(raw: unknown): ContextGuardConfig {
   if (!isRecord(raw)) {
     return {
@@ -224,6 +325,7 @@ function hydrateContextGuardConfig(raw: unknown): ContextGuardConfig {
   if (isRecord(raw['projectOverrides'])) {
     for (const [key, value] of Object.entries(raw['projectOverrides'])) {
       if (!isRecord(value)) continue;
+      const sc = hydrateSemanticClassifierConfig(value['semanticClassifier']);
       const override: ProjectContextGuardOverride = {
         mode: isContextGuardMode(value['mode']) ? value['mode'] : 'observe_only',
         approvedMigration: value['approvedMigration'] === true,
@@ -231,10 +333,12 @@ function hydrateContextGuardConfig(raw: unknown): ContextGuardConfig {
         ...(Array.isArray(value['excludedPaths'])
           ? { excludedPaths: value['excludedPaths'].filter((x): x is string => typeof x === 'string') }
           : {}),
+        ...(sc !== undefined ? { semanticClassifier: sc } : {}),
       };
       projectOverrides[key] = override;
     }
   }
+  const globalClassifier = hydrateSemanticClassifierConfig(raw['semanticClassifier']);
   return {
     defaultMode: isContextGuardMode(raw['defaultMode']) ? raw['defaultMode'] : 'observe_only',
     softHandoffTokenBudget:
@@ -244,6 +348,7 @@ function hydrateContextGuardConfig(raw: unknown): ContextGuardConfig {
         ? raw['softHandoffTokenBudget']
         : 8_000,
     projectOverrides,
+    ...(globalClassifier !== undefined ? { semanticClassifier: globalClassifier } : {}),
   };
 }
 
@@ -276,6 +381,8 @@ function hydrateProjectMigrations(raw: unknown): Record<string, PersistedProject
         typeof value['backupManifestPath'] === 'string' ? value['backupManifestPath'] : null,
       lastHandoffHash:
         typeof value['lastHandoffHash'] === 'string' ? value['lastHandoffHash'] : null,
+      managedHandoffPath:
+        typeof value['managedHandoffPath'] === 'string' ? value['managedHandoffPath'] : null,
       status: isProjectMigrationStatus(value['status']) ? value['status'] : 'unscanned',
       lastError: typeof value['lastError'] === 'string' ? value['lastError'] : null,
     };
@@ -325,6 +432,13 @@ function isValidRotationRecord(value: unknown): boolean {
 
 function isValidProjectMigrationRecord(value: unknown): boolean {
   if (!isPlainObject(value)) return false;
+  if (
+    value['managedHandoffPath'] !== undefined &&
+    value['managedHandoffPath'] !== null &&
+    typeof value['managedHandoffPath'] !== 'string'
+  ) {
+    return false;
+  }
   return (
     typeof value['projectRoot'] === 'string' &&
     isProjectMigrationStatus(value['status'])
@@ -348,11 +462,23 @@ function validateV2Shape(raw: Record<string, unknown>): boolean {
       ) {
         return false;
       }
+      if (
+        cg['semanticClassifier'] !== undefined &&
+        !isValidSemanticClassifierConfig(cg['semanticClassifier'])
+      ) {
+        return false;
+      }
       if (cg['projectOverrides'] !== undefined) {
         if (!isPlainObject(cg['projectOverrides'])) return false;
         for (const v of Object.values(cg['projectOverrides'])) {
           if (!isPlainObject(v)) return false;
           if (v['mode'] !== undefined && !isContextGuardMode(v['mode'])) return false;
+          if (
+            v['semanticClassifier'] !== undefined &&
+            !isValidSemanticClassifierConfig(v['semanticClassifier'])
+          ) {
+            return false;
+          }
         }
       }
     }

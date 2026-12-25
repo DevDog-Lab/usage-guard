@@ -57,12 +57,15 @@ await cp(join(ROOT, 'src/core/context-types.ts'), join(OUT, 'src/core/context-ty
 await cp(join(ROOT, 'src/core/generation-rotation.ts'), join(OUT, 'src/core/generation-rotation.ts'));
 await cp(join(ROOT, 'src/core/audit.ts'), join(OUT, 'src/core/audit.ts'));
 await cp(join(ROOT, 'src/core/store.ts'), join(OUT, 'src/core/store.ts'));
+await cp(join(ROOT, 'src/core/project-migration.ts'), join(OUT, 'src/core/project-migration.ts'));
 await cp(join(ROOT, 'src/core/freshness.ts'), join(OUT, 'src/core/freshness.ts'));
 await cp(join(ROOT, 'src/core/health-monitor.ts'), join(OUT, 'src/core/health-monitor.ts'));
 await cp(join(ROOT, 'src/core/standalone-chat.ts'), join(OUT, 'src/core/standalone-chat.ts'));
 await cp(join(ROOT, 'src/core/transactions.ts'), join(OUT, 'src/core/transactions.ts'));
 await cp(join(ROOT, 'src/adapters/usage/types.ts'), join(OUT, 'src/adapters/usage/types.ts'));
 await cp(join(ROOT, 'src/adapters/execution/orchestration.ts'), join(OUT, 'src/adapters/execution/orchestration.ts'));
+await mkdir(join(OUT, 'src/adapters/context'), { recursive: true });
+await cp(join(ROOT, 'src/adapters/context/semantic-classifier.ts'), join(OUT, 'src/adapters/context/semantic-classifier.ts'));
 await cp(join(ROOT, 'src/ui/status-bar.ts'), join(OUT, 'src/ui/status-bar.ts'));
 await cp(join(ROOT, 'src/ui/labels.ts'), join(OUT, 'src/ui/labels.ts'));
 await cp(join(ROOT, 'src/i18n'), join(OUT, 'src/i18n'), { recursive: true });
