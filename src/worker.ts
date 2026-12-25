@@ -3904,7 +3904,9 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         launchResult.kind === 'launched' &&
         (!launchResult.newSessionId ||
           (shownOk &&
-            (normNewState === '' || isVerifiedNonWorkingSessionState(normNewState))));
+            (normNewState === null ||
+              normNewState === '' ||
+              isVerifiedNonWorkingSessionState(normNewState))));
       if (newSessionConfirmedInactive) {
         const rolled = await maybeRollbackToOldCoordinator(blockReason, true);
         if (rolled) return rolled;
