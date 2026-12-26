@@ -2210,7 +2210,7 @@ export default function UsageGuardPanel() {
                     w.quotaKey,
                     {
                       value: w.quotaKey,
-                      label: `${formatProviderName(u.snapshot.provider, lang)} · ${formatWindowName(w.label, w.windowKind, lang)}`,
+                      label: `${formatProviderName(u.snapshot.provider, lang)} · ${formatWindowName(w.quotaKey, w.windowKind, w.windowMinutes, lang)}`,
                     },
                   ]),
                 ),

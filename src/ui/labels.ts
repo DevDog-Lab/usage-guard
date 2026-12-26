@@ -34,7 +34,8 @@ export function formatWindowName(
   windowMinutes: number | null | undefined,
   locale: SupportedLocale,
 ): string {
-  const suffix = (quotaKey.split(':')[2] ?? quotaKey).toLowerCase();
+  const safeKey = typeof quotaKey === 'string' ? quotaKey : '';
+  const suffix = (safeKey.split(':')[2] ?? safeKey).toLowerCase();
 
   if (suffix === 'gemini-5h') return locale === 'ja' ? 'Gemini 5時間枠' : 'Gemini 5-Hour';
   if (suffix === 'gemini-weekly') return locale === 'ja' ? 'Gemini 週間枠' : 'Gemini Weekly';
