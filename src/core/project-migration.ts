@@ -31,6 +31,7 @@ import path from 'node:path';
 
 export const GENERATED_HANDOFF_MARKER = '<!-- usage-guard:generated-handoff -->';
 export const GENERATED_INDEX_MARKER = '<!-- usage-guard:generated-index -->';
+export const GENERATED_ARCHIVE_MARKER = '<!-- usage-guard:generated-archive -->';
 
 const O_NOFOLLOW_FLAG = typeof fsConstants.O_NOFOLLOW === 'number' ? fsConstants.O_NOFOLLOW : 0;
 
@@ -492,12 +493,41 @@ const GENERIC_CONFLICT_HEADINGS = new Set([
 const NEGATIVE_POLARITY_RE = /\b(?:deprecated|obsolete|removed|deleted|retired|disabled)\b|廃止|削除済み|無効化/i;
 const POSITIVE_POLARITY_RE = /\b(?:active|enabled|canonical|supported|required|live)\b|有効|現行|必須/i;
 
+const PROTECTED_PROMPTS_PATH_RE = /(?:^|\/)prompts\//i;
+const PROTECTED_CONTRACTS_PATH_RE = /(?:^|\/)contracts\//i;
+const PROTECTED_CONTRACT_FILE_RE = /(?:^|\/)contract\.md$/i;
+const PROTECTED_GOVERNANCE_FILE_RE = /(?:^|\/)[^/]*governance[^/]*\.md$/i;
+const BUNDLED_COPY_PATH_RE =
+  /(?:^|\/)(?:complete[_-]?single[_-]?file|all[_-]?in[_-]?one|single[_-]?file|combined|bundle|merged)[^/]*\.md$/i;
+
+const HISTORICAL_LOG_FILE_RE =
+  /(?:validation|progress|status|handoff|changelog|log|report|journal)/i;
+const HISTORICAL_DATE_STAMP_RE = /\b(20\d{2}[-/]\d{2}[-/]\d{2})\b/;
+const HISTORICAL_LOG_KEEP_HEADING_RE =
+  /(?:summary|要点|読み方|結果一覧|\bopen\b|未検証|次に着手|decision|requirement|goal|architecture|security)/i;
+const HISTORICAL_LOG_MIN_BYTES = 24_576;
+const HISTORICAL_LOG_MIN_SECTIONS = 8;
+const HISTORICAL_LOG_KEEP_NEWEST_COUNT = 5;
+
+function isBundledCopyPath(relPath: string): boolean {
+  return BUNDLED_COPY_PATH_RE.test(relPath);
+}
+
+function isProtectedPath(relPath: string): boolean {
+  return (
+    PROTECTED_PROMPTS_PATH_RE.test(relPath) ||
+    PROTECTED_CONTRACTS_PATH_RE.test(relPath) ||
+    PROTECTED_CONTRACT_FILE_RE.test(relPath) ||
+    PROTECTED_GOVERNANCE_FILE_RE.test(relPath)
+  );
+}
+
 function isCriticalHeadingText(heading: string): boolean {
   return CRITICAL_SECTION_PATTERNS.some((re) => re.test(heading));
 }
 
 function isProtectedInstructionFile(file: InventoryFileEntry): boolean {
-  return file.isBootContext || file.category === 'instruction';
+  return file.isBootContext || file.category === 'instruction' || isProtectedPath(file.path);
 }
 
 function blockContainsCriticalHeadingOrRule(blockText: string): boolean {
@@ -525,6 +555,12 @@ function blockContainsCriticalContent(blockText: string): boolean {
 
 function pickCanonicalFile(files: readonly InventoryFileEntry[]): InventoryFileEntry {
   return [...files].sort((a, b) => {
+    const aBundle = isBundledCopyPath(a.path) ? 1 : 0;
+    const bBundle = isBundledCopyPath(b.path) ? 1 : 0;
+    if (aBundle !== bBundle) return aBundle - bBundle;
+    const aProt = isProtectedInstructionFile(a) ? 0 : 1;
+    const bProt = isProtectedInstructionFile(b) ? 0 : 1;
+    if (aProt !== bProt) return aProt - bProt;
     const pa = CANONICAL_CATEGORY_PRIORITY[a.category];
     const pb = CANONICAL_CATEGORY_PRIORITY[b.category];
     if (pa !== pb) return pa - pb;
@@ -567,7 +603,7 @@ interface LineRangeReplacement {
   readonly startLine: number;
   readonly endLine: number;
   readonly replacementLines: readonly string[];
-  readonly kind: 'archive_completed' | 'deduplicate_reference' | 'semantic_dedup' | 'semantic_archive';
+  readonly kind: 'archive_completed' | 'archive_history' | 'deduplicate_reference' | 'semantic_dedup' | 'semantic_archive';
   readonly actionId: string;
   readonly reason: string;
   readonly referencesToPreserve: readonly string[];
@@ -964,6 +1000,161 @@ function makeArchiveFileName(relPath: string): string {
     .slice(0, 64) || 'doc';
   const shortHash = sha256Hex(relPath).slice(0, 8);
   return `${slug}-${shortHash}.completed.md`;
+}
+
+function makeHistoryArchiveFileName(relPath: string): string {
+  const withoutExt = relPath.replace(/\.md$/i, '');
+  const slug = withoutExt
+    .toLowerCase()
+    .replace(/[^a-z0-9]+/g, '-')
+    .replace(/^-+|-+$/g, '')
+    .slice(0, 64) || 'doc';
+  const shortHash = sha256Hex(relPath).slice(0, 8);
+  return `${slug}-${shortHash}.history.md`;
+}
+
+interface DatedLogSection {
+  readonly heading: string;
+  readonly slug: string;
+  readonly date: string;
+  readonly startLine: number;
+  readonly endLine: number;
+}
+
+function buildHistoricalLogArchiveExtract(
+  file: InventoryFileEntry,
+  originalContent: string,
+  archiveTarget: string,
+  excludedRanges: readonly { readonly startLine: number; readonly endLine: number }[],
+): {
+  archiveContent: string;
+  replacements: LineRangeReplacement[];
+  archivedSectionCount: number;
+  firstDate: string;
+  lastDate: string;
+} | null {
+  if (isProtectedInstructionFile(file) || file.category === 'archive' || isBundledCopyPath(file.path)) {
+    return null;
+  }
+  if (file.bytes < HISTORICAL_LOG_MIN_BYTES) return null;
+
+  const h1Title = file.headings.find((h) => h.level === 1)?.text ?? '';
+  const baseName = path.posix.basename(file.path);
+  if (!HISTORICAL_LOG_FILE_RE.test(baseName) && !HISTORICAL_LOG_FILE_RE.test(h1Title)) {
+    return null;
+  }
+
+  const lines = originalContent.split(/\r?\n/);
+  const candidates: DatedLogSection[] = [];
+
+  for (let i = 0; i < file.headings.length; i += 1) {
+    const h = file.headings[i]!;
+    if (h.level !== 2 && h.level !== 3) continue;
+    const dateMatch = HISTORICAL_DATE_STAMP_RE.exec(h.text);
+    if (!dateMatch) continue;
+    if (isCriticalHeadingText(h.text) || HISTORICAL_LOG_KEEP_HEADING_RE.test(h.text)) continue;
+
+    let endLine = lines.length;
+    let hasCriticalNestedHeading = false;
+    for (let j = i + 1; j < file.headings.length; j += 1) {
+      const next = file.headings[j]!;
+      if (next.level <= h.level) {
+        endLine = next.line - 1;
+        break;
+      }
+      if (isCriticalHeadingText(next.text) || HISTORICAL_LOG_KEEP_HEADING_RE.test(next.text)) {
+        hasCriticalNestedHeading = true;
+      }
+    }
+    if (hasCriticalNestedHeading) continue;
+
+    // Skip if nested inside an already-selected higher-level dated section or excluded range.
+    const nested = candidates.some((c) => h.line >= c.startLine && h.line <= c.endLine);
+    if (nested) continue;
+    const overlapsExcluded = excludedRanges.some(
+      (r) => h.line <= r.endLine && endLine >= r.startLine,
+    );
+    if (overlapsExcluded) continue;
+
+    // Skip if section body contains critical directive bullet lines so critical rules remain inline.
+    const bodyText = lines.slice(h.line - 1, endLine).join('\n');
+    const bodyLines = bodyText.split(/\r?\n/);
+    const hasCriticalBullet = bodyLines.some(
+      (line) => /^\s*[-*]\s+/.test(line) && CRITICAL_DIRECTIVE_BLOCK_RE.test(line.trim()),
+    );
+    if (hasCriticalBullet) continue;
+
+    candidates.push({
+      heading: h.text,
+      slug: h.slug,
+      date: dateMatch[1]!.replace(/\//g, '-'),
+      startLine: h.line,
+      endLine,
+    });
+  }
+
+  if (candidates.length < HISTORICAL_LOG_MIN_SECTIONS) return null;
+
+  const sortedByDate = [...candidates].sort((a, b) => {
+    const cmp = a.date.localeCompare(b.date);
+    if (cmp !== 0) return cmp;
+    return a.startLine - b.startLine;
+  });
+
+  const olderToArchive = sortedByDate.slice(0, sortedByDate.length - HISTORICAL_LOG_KEEP_NEWEST_COUNT);
+  if (olderToArchive.length === 0) return null;
+
+  const firstDate = olderToArchive[0]!.date;
+  const lastDate = olderToArchive[olderToArchive.length - 1]!.date;
+  const olderInDocOrder = [...olderToArchive].sort((a, b) => a.startLine - b.startLine);
+
+  const archiveDir = path.posix.dirname(archiveTarget);
+  const relBackToSource = path.posix.relative(archiveDir, file.path);
+  const relToArchive = path.posix.relative(path.posix.dirname(file.path), archiveTarget);
+
+  const archiveBlocks: string[] = [
+    `# Historical Log Archive: ${file.path}`,
+    '',
+    GENERATED_ARCHIVE_MARKER,
+    `Original source: [${file.path}](${relBackToSource})`,
+    `Archived range: ${firstDate} .. ${lastDate} (${olderInDocOrder.length} section(s))`,
+    '',
+  ];
+
+  const actionId = `archive_history_${sha256Hex(file.path).slice(0, 8)}`;
+  const refsToPreserve = file.criticalSections.map((h) => `${file.path}#${slugifyHeading(h)}`);
+  const pointerLine = `> Archived ${olderInDocOrder.length} older dated log sections (${firstDate} .. ${lastDate}) to [${archiveTarget}](${relToArchive}).`;
+
+  const replacements: LineRangeReplacement[] = [];
+  for (let idx = 0; idx < olderInDocOrder.length; idx += 1) {
+    const sec = olderInDocOrder[idx]!;
+    const rawSection = lines.slice(sec.startLine - 1, sec.endLine).join('\n');
+    archiveBlocks.push(rawSection, '');
+    replacements.push({
+      startLine: sec.startLine,
+      endLine: sec.endLine,
+      replacementLines: idx === 0 ? [pointerLine, ''] : [],
+      kind: 'archive_history',
+      actionId,
+      reason: `Archive ${olderInDocOrder.length} older dated log section(s) (${firstDate} .. ${lastDate}) from ${file.path} to ${archiveTarget}, keeping the newest ${HISTORICAL_LOG_KEEP_NEWEST_COUNT} dated sections and critical headings intact.`,
+      referencesToPreserve: [...refsToPreserve, archiveTarget],
+    });
+  }
+
+  const archiveContent = archiveBlocks.join('\n');
+  const { compactedContent } = composeSourceEdits(originalContent, replacements);
+  const critCheck = verifyCriticalSectionsPreserved(file, originalContent, compactedContent);
+  if (!critCheck.ok) return null;
+  const savedTokens = Math.max(0, estimateTokens(originalContent) - estimateTokens(compactedContent));
+  if (savedTokens <= 0) return null;
+
+  return {
+    archiveContent,
+    replacements,
+    archivedSectionCount: olderInDocOrder.length,
+    firstDate,
+    lastDate,
+  };
 }
 
 function compileIgnorePattern(pattern: string): RegExp {
@@ -1533,18 +1724,78 @@ function renderIndexMarkdown(
   return lines.join('\n');
 }
 
+const MAX_HANDOFF_CRITICAL_LINKS = 40;
+const MAX_HANDOFF_CONFLICT_ITEMS = 15;
+
+const HANDOFF_CATEGORY_ORDER: Record<DocCategory, number> = {
+  instruction: 0,
+  handoff: 1,
+  status: 2,
+  spec: 3,
+  adr: 4,
+  plan: 5,
+  readme: 6,
+  doc: 7,
+  archive: 8,
+};
+
+const CONFLICT_KIND_PRIORITY: Record<ConflictOrAmbiguousItem['kind'], number> = {
+  unowned_target_conflict: 0,
+  symlink_warning: 1,
+  semantic_conflict: 2,
+  potentially_stale_doc: 3,
+  duplicate_divergence: 4,
+};
+
 function renderStartupHandoffMarkdown(
   inventory: ProjectInventory,
   archivePaths: readonly string[],
   conflicts: readonly ConflictOrAmbiguousItem[],
   allowedTargets: ReadonlySet<string>,
+  indexPath = 'docs/DOC_INDEX.md',
 ): string {
-  const criticalLines: string[] = [];
-  for (const f of inventory.files) {
-    if (!allowedTargets.has(f.path)) continue;
+  const orderedFiles = [...inventory.files]
+    .filter((f) => allowedTargets.has(f.path) && f.category !== 'archive' && !isBundledCopyPath(f.path))
+    .sort((a, b) => {
+      const catDiff = (HANDOFF_CATEGORY_ORDER[a.category] ?? 9) - (HANDOFF_CATEGORY_ORDER[b.category] ?? 9);
+      if (catDiff !== 0) return catDiff;
+      return a.path.localeCompare(b.path);
+    });
+
+  const allCriticalLines: string[] = [];
+  for (const f of orderedFiles) {
     for (const heading of f.criticalSections) {
-      criticalLines.push(`- [${heading}](${f.path}#${slugifyHeading(heading)})`);
+      allCriticalLines.push(`- [${heading}](${f.path}#${slugifyHeading(heading)})`);
     }
+  }
+  const criticalLines = allCriticalLines.slice(0, MAX_HANDOFF_CRITICAL_LINKS);
+  const omittedCriticalCount = Math.max(0, allCriticalLines.length - criticalLines.length);
+  if (omittedCriticalCount > 0) {
+    criticalLines.push(
+      `- ...and ${omittedCriticalCount} more critical section(s) indexed in [${indexPath}](${indexPath}).`,
+    );
+  }
+
+  const orderedConflicts = [...conflicts].sort((a, b) => {
+    const prioDiff = (CONFLICT_KIND_PRIORITY[a.kind] ?? 9) - (CONFLICT_KIND_PRIORITY[b.kind] ?? 9);
+    if (prioDiff !== 0) return prioDiff;
+    return a.id.localeCompare(b.id);
+  });
+  const conflictLines = orderedConflicts
+    .slice(0, MAX_HANDOFF_CONFLICT_ITEMS)
+    .map((c) => `- [${c.kind}] ${c.message} (${c.paths.join(', ')})`);
+  const omittedConflicts = orderedConflicts.slice(MAX_HANDOFF_CONFLICT_ITEMS);
+  if (omittedConflicts.length > 0) {
+    const byKind = new Map<string, number>();
+    for (const c of omittedConflicts) {
+      byKind.set(c.kind, (byKind.get(c.kind) ?? 0) + 1);
+    }
+    const kindSummary = [...byKind.entries()]
+      .map(([kind, count]) => `${kind}: ${count}`)
+      .join(', ');
+    conflictLines.push(
+      `- ...and ${omittedConflicts.length} more notice item(s) (${kindSummary}) — inspect dry-run report for full details.`,
+    );
   }
 
   const validArchivePaths = archivePaths.filter((p) => allowedTargets.has(p));
@@ -1573,9 +1824,7 @@ function renderStartupHandoffMarkdown(
       : ['- (none scheduled)']),
     '',
     '## Conflicts & Ambiguous Items Requiring Notice',
-    ...(conflicts.length > 0
-      ? conflicts.map((c) => `- [${c.kind}] ${c.message} (${c.paths.join(', ')})`)
-      : ['- (none)']),
+    ...(conflictLines.length > 0 ? conflictLines : ['- (none)']),
     '',
   ];
   return lines.join('\n');
@@ -1848,6 +2097,7 @@ export async function buildMigrationDryRunPlan(
   }
 
   // 1. Archive completed sections from non-instruction bloated docs (write archive file + schedule source compaction)
+  const completedArchivedRangesByPath = new Map<string, { startLine: number; endLine: number }[]>();
   for (const f of inventory.files) {
     if (f.category === 'archive' || isProtectedInstructionFile(f)) continue;
     const completedTokens = f.completedSections.reduce((s, sec) => s + sec.approxTokens, 0);
@@ -1877,12 +2127,88 @@ export async function buildMigrationDryRunPlan(
       plannedContent: extracted.archiveContent,
     });
 
+    const ranges: { startLine: number; endLine: number }[] = [];
+    for (const rep of extracted.replacements) {
+      addSourceEdit(f.path, rep);
+      ranges.push({ startLine: rep.startLine, endLine: rep.endLine });
+    }
+    completedArchivedRangesByPath.set(f.path, ranges);
+  }
+
+  // 1d. Archive older dated historical log sections from bloated validation/progress/status/log ledgers (>24KB, >=8 dated sections, keep newest 5)
+  for (const f of inventory.files) {
+    if (f.category === 'archive' || isProtectedInstructionFile(f) || isBundledCopyPath(f.path)) {
+      continue;
+    }
+    if (f.bytes < HISTORICAL_LOG_MIN_BYTES) continue;
+
+    const originalContent = await getFileContent(f.path);
+    if (originalContent === null) continue;
+    const archiveName = makeHistoryArchiveFileName(f.path);
+    const archiveTarget = path.posix.join(archiveDir, archiveName);
+    const excludedRanges = completedArchivedRangesByPath.get(f.path) ?? [];
+
+    const extracted = buildHistoricalLogArchiveExtract(
+      f,
+      originalContent,
+      archiveTarget,
+      excludedRanges,
+    );
+    if (!extracted) continue;
+
+    archiveTargetPaths.push(archiveTarget);
+
+    actions.push({
+      id: `archive_history_${sha256Hex(f.path).slice(0, 8)}`,
+      kind: 'archive_completed',
+      sourcePaths: [f.path],
+      targetPath: archiveTarget,
+      reason: `Archive ${extracted.archivedSectionCount} older dated log section(s) (${extracted.firstDate} .. ${extracted.lastDate}) from ${f.path} into ${archiveTarget}, keeping the newest ${HISTORICAL_LOG_KEEP_NEWEST_COUNT} dated sections and critical headings intact.`,
+      estimatedTokenSavings: 0,
+      reversible: true,
+      preservesOriginals: true,
+      referencesToPreserve: f.criticalSections.map((h) => `${f.path}#${slugifyHeading(h)}`),
+      plannedContent: extracted.archiveContent,
+    });
+
     for (const rep of extracted.replacements) {
       addSourceEdit(f.path, rep);
     }
   }
 
   // 2. Deterministic deduplication of exact duplicate blocks (and semantic fallback ONLY for ambiguous duplicates)
+  // Anti-cycle DAG tracking: never point any file at a bundled copy or create circular pointer edges.
+  const canonicalTargetPaths = new Set<string>();
+  const dedupSecondaryPaths = new Set<string>();
+  const dedupEdges = new Map<string, Set<string>>();
+  const hasDedupPath = (from: string, to: string): boolean => {
+    if (from === to) return true;
+    const visited = new Set<string>();
+    const stack = [from];
+    while (stack.length > 0) {
+      const cur = stack.pop()!;
+      if (visited.has(cur)) continue;
+      visited.add(cur);
+      const nexts = dedupEdges.get(cur);
+      if (!nexts) continue;
+      if (nexts.has(to)) return true;
+      for (const n of nexts) {
+        if (!visited.has(n)) stack.push(n);
+      }
+    }
+    return false;
+  };
+  const recordDedupEdge = (secondary: string, primary: string): void => {
+    canonicalTargetPaths.add(primary);
+    dedupSecondaryPaths.add(secondary);
+    let edges = dedupEdges.get(secondary);
+    if (!edges) {
+      edges = new Set<string>();
+      dedupEdges.set(secondary, edges);
+    }
+    edges.add(primary);
+  };
+
   for (const dup of inventory.duplicateBlocks) {
     const locPaths = Array.from(new Set(dup.locations.map((l) => l.path)));
     const involvedFiles = locPaths
@@ -1933,6 +2259,21 @@ export async function buildMigrationDryRunPlan(
         continue;
       }
 
+      // Anti-cycle & anti-bundle guard: never point a file into a bundled copy or create pointer cycles.
+      if (
+        secFile.path !== primaryFile.path &&
+        (isBundledCopyPath(primaryFile.path) || hasDedupPath(primaryFile.path, secFile.path))
+      ) {
+        ambiguousLocations.push({
+          loc,
+          reason: isBundledCopyPath(primaryFile.path)
+            ? `Canonical target (${primaryFile.path}) is a bundled copy; skipped pointer rewrite`
+            : `Skipped pointer rewrite to avoid circular reference between ${secFile.path} and ${primaryFile.path}`,
+          blockText,
+        });
+        continue;
+      }
+
       // NEVER auto-strip critical directive/prohibition/requirement/decision blocks.
       if (blockContainsCriticalContent(blockText)) {
         ambiguousLocations.push({
@@ -1961,6 +2302,9 @@ export async function buildMigrationDryRunPlan(
           `${loc.path}:${loc.startLine}-${loc.endLine}`,
         ],
       });
+      if (secFile.path !== primaryFile.path) {
+        recordDedupEdge(secFile.path, primaryFile.path);
+      }
       scheduledAnyDeterministic = true;
     }
 
@@ -1993,7 +2337,9 @@ export async function buildMigrationDryRunPlan(
             dropLoc &&
             keepLoc &&
             !isProtectedInstructionFile(dropFile) &&
-            dropFile.category !== 'archive'
+            dropFile.category !== 'archive' &&
+            !isBundledCopyPath(keepFile.path) &&
+            !hasDedupPath(keepFile.path, dropFile.path)
           ) {
             const dropContent = await getFileContent(dropFile.path);
             const dropBlock = dropContent
@@ -2013,6 +2359,9 @@ export async function buildMigrationDryRunPlan(
                   referencesToPreserve: [`${keepFile.path}${keepSlug ? `#${keepSlug}` : ''}`],
                   resolvedBySemanticClassifier: true,
                 });
+                if (dropFile.path !== keepFile.path) {
+                  recordDedupEdge(dropFile.path, keepFile.path);
+                }
                 acted = true;
               }
             }
@@ -2212,7 +2561,9 @@ export async function buildMigrationDryRunPlan(
     const netSaved = Math.max(0, estimateTokens(originalContent) - estimateTokens(compactedContent));
     if (netSaved <= 0) continue;
 
-    const hasArchiveEdit = appliedEdits.some((e) => e.kind === 'archive_completed');
+    const hasArchiveEdit = appliedEdits.some(
+      (e) => e.kind === 'archive_completed' || e.kind === 'archive_history',
+    );
     const hasDedupOnly = !hasArchiveEdit && appliedEdits.every((e) => e.kind === 'deduplicate_reference' || e.kind === 'semantic_dedup');
     const actionKind: MigrationActionKind = hasDedupOnly ? 'deduplicate_reference' : 'compact_source';
     const anySemantic = appliedEdits.some((e) => e.resolvedBySemanticClassifier === true);
@@ -2270,7 +2621,7 @@ export async function buildMigrationDryRunPlan(
     referencesToPreserve: inventory.files.flatMap((f) =>
       f.criticalSections.map((h) => `${f.path}#${slugifyHeading(h)}`),
     ),
-    plannedContent: renderStartupHandoffMarkdown(inventory, archiveTargetPaths, conflicts, allowedTargets),
+    plannedContent: renderStartupHandoffMarkdown(inventory, archiveTargetPaths, conflicts, allowedTargets, indexPath),
   });
 
   // Record explicit presence + SHA-256 preconditions for ALL target paths (including absent files!)

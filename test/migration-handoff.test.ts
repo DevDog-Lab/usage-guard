@@ -1170,3 +1170,203 @@ test('G1: defaultExecRunner isolates classifier cwd in an ephemeral temp directo
   assert.ok(usedCwd.includes('usage-guard-cls-'), `Expected isolated temp dir, got ${usedCwd}`);
   await assert.rejects(() => stat(usedCwd));
 });
+
+test('P1 Bug 1a: prompts/, contracts/CONTRACT.md, and *governance*.md are strictly protected from auto-mutation', async () => {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'ug-mig-p1-prot-'));
+  try {
+    await mkdir(path.join(base, 'prompts'), { recursive: true });
+    await mkdir(path.join(base, 'contracts', 'video-job-api', '1.5.0'), { recursive: true });
+    await mkdir(path.join(base, 'docs'), { recursive: true });
+
+    const sharedDup =
+      'This intentionally duplicated contract and governance clause exceeds one hundred and twenty characters so deduplication would otherwise touch every non-protected file.';
+    const completedBlock = Array.from(
+      { length: 10 },
+      (_, i) => `- [x] Completed specification verification item ${i + 1} with detailed validation notes.`,
+    ).join('\n');
+
+    const promptPath = path.join(base, 'prompts', 'CLAUDE_WORKER.md');
+    const contractPath = path.join(base, 'contracts', 'video-job-api', '1.5.0', 'CONTRACT.md');
+    const govPath = path.join(base, 'docs', '05-orca-agent-governance.md');
+    const regularPath = path.join(base, 'docs', 'notes.md');
+
+    const promptContent = `# Worker Prompt\n\n${sharedDup}\n\n## [x] Completed Checklist\n${completedBlock}\n`;
+    const contractContent = `# Video Job API Contract 1.5.0\n\n${sharedDup}\n\n## [x] Completed Schema Check\n${completedBlock}\n`;
+    const govContent = `# Orca Agent Governance\n\n${sharedDup}\n\n## [x] Completed Policy Review\n${completedBlock}\n`;
+    const regularContent = `# Regular Notes\n\n${sharedDup}\n`;
+
+    await writeFile(promptPath, promptContent, 'utf8');
+    await writeFile(contractPath, contractContent, 'utf8');
+    await writeFile(govPath, govContent, 'utf8');
+    await writeFile(regularPath, regularContent, 'utf8');
+
+    const promptHash = sha256Hex(promptContent);
+    const contractHash = sha256Hex(contractContent);
+    const govHash = sha256Hex(govContent);
+
+    const inv = await scanProjectInventory(base);
+    const plan = await buildMigrationDryRunPlan(inv);
+
+    // None of the protected files may have planned writes or archive extractions
+    const mutatedTargets = plan.actions
+      .filter((a) => a.plannedContent !== undefined)
+      .map((a) => a.targetPath);
+    assert.ok(!mutatedTargets.includes('prompts/CLAUDE_WORKER.md'));
+    assert.ok(!mutatedTargets.includes('contracts/video-job-api/1.5.0/CONTRACT.md'));
+    assert.ok(!mutatedTargets.includes('docs/05-orca-agent-governance.md'));
+    assert.ok(!plan.actions.some((a) => a.kind === 'archive_completed' && a.sourcePaths.includes('prompts/CLAUDE_WORKER.md')));
+    assert.ok(!plan.actions.some((a) => a.kind === 'archive_completed' && a.sourcePaths.includes('contracts/video-job-api/1.5.0/CONTRACT.md')));
+    assert.ok(!plan.actions.some((a) => a.kind === 'archive_completed' && a.sourcePaths.includes('docs/05-orca-agent-governance.md')));
+
+    const applied = await applyMigrationPlan(plan, { approved: true });
+    assert.equal(applied.ok, true);
+    assert.equal(sha256Hex(await readFile(promptPath)), promptHash);
+    assert.equal(sha256Hex(await readFile(contractPath)), contractHash);
+    assert.equal(sha256Hex(await readFile(govPath)), govHash);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('P1 Bug 1b/1c: modular docs beat COMPLETE_SINGLE_FILE.md as canonical with zero circular pointers', async () => {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'ug-mig-p1-bundle-'));
+  try {
+    await mkdir(path.join(base, 'docs'), { recursive: true });
+
+    const blockA =
+      'Alpha module acceptance paragraph deliberately longer than one hundred and twenty characters for exact duplicate detection between modular doc 01 and single-file bundle.';
+    const blockB =
+      'Beta quality acceptance paragraph deliberately longer than one hundred and twenty characters for exact duplicate detection between modular doc 06 and single-file bundle.';
+
+    // COMPLETE_SINGLE_FILE.md sorts BEFORE docs/01.md and docs/06.md alphabetically!
+    const bundleContent = [
+      '# Complete Single File Spec',
+      '',
+      '## Module 01',
+      '',
+      blockA,
+      '',
+      '## Quality Acceptance',
+      '',
+      blockB,
+      '',
+    ].join('\n');
+    const doc01Content = ['# Module 01 Spec', '', '## Overview', '', blockA, ''].join('\n');
+    const doc06Content = ['# Quality Acceptance', '', '## Acceptance Criteria', '', blockB, ''].join('\n');
+
+    await writeFile(path.join(base, 'COMPLETE_SINGLE_FILE.md'), bundleContent, 'utf8');
+    await writeFile(path.join(base, 'docs', '01-architecture.md'), doc01Content, 'utf8');
+    await writeFile(path.join(base, 'docs', '06-quality-acceptance.md'), doc06Content, 'utf8');
+
+    const inv = await scanProjectInventory(base);
+    const plan = await buildMigrationDryRunPlan(inv);
+    const applied = await applyMigrationPlan(plan, { approved: true });
+    assert.equal(applied.ok, true);
+
+    const after01 = await readFile(path.join(base, 'docs', '01-architecture.md'), 'utf8');
+    const after06 = await readFile(path.join(base, 'docs', '06-quality-acceptance.md'), 'utf8');
+    const afterBundle = await readFile(path.join(base, 'COMPLETE_SINGLE_FILE.md'), 'utf8');
+
+    // Modular source docs stay untouched with full original content (never point into COMPLETE_SINGLE_FILE.md!)
+    assert.equal(after01, doc01Content);
+    assert.equal(after06, doc06Content);
+    assert.ok(!after01.includes('COMPLETE_SINGLE_FILE.md'));
+    assert.ok(!after06.includes('COMPLETE_SINGLE_FILE.md'));
+
+    // Bundled copy points outward to BOTH modular canonical docs
+    assert.match(afterBundle, /\[01-architecture\.md\]\(docs\/01-architecture\.md#overview\)/);
+    assert.match(afterBundle, /\[06-quality-acceptance\.md\]\(docs\/06-quality-acceptance\.md#acceptance-criteria\)/);
+    assert.ok(!afterBundle.includes(blockA));
+    assert.ok(!afterBundle.includes(blockB));
+
+    // Startup handoff omits bundled copy critical links and stays well below soft token budget
+    const afterHandoff = await readFile(path.join(base, 'docs', 'HANDOFF.md'), 'utf8');
+    assert.ok(!afterHandoff.includes('(COMPLETE_SINGLE_FILE.md#'));
+    assert.ok(estimateTokens(afterHandoff) < 4_000);
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});
+
+test('P1 Bug 1d: PHASE1_VALIDATION.md (>24KB, 10 dated sections) archives oldest 5, keeps summary + open + newest 5, and rolls back byte-for-byte', async () => {
+  const base = await mkdtemp(path.join(os.tmpdir(), 'ug-mig-p1-hist-'));
+  try {
+    await mkdir(path.join(base, 'docs'), { recursive: true });
+
+    const filler =
+      'Detailed deterministic validation transcript recording passing checks, fixture checksums, timings, and observed telemetry metrics for this run. ';
+    const datedSections = Array.from({ length: 10 }, (_, idx) => {
+      const day = String(idx + 1).padStart(2, '0');
+      const body = Array.from({ length: 18 }, (__, j) => `- Run check ${j + 1}: ${filler}`).join('\n');
+      return [`## 2026-10-${day} Validation Batch ${idx + 1}`, body, ''].join('\n');
+    }).join('\n');
+
+    const origContent = [
+      '# Phase 1 Validation Report',
+      '',
+      '## Summary',
+      '- Overall phase 1 validation ledger summary line kept inline.',
+      '',
+      '## Open Items & Uncertainties',
+      '- Still tracking live soak verification on next release.',
+      '',
+      datedSections,
+    ].join('\n');
+
+    assert.ok(Buffer.byteLength(origContent, 'utf8') >= 24_576, 'Fixture must be >= 24KB');
+
+    const targetPath = path.join(base, 'docs', 'PHASE1_VALIDATION.md');
+    await writeFile(targetPath, origContent, 'utf8');
+    const origHash = sha256Hex(origContent);
+    const beforeTokens = estimateTokens(origContent);
+
+    const inv = await scanProjectInventory(base);
+    const plan = await buildMigrationDryRunPlan(inv);
+
+    const historyArchiveAction = plan.actions.find(
+      (a) => a.kind === 'archive_completed' && a.targetPath.endsWith('.history.md'),
+    );
+    assert.ok(historyArchiveAction, 'Expected .history.md archive action');
+    assert.match(historyArchiveAction.plannedContent ?? '', /<!-- usage-guard:generated-archive -->/);
+
+    const applied = await applyMigrationPlan(plan, { approved: true });
+    assert.equal(applied.ok, true);
+
+    const afterContent = await readFile(targetPath, 'utf8');
+    const afterTokens = estimateTokens(afterContent);
+    assert.ok(afterTokens < beforeTokens, `Expected token reduction (${afterTokens} < ${beforeTokens})`);
+
+    // Summary, open items, and newest 5 dated sections (2026-10-06 .. 2026-10-10) stay inline
+    assert.match(afterContent, /## Summary/);
+    assert.match(afterContent, /## Open Items & Uncertainties/);
+    for (let d = 6; d <= 10; d += 1) {
+      const day = String(d).padStart(2, '0');
+      assert.ok(afterContent.includes(`## 2026-10-${day} Validation Batch ${d}`), `Expected 2026-10-${day} preserved`);
+    }
+
+    // Oldest 5 dated sections (2026-10-01 .. 2026-10-05) moved out with concise pointer summary line
+    assert.match(
+      afterContent,
+      /> Archived 5 older dated log sections \(2026-10-01 \.\. 2026-10-05\) to \[docs\/archive\/.+\.history\.md\]\(archive\/.+\.history\.md\)\./,
+    );
+    for (let d = 1; d <= 5; d += 1) {
+      const day = String(d).padStart(2, '0');
+      assert.ok(!afterContent.includes(`## 2026-10-${day} Validation Batch ${d}`), `Expected 2026-10-${day} archived`);
+    }
+
+    const archiveText = await readFile(path.join(base, historyArchiveAction.targetPath), 'utf8');
+    assert.match(archiveText, /<!-- usage-guard:generated-archive -->/);
+    for (let d = 1; d <= 5; d += 1) {
+      const day = String(d).padStart(2, '0');
+      assert.ok(archiveText.includes(`## 2026-10-${day} Validation Batch ${d}`));
+    }
+
+    // Rollback restores PHASE1_VALIDATION.md byte-for-byte and removes the archive file
+    const rb = await rollbackMigration(applied.backupManifestPath!);
+    assert.equal(rb.ok, true);
+    assert.equal(sha256Hex(await readFile(targetPath)), origHash);
+    await assert.rejects(() => readFile(path.join(base, historyArchiveAction.targetPath)));
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});

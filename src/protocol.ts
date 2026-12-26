@@ -153,6 +153,20 @@ export interface HarnessUpstreamCapabilityView {
   readonly reason: string;
 }
 
+export interface RotationAdvisoryView {
+  readonly projectId: string;
+  readonly runId: string;
+  readonly sessionId: string | null;
+  readonly harness: string;
+  readonly evaluatedAt: number;
+  readonly action: string;
+  readonly reason: string;
+  readonly contextTokens: number | null;
+  readonly compactionCount: number | null;
+  readonly cacheHitRatio: number | null;
+  readonly autoRotationDisabled: boolean;
+}
+
 export interface ContextGuardDashboardSummary {
   readonly config: ContextGuardConfig;
   readonly coordinatorBindings: readonly CoordinatorGenerationBinding[];
@@ -166,6 +180,7 @@ export interface ContextGuardDashboardSummary {
   readonly switchOrigins?: readonly SwitchOriginRecord[];
   readonly switchHistory?: readonly SwitchHistoryEntry[];
   readonly upstreamCapabilities?: readonly HarnessUpstreamCapabilityView[];
+  readonly advisoryRecommendations?: readonly RotationAdvisoryView[];
 }
 
 export interface DashboardSnapshot {

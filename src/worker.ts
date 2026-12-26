@@ -213,6 +213,7 @@ import type {
   PanelStandaloneChatView,
   PanelWorkerView,
   ProjectMigrationSummaryView,
+  RotationAdvisoryView,
   UsageWithFreshness,
 } from './protocol.ts';
 import {
@@ -1179,6 +1180,18 @@ export function compactDashboardForPanel(
           auditEntries: snapshot.auditEntries.slice(-PANEL_DASHBOARD_MAX_AUDIT_ENTRIES),
         }
       : snapshot;
+  if (
+    current.contextGuard?.advisoryRecommendations &&
+    current.contextGuard.advisoryRecommendations.length > 20
+  ) {
+    current = {
+      ...current,
+      contextGuard: {
+        ...current.contextGuard,
+        advisoryRecommendations: current.contextGuard.advisoryRecommendations.slice(-20),
+      },
+    };
+  }
 
   const byteLen = (v: DashboardSnapshot): number => Buffer.byteLength(JSON.stringify(v), 'utf8');
   if (byteLen(current) <= maxBytes) return current;
@@ -1222,6 +1235,9 @@ export function compactDashboardForPanel(
       migrations: cg.migrations.slice(-10),
       observations: cg.observations.slice(-20),
       ...(cg.switchHistory ? { switchHistory: cg.switchHistory.slice(-10) } : {}),
+      ...(cg.advisoryRecommendations
+        ? { advisoryRecommendations: cg.advisoryRecommendations.slice(-20) }
+        : {}),
     };
     current = {
       ...current,
@@ -1236,6 +1252,7 @@ export function compactDashboardForPanel(
       ...(cg.switchHistory ? { switchHistory: [] } : {}),
       ...(cg.discoveredProjects ? { discoveredProjects: [] } : {}),
       ...(cg.switchRules ? { switchRules: [] } : {}),
+      ...(cg.advisoryRecommendations ? { advisoryRecommendations: [] } : {}),
     };
     current = {
       ...current,
@@ -1964,6 +1981,25 @@ function renderDocIndexMarkdown(
   return lines.join('\n');
 }
 
+function normalizeObservationPath(raw: string | null | undefined): string {
+  if (!raw || !raw.trim()) return '';
+  const extracted = extractWorkspacePathFromWorktreeId(raw) ?? raw.trim();
+  if (!isAbsolute(extracted)) return extracted;
+  try {
+    return realpathSync(resolve(extracted));
+  } catch {
+    return resolve(extracted);
+  }
+}
+
+function inferHarnessFromObservation(obs: ContextObservation): string | null {
+  const src = obs.provenance.source.trim().toLowerCase();
+  if (src.startsWith('claude')) return 'claude';
+  if (src.startsWith('codex')) return 'codex';
+  if (src.startsWith('antigravity') || src.startsWith('agy')) return 'antigravity';
+  return null;
+}
+
 function findCoordinatorObservation(
   binding: CoordinatorGenerationBinding,
   observations: readonly ContextObservation[],
@@ -1974,22 +2010,53 @@ function findCoordinatorObservation(
     );
     if (exact) return exact;
   }
+  const targetWs =
+    normalizeObservationPath(binding.worktreeId) ||
+    (binding.projectId && isAbsolute(binding.projectId.trim())
+      ? normalizeObservationPath(binding.projectId)
+      : '');
+  const targetHarness = binding.harness.trim().toLowerCase();
+  if (targetWs) {
+    const wsMatches = observations.filter((o) => {
+      const obsWs =
+        normalizeObservationPath(o.correlation.worktreeId) ||
+        (o.correlation.projectId && isAbsolute(o.correlation.projectId.trim())
+          ? normalizeObservationPath(o.correlation.projectId)
+          : '');
+      if (!obsWs || obsWs !== targetWs) return false;
+      const obsHarness = inferHarnessFromObservation(o);
+      if (obsHarness !== null && targetHarness) {
+        return obsHarness === targetHarness;
+      }
+      return o.correlation.provider === binding.provider;
+    });
+    if (wsMatches.length > 0) {
+      wsMatches.sort((a, b) => b.provenance.observedAt - a.provenance.observedAt);
+      return wsMatches[0]!;
+    }
+  }
   if (binding.worktreeId && binding.worktreeId.trim()) {
-    const byWt = observations.find(
+    const byWt = observations.filter(
       (o) =>
         o.correlation.worktreeId === binding.worktreeId &&
         o.correlation.provider === binding.provider,
     );
-    if (byWt) return byWt;
+    if (byWt.length > 0) {
+      byWt.sort((a, b) => b.provenance.observedAt - a.provenance.observedAt);
+      return byWt[0]!;
+    }
   }
   if (binding.projectId && binding.projectId.trim()) {
-    const byProj = observations.find(
+    const byProj = observations.filter(
       (o) =>
         o.correlation.projectId === binding.projectId &&
         o.correlation.role === 'coordinator' &&
         o.correlation.provider === binding.provider,
     );
-    if (byProj) return byProj;
+    if (byProj.length > 0) {
+      byProj.sort((a, b) => b.provenance.observedAt - a.provenance.observedAt);
+      return byProj[0]!;
+    }
   }
   return null;
 }
@@ -2265,6 +2332,8 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     { cursor: IncrementalJsonlCursor; state: CodexSessionAccumulator }
   >();
   let latestObservations: readonly ContextObservation[] = [];
+  const advisoryRecommendations = new Map<string, RotationAdvisoryView>();
+  const lastAdvisoryActionByKey = new Map<string, string>();
   let zeroChangeSkips = 0;
   const handoffControllers = new Map<string, HandoffSyncController>();
   const projectHandoffStates = new Map<string, HandoffState>();
@@ -3547,6 +3616,61 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     now,
   }) => {
     const observations: ContextObservation[] = [];
+    const ACTIVE_JSONL_WINDOW_MS = 86_400_000;
+    const MAX_ACTIVE_CLAUDE_FILES_PER_WS = 2;
+
+    const canonicalWorkspacePaths = new Set<string>();
+    for (const ws of knownWorkspacePaths) {
+      const norm = normalizeObservationPath(ws);
+      if (norm) canonicalWorkspacePaths.add(norm);
+    }
+
+    const attachWorkspaceCorrelation = (
+      obs: ContextObservation,
+      fallbackWsPath: string,
+      observedCwd: string | null,
+    ): ContextObservation => {
+      const resolvedWs = normalizeObservationPath(observedCwd || fallbackWsPath);
+      if (!resolvedWs) return obs;
+      const nextWorktreeId =
+        obs.correlation.worktreeId && obs.correlation.worktreeId.trim()
+          ? obs.correlation.worktreeId
+          : resolvedWs;
+      const nextProjectId =
+        obs.correlation.projectId && obs.correlation.projectId.trim()
+          ? obs.correlation.projectId
+          : resolvedWs;
+      if (
+        nextWorktreeId === obs.correlation.worktreeId &&
+        nextProjectId === obs.correlation.projectId
+      ) {
+        return obs;
+      }
+      return {
+        ...obs,
+        correlation: {
+          ...obs.correlation,
+          worktreeId: nextWorktreeId,
+          projectId: nextProjectId,
+        },
+      };
+    };
+
+    const inspectSafeJsonl = (
+      dirReal: string,
+      filePath: string,
+    ): { readonly realPath: string; readonly mtimeMs: number } | null => {
+      try {
+        const ls = lstatSync(filePath);
+        if (ls.isSymbolicLink() || !ls.isFile()) return null;
+        const fileReal = realpathSync(filePath);
+        const rel = relative(dirReal, fileReal);
+        if (rel.startsWith('..') || isAbsolute(rel)) return null;
+        return { realPath: fileReal, mtimeMs: ls.mtimeMs };
+      } catch {
+        return null;
+      }
+    };
 
     // 1. Antigravity sanitized per-session statusline JSON (fails softly if absent)
     try {
@@ -3559,39 +3683,104 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     }
 
     let filesRead = 0;
+    const seenJsonlRealPaths = new Set<string>();
 
-    // 2. Claude Code incremental JSONL (ONLY matched known workspace dirs + sessionIds)
+    // 2. Claude Code incremental JSONL (exact sessionId matches + newest active workspace files)
     const claudeRoot = deps.claudeProjectsDir ?? join(homedir(), '.claude', 'projects');
-    if (knownSessionIds.size > 0 && knownWorkspacePaths.length > 0 && existsSync(claudeRoot)) {
+    if (knownWorkspacePaths.length > 0 && existsSync(claudeRoot)) {
       const claudeProvider = claudeRoutedToZai ? 'zai-glm' : 'unknown';
       for (const wsPath of knownWorkspacePaths) {
         if (filesRead >= MAX_JSONL_FILES_PER_TICK) break;
-        const projDir = join(claudeRoot, encodeClaudeProjectDirName(wsPath));
-        if (!existsSync(projDir)) continue;
-        for (const sid of knownSessionIds) {
+        const canonicalWs = normalizeObservationPath(wsPath);
+        const candidateProjDirs = Array.from(
+          new Set([
+            join(claudeRoot, encodeClaudeProjectDirName(wsPath)),
+            ...(canonicalWs ? [join(claudeRoot, encodeClaudeProjectDirName(canonicalWs))] : []),
+          ]),
+        );
+
+        for (const projDir of candidateProjDirs) {
           if (filesRead >= MAX_JSONL_FILES_PER_TICK) break;
-          if (!sid || sid.includes('/') || sid.includes('..') || isSecretFilename(sid)) continue;
-          const filePath = join(projDir, `${sid}.jsonl`);
-          if (!existsSync(filePath)) continue;
+          if (!existsSync(projDir)) continue;
+          let projDirReal: string;
           try {
-            const prior = claudeCursors.get(filePath);
-            const res = readClaudeSessionContext(
-              filePath,
-              { provider: claudeProvider, observedAt: now },
-              prior?.cursor,
-              prior?.state,
-            );
-            claudeCursors.set(filePath, { cursor: res.cursor, state: res.state });
-            observations.push(res.observation);
-            filesRead += 1;
+            const projLs = lstatSync(projDir);
+            if (projLs.isSymbolicLink() || !projLs.isDirectory()) continue;
+            projDirReal = realpathSync(projDir);
           } catch {
-            // Never block tick on I/O errors
+            continue;
+          }
+
+          // 2a. Exact ${sid}.jsonl matches (preserves existing deterministic lookups)
+          for (const sid of knownSessionIds) {
+            if (filesRead >= MAX_JSONL_FILES_PER_TICK) break;
+            if (!sid || sid.includes('/') || sid.includes('..') || isSecretFilename(sid)) continue;
+            const filePath = join(projDir, `${sid}.jsonl`);
+            if (!existsSync(filePath)) continue;
+            const safe = inspectSafeJsonl(projDirReal, filePath);
+            if (!safe || seenJsonlRealPaths.has(safe.realPath)) continue;
+            try {
+              const prior = claudeCursors.get(filePath);
+              const res = readClaudeSessionContext(
+                filePath,
+                { provider: claudeProvider, observedAt: now },
+                prior?.cursor,
+                prior?.state,
+              );
+              claudeCursors.set(filePath, { cursor: res.cursor, state: res.state });
+              seenJsonlRealPaths.add(safe.realPath);
+              observations.push(attachWorkspaceCorrelation(res.observation, canonicalWs || wsPath, res.state.cwd));
+              filesRead += 1;
+            } catch {
+              // Never block tick on I/O errors
+            }
+          }
+
+          // 2b. Scan active workspace .jsonl files (provider UUID != Orca session UUID on live Orca)
+          let dirEntries: string[] = [];
+          try {
+            dirEntries = readdirSync(projDir);
+          } catch {
+            continue;
+          }
+          const recentFiles: { filePath: string; realPath: string; mtimeMs: number }[] = [];
+          for (const name of dirEntries) {
+            if (!name.endsWith('.jsonl') || name.startsWith('.') || isSecretFilename(name)) continue;
+            const filePath = join(projDir, name);
+            const safe = inspectSafeJsonl(projDirReal, filePath);
+            if (!safe || seenJsonlRealPaths.has(safe.realPath)) continue;
+            if (now - safe.mtimeMs > ACTIVE_JSONL_WINDOW_MS) continue;
+            recentFiles.push({ filePath, realPath: safe.realPath, mtimeMs: safe.mtimeMs });
+          }
+          recentFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
+
+          let activeReadForWs = 0;
+          for (const item of recentFiles) {
+            if (filesRead >= MAX_JSONL_FILES_PER_TICK) break;
+            if (activeReadForWs >= MAX_ACTIVE_CLAUDE_FILES_PER_WS) break;
+            if (seenJsonlRealPaths.has(item.realPath)) continue;
+            try {
+              const prior = claudeCursors.get(item.filePath);
+              const res = readClaudeSessionContext(
+                item.filePath,
+                { provider: claudeProvider, observedAt: now },
+                prior?.cursor,
+                prior?.state,
+              );
+              claudeCursors.set(item.filePath, { cursor: res.cursor, state: res.state });
+              seenJsonlRealPaths.add(item.realPath);
+              observations.push(attachWorkspaceCorrelation(res.observation, canonicalWs || wsPath, res.state.cwd));
+              filesRead += 1;
+              activeReadForWs += 1;
+            } catch {
+              // Never block tick on I/O errors
+            }
           }
         }
       }
     }
 
-    // 3. Codex incremental JSONL (bounded to today/yesterday day dirs & known sessions)
+    // 3. Codex incremental JSONL (bounded to today/yesterday day dirs, known sessions & active workspace-matched files)
     const codexRoot = deps.codexSessionsDir ?? join(homedir(), '.codex', 'sessions');
     if (
       filesRead < MAX_JSONL_FILES_PER_TICK &&
@@ -3607,8 +3796,19 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         const dir = join(codexRoot, yyyy, mm, dd);
         if (existsSync(dir)) dateDirs.push(dir);
       }
+
+      const fallbackCandidates: { filePath: string; realPath: string; mtimeMs: number }[] = [];
+
       for (const dir of dateDirs) {
         if (filesRead >= MAX_JSONL_FILES_PER_TICK) break;
+        let dirReal: string;
+        try {
+          const dirLs = lstatSync(dir);
+          if (dirLs.isSymbolicLink() || !dirLs.isDirectory()) continue;
+          dirReal = realpathSync(dir);
+        } catch {
+          continue;
+        }
         let entries: string[] = [];
         try {
           entries = readdirSync(dir);
@@ -3618,13 +3818,19 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         for (const name of entries) {
           if (filesRead >= MAX_JSONL_FILES_PER_TICK) break;
           if (!name.endsWith('.jsonl') || name.startsWith('.') || isSecretFilename(name)) continue;
+          const filePath = join(dir, name);
+          const safe = inspectSafeJsonl(dirReal, filePath);
+          if (!safe || seenJsonlRealPaths.has(safe.realPath)) continue;
+
           const matchesKnownSession = Array.from(knownSessionIds).some(
             (sid) => sid.length >= 6 && name.includes(sid),
           );
-          if (!matchesKnownSession && !claudeCursors.has(join(dir, name)) && !codexCursors.has(join(dir, name))) {
+          if (!matchesKnownSession && !claudeCursors.has(filePath) && !codexCursors.has(filePath)) {
+            if (canonicalWorkspacePaths.size > 0 && now - safe.mtimeMs <= ACTIVE_JSONL_WINDOW_MS) {
+              fallbackCandidates.push({ filePath, realPath: safe.realPath, mtimeMs: safe.mtimeMs });
+            }
             continue;
           }
-          const filePath = join(dir, name);
           try {
             const prior = codexCursors.get(filePath);
             const res = readCodexSessionContext(
@@ -3634,8 +3840,36 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
               prior?.state,
             );
             codexCursors.set(filePath, { cursor: res.cursor, state: res.state });
-            observations.push(res.observation);
+            seenJsonlRealPaths.add(safe.realPath);
+            observations.push(attachWorkspaceCorrelation(res.observation, '', res.state.cwd));
             filesRead += 1;
+          } catch {
+            // Never block tick on I/O errors
+          }
+        }
+      }
+
+      // 3b. Read remaining recent Codex JSONLs and include only those matching a known workspace path
+      if (filesRead < MAX_JSONL_FILES_PER_TICK && fallbackCandidates.length > 0) {
+        fallbackCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
+        for (const item of fallbackCandidates) {
+          if (filesRead >= MAX_JSONL_FILES_PER_TICK) break;
+          if (seenJsonlRealPaths.has(item.realPath)) continue;
+          try {
+            const prior = codexCursors.get(item.filePath);
+            const res = readCodexSessionContext(
+              item.filePath,
+              { provider: 'codex', observedAt: now },
+              prior?.cursor,
+              prior?.state,
+            );
+            seenJsonlRealPaths.add(item.realPath);
+            filesRead += 1;
+            const obsWs = normalizeObservationPath(res.state.cwd);
+            if (obsWs && canonicalWorkspacePaths.has(obsWs)) {
+              codexCursors.set(item.filePath, { cursor: res.cursor, state: res.state });
+              observations.push(attachWorkspaceCorrelation(res.observation, obsWs, res.state.cwd));
+            }
           } catch {
             // Never block tick on I/O errors
           }
@@ -3704,6 +3938,9 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       switchOrigins,
       switchHistory,
       upstreamCapabilities,
+      ...(advisoryRecommendations.size > 0
+        ? { advisoryRecommendations: Array.from(advisoryRecommendations.values()).slice(-20) }
+        : {}),
     };
   };
 
@@ -5577,18 +5814,82 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       }
     }
 
-    // Autonomous rotation economics evaluation (Finding 1-4):
-    // Trigger ONLY when evaluateRotationEconomics returns 'rotate_at_boundary' at a verified
-    // task/phase boundary with positive net benefit and all safety gates allowing rotation.
-    if (
-      deps.listWorkersStrict &&
-      deps.listSessionsStrict &&
-      deps.listRunTasksStrict &&
-      deps.listRunGatesStrict
-    ) {
+    // Autonomous rotation economics evaluation (Finding 1-4) + read-only advisory mode (Bug 3):
+    // When mode === 'active' and allowAutoRotation !== true, evaluate & record advisory recommendations
+    // WITHOUT launching or requesting any rotation. When allowAutoRotation === true, trigger ONLY when
+    // evaluateRotationEconomics returns 'rotate_at_boundary' at a verified task/phase boundary.
+    {
       const stateNow = deps.getState();
       const cgCfg = getContextGuardConfig(stateNow);
       const activeRotations = deps.rotationEngine.listRotations();
+
+      const buildEconomicsInput = (params: {
+        binding: CoordinatorGenerationBinding;
+        obs: ContextObservation;
+        atTaskBoundary: boolean;
+        taskRelatedness: TaskRelatedness;
+        remainingWorkEstimate: RemainingWorkEstimate;
+        totalTaskCount: number;
+      }): RotationEconomicsInput => {
+        let handoffCost = 2_000;
+        const rawWs = extractWorkspacePathFromWorktreeId(params.binding.worktreeId);
+        if (rawWs) {
+          const rootCheck = validateAllowedProjectRoot(rawWs, deps.getAllowedWorkspaceRoots());
+          if (rootCheck.ok && rootCheck.realPath) {
+            const relHandoff = resolveManagedHandoffPath(rootCheck.realPath);
+            const hRead = readFileNoFollowIfExists(rootCheck.realPath, relHandoff);
+            if (hRead.ok && hRead.exists && hRead.content) {
+              handoffCost = Math.max(100, estimateTokens(hRead.content));
+            }
+          }
+        }
+
+        const currentCtx = params.obs.currentContextTokens;
+        const remainingTurns =
+          params.remainingWorkEstimate === 'high'
+            ? 10
+            : params.remainingWorkEstimate === 'medium'
+              ? 5
+              : params.remainingWorkEstimate === 'low'
+                ? 1
+                : params.totalTaskCount > 0
+                  ? 1
+                  : null;
+        const hasCosts = currentCtx !== null && currentCtx > 0 && remainingTurns !== null;
+        const launchCost = params.obs.costMetrics?.launchTokens ?? 1_500;
+        const cacheRebuildCost =
+          params.obs.cache.confidence === 'unknown'
+            ? handoffCost + launchCost
+            : Math.round((params.obs.cache.cacheReadTokens ?? 0) * 0.25);
+        const reResearchCost =
+          params.taskRelatedness === 'same_task' && currentCtx !== null
+            ? Math.round(currentCtx * 0.25)
+            : 1_500;
+        const drainWaitPenalty = 500;
+
+        return {
+          context: params.obs,
+          atTaskBoundary: params.atTaskBoundary,
+          taskRelatedness: params.taskRelatedness,
+          harness: params.binding.harness,
+          provider: params.binding.provider,
+          remainingWorkEstimate: params.remainingWorkEstimate,
+          expectedContinueCost: hasCosts ? currentCtx * remainingTurns : null,
+          expectedFreshCost: hasCosts ? (handoffCost + launchCost) * remainingTurns : null,
+          handoffCost: hasCosts ? handoffCost : null,
+          launchCost: hasCosts ? launchCost : null,
+          reResearchCost: hasCosts ? reResearchCost : null,
+          cacheRebuildCost: hasCosts ? cacheRebuildCost : null,
+          drainWaitPenalty: hasCosts ? drainWaitPenalty : null,
+        };
+      };
+
+      const hasStrictLists = Boolean(
+        deps.listWorkersStrict &&
+          deps.listSessionsStrict &&
+          deps.listRunTasksStrict &&
+          deps.listRunGatesStrict,
+      );
 
       for (const binding of deps.rotationEngine.listCoordinatorBindings()) {
         if (binding.status !== 'active') continue;
@@ -5601,6 +5902,130 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
             r.phase !== 'rolled_back',
         );
         if (hasOpenRotation) continue;
+
+        const override = resolveProjectOverride(cgCfg, {
+          projectId: binding.projectId,
+          worktreeId: binding.worktreeId,
+        });
+        if (!override || override.mode !== 'active') continue;
+
+        const bindingKey = makeCoordinatorBindingKey(binding.projectId, binding.runId);
+
+        // Read-only advisory evaluation when auto-rotation is disabled (pending upstream hard fence)
+        if (override.allowAutoRotation !== true) {
+          const obs = findCoordinatorObservation(binding, latestObservations);
+          if (!obs) continue;
+
+          let atTaskBoundary = false;
+          let taskRelatedness: TaskRelatedness = 'unknown';
+          let remainingWorkEstimate: RemainingWorkEstimate = 'unknown';
+          let totalTaskCount = 0;
+
+          if (hasStrictLists) {
+            const [wRes, sRes, tRes, gRes] = await Promise.all([
+              deps.listWorkersStrict!(),
+              deps.listSessionsStrict!(),
+              deps.listRunTasksStrict!(binding.runId),
+              deps.listRunGatesStrict!(binding.runId),
+            ]);
+            if (wRes.ok && sRes.ok && tRes.ok && gRes.ok) {
+              totalTaskCount = tRes.items.length;
+              const activeRunWorkers = wRes.items.filter(
+                (w) => w.runId === binding.runId && isActiveWorkerSnapshot(w),
+              );
+              const openRunGates = gRes.items.filter(isOpenGateRecord);
+              const matchedSession = binding.coordinatorSessionId
+                ? sRes.items.find((s) => s.orcaSessionId === binding.coordinatorSessionId)
+                : undefined;
+              const sessionState = (matchedSession?.state ?? '').trim().toLowerCase();
+              const repeatedCompactions = (obs.compactionCount ?? 0) >= 2;
+              const sessionAtCleanBoundary =
+                sessionState === 'done' ||
+                sessionState === 'idle' ||
+                (repeatedCompactions && sessionState !== 'unknown' && sessionState !== '');
+
+              const completedTasks = tRes.items.filter((t) => {
+                const st = t.status.trim().toLowerCase();
+                return st === 'completed' || st === 'done' || st === 'succeeded';
+              });
+              const inProgressTasks = tRes.items.filter((t) => {
+                const st = t.status.trim().toLowerCase();
+                return st === 'in_progress' || st === 'running' || st === 'active' || st === 'working';
+              });
+              const remainingTasks = tRes.items.filter((t) => {
+                const st = t.status.trim().toLowerCase();
+                return st === 'pending' || st === 'todo' || st === 'ready' || st === 'open' || st === 'queued';
+              });
+
+              atTaskBoundary =
+                activeRunWorkers.length === 0 &&
+                openRunGates.length === 0 &&
+                inProgressTasks.length === 0 &&
+                sessionAtCleanBoundary;
+
+              if (inProgressTasks.length > 0) {
+                taskRelatedness = 'same_task';
+              } else if (completedTasks.length > 0) {
+                taskRelatedness = 'independent_task';
+              } else if (remainingTasks.length > 0) {
+                taskRelatedness = 'same_task';
+              }
+
+              remainingWorkEstimate =
+                remainingTasks.length >= 3
+                  ? 'high'
+                  : remainingTasks.length >= 1
+                    ? 'medium'
+                    : tRes.items.length > 0
+                      ? 'low'
+                      : 'unknown';
+            }
+          }
+
+          const assessment = evaluateRotationEconomics(
+            buildEconomicsInput({
+              binding,
+              obs,
+              atTaskBoundary,
+              taskRelatedness,
+              remainingWorkEstimate,
+              totalTaskCount,
+            }),
+          );
+
+          advisoryRecommendations.set(bindingKey, {
+            projectId: binding.projectId,
+            runId: binding.runId,
+            sessionId: obs.correlation.sessionId ?? binding.coordinatorSessionId,
+            harness: binding.harness,
+            evaluatedAt: now,
+            action: assessment.recommendedAction,
+            reason: assessment.reasons.join('; '),
+            contextTokens: obs.currentContextTokens,
+            compactionCount: obs.compactionCount,
+            cacheHitRatio: obs.cache.cacheHitRatio,
+            autoRotationDisabled: true,
+          });
+
+          const prevAction = lastAdvisoryActionByKey.get(bindingKey);
+          if (prevAction !== assessment.recommendedAction) {
+            lastAdvisoryActionByKey.set(bindingKey, assessment.recommendedAction);
+            deps.getAudit().record({
+              eventKind: 'reconcile',
+              targetRef: bindingKey,
+              reasonCodes: ['rotation_advisory_evaluated', assessment.recommendedAction],
+              outcome: `Advisory rotation evaluation: ${assessment.recommendedAction} (autoRotationDisabled=true)`,
+              dryRun: deps.getState().config.dryRun,
+            });
+          }
+          continue;
+        }
+
+        // Auto-rotation is explicitly enabled: clear any prior read-only advisory entry.
+        advisoryRecommendations.delete(bindingKey);
+        lastAdvisoryActionByKey.delete(bindingKey);
+
+        if (!hasStrictLists) continue;
 
         const cooldownCheck = deps.rotationEngine.canAttemptAutonomousRotation(
           binding.projectId,
@@ -5617,12 +6042,6 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           continue;
         }
 
-        const override = resolveProjectOverride(cgCfg, {
-          projectId: binding.projectId,
-          worktreeId: binding.worktreeId,
-        });
-        if (!override || override.mode !== 'active' || override.allowAutoRotation !== true) continue;
-
         const gate = evaluateSharedSafetyGate(
           buildSafetyGateForProject('rotation', binding.projectId, binding.runId, true),
         );
@@ -5635,10 +6054,10 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         if (!obs && !hasSwitchPolicy) continue;
 
         const [wRes, sRes, tRes, gRes] = await Promise.all([
-          deps.listWorkersStrict(),
-          deps.listSessionsStrict(),
-          deps.listRunTasksStrict(binding.runId),
-          deps.listRunGatesStrict(binding.runId),
+          deps.listWorkersStrict!(),
+          deps.listSessionsStrict!(),
+          deps.listRunTasksStrict!(binding.runId),
+          deps.listRunGatesStrict!(binding.runId),
         ]);
         if (!wRes.ok || !sRes.ok || !tRes.ok || !gRes.ok) continue;
 
@@ -5807,56 +6226,14 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
                 ? 'low'
                 : 'unknown';
 
-        // Measure actual managed handoff token cost when present on disk
-        let handoffCost = 2_000;
-        const rawWs = extractWorkspacePathFromWorktreeId(binding.worktreeId);
-        if (rawWs) {
-          const rootCheck = validateAllowedProjectRoot(rawWs, deps.getAllowedWorkspaceRoots());
-          if (rootCheck.ok && rootCheck.realPath) {
-            const relHandoff = resolveManagedHandoffPath(rootCheck.realPath);
-            const hRead = readFileNoFollowIfExists(rootCheck.realPath, relHandoff);
-            if (hRead.ok && hRead.exists && hRead.content) {
-              handoffCost = Math.max(100, estimateTokens(hRead.content));
-            }
-          }
-        }
-
-        const currentCtx = obs.currentContextTokens;
-        const remainingTurns =
-          remainingWorkEstimate === 'high'
-            ? 10
-            : remainingWorkEstimate === 'medium'
-              ? 5
-              : remainingWorkEstimate === 'low'
-                ? 1
-                : null;
-        const hasCosts = currentCtx !== null && currentCtx > 0 && remainingTurns !== null;
-        const launchCost = obs.costMetrics?.launchTokens ?? 1_500;
-        const cacheRebuildCost =
-          obs.cache.confidence === 'unknown'
-            ? handoffCost + launchCost
-            : Math.round((obs.cache.cacheReadTokens ?? 0) * 0.25);
-        const reResearchCost =
-          taskRelatedness === 'same_task' && currentCtx !== null
-            ? Math.round(currentCtx * 0.25)
-            : 1_500;
-        const drainWaitPenalty = 500;
-
-        const economicsInput: RotationEconomicsInput = {
-          context: obs,
+        const economicsInput = buildEconomicsInput({
+          binding,
+          obs,
           atTaskBoundary,
           taskRelatedness,
-          harness: binding.harness,
-          provider: binding.provider,
           remainingWorkEstimate,
-          expectedContinueCost: hasCosts ? currentCtx * remainingTurns : null,
-          expectedFreshCost: hasCosts ? (handoffCost + launchCost) * remainingTurns : null,
-          handoffCost: hasCosts ? handoffCost : null,
-          launchCost: hasCosts ? launchCost : null,
-          reResearchCost: hasCosts ? reResearchCost : null,
-          cacheRebuildCost: hasCosts ? cacheRebuildCost : null,
-          drainWaitPenalty: hasCosts ? drainWaitPenalty : null,
-        };
+          totalTaskCount: tRes.items.length,
+        });
 
         const assessment = evaluateRotationEconomics(economicsInput);
         if (assessment.recommendedAction === 'rotate_at_boundary') {

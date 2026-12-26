@@ -7370,4 +7370,286 @@ describe('unified coordinator auto-switching runtime integration', () => {
       true,
     );
   });
+
+  it('P1 Bug 2: collectObservations discovers live Claude JSONL with mismatched provider UUID via workspace path and correlates to coordinator binding', async () => {
+    const projectDir = realpathSync(createTempDir('ug-p1-bug2-ws-'));
+    const claudeDir = createTempDir('ug-p1-bug2-claude-');
+    const codexDir = createTempDir('ug-p1-bug2-codex-');
+    const agyDir = createTempDir('ug-p1-bug2-agy-');
+    const nowMs = Date.now();
+
+    const encodedWs = projectDir.replace(/[^a-zA-Z0-9]/g, '-');
+    const projClaudeDir = join(claudeDir, encodedWs);
+    mkdirSync(projClaudeDir, { recursive: true });
+
+    // Provider UUID differs completely from Orca session UUID (`orca_coord_uuid`)
+    const providerUuid = 'provider-uuid-9999-live';
+    writeFileSync(
+      join(projClaudeDir, `${providerUuid}.jsonl`),
+      [
+        JSON.stringify({
+          type: 'assistant',
+          sessionId: providerUuid,
+          cwd: projectDir,
+          timestamp: nowMs - 1_000,
+          message: {
+            id: 'msg_live_1',
+            model: 'glm-5.3',
+            usage: { input_tokens: 12_000, output_tokens: 500, cache_read_input_tokens: 68_000 },
+          },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    // Also add a recent Codex rollout JSONL matching the same workspace path
+    const nowDate = new Date(nowMs);
+    const yyyy = String(nowDate.getUTCFullYear());
+    const mm = String(nowDate.getUTCMonth() + 1).padStart(2, '0');
+    const dd = String(nowDate.getUTCDate()).padStart(2, '0');
+    const dayDir = join(codexDir, yyyy, mm, dd);
+    mkdirSync(dayDir, { recursive: true });
+    writeFileSync(
+      join(dayDir, 'rollout-2026-12-26-thread-abc123.jsonl'),
+      [
+        JSON.stringify({
+          type: 'session_meta',
+          timestamp: nowMs - 2_000,
+          payload: { id: 'thread-abc123', cwd: projectDir },
+        }),
+        JSON.stringify({
+          type: 'event_msg',
+          timestamp: nowMs - 1_500,
+          payload: {
+            type: 'token_count',
+            info: {
+              last_token_usage: {
+                input_tokens: 20_000,
+                cached_input_tokens: 10_000,
+                output_tokens: 400,
+                total_tokens: 20_400,
+              },
+              model_context_window: 200_000,
+            },
+          },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const h = makeTestHarness({
+      allowedRoots: [projectDir],
+      antigravitySessionsDir: agyDir,
+      claudeProjectsDir: claudeDir,
+      codexSessionsDir: codexDir,
+    });
+
+    const obs = h.runtime.collectObservations({
+      knownSessionIds: new Set(['orca_coord_uuid']),
+      knownWorkspacePaths: [projectDir],
+      claudeRoutedToZai: true,
+      now: nowMs,
+    });
+
+    const claudeObs = obs.find((o) => o.correlation.sessionId === providerUuid);
+    assert.ok(claudeObs, 'Expected live Claude JSONL with mismatched provider UUID to be discovered');
+    assert.equal(claudeObs.currentContextTokens, 80_000);
+    assert.equal(claudeObs.correlation.worktreeId, projectDir);
+
+    const codexObs = obs.find((o) => o.provenance.source === 'codex-jsonl');
+    assert.ok(codexObs, 'Expected workspace-matched live Codex JSONL to be discovered');
+    assert.equal(codexObs.correlation.worktreeId, projectDir);
+
+    // Correlate the mismatched provider UUID observation to the Orca coordinator binding via reconcileRotations advisory mode
+    h.rotationEngine.registerCoordinatorBinding({
+      projectId: projectDir,
+      worktreeId: `wt::${projectDir}`,
+      runId: 'run_live_coord',
+      coordinatorSessionId: 'orca_coord_uuid',
+      coordinatorHandle: null,
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model: 'glm-5.3',
+      effort: null,
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: nowMs,
+    });
+    await h.runtime.handleSetConfig({
+      projectId: projectDir,
+      mode: 'active',
+      allowAutoRotation: false,
+    });
+    await h.runtime.reconcileRotations(nowMs);
+
+    const advisories = h.runtime.buildSummary().advisoryRecommendations ?? [];
+    assert.equal(advisories.length, 1);
+    assert.equal(advisories[0]!.sessionId, providerUuid);
+    assert.equal(advisories[0]!.contextTokens, 80_000);
+    assert.equal(advisories[0]!.autoRotationDisabled, true);
+  });
+
+  it('P1 Bug 3: reconcileRotations records advisoryRecommendations & deduped audit entry when allowAutoRotation === false with zero launches', async () => {
+    const projectDir = realpathSync(createTempDir('ug-p1-bug3-'));
+    const claudeDir = createTempDir('ug-p1-bug3-claude-');
+    const codexDir = createTempDir('ug-p1-bug3-codex-');
+    const agyDir = createTempDir('ug-p1-bug3-agy-');
+    const nowMs = 1_800_000_000_000;
+
+    const encodedWs = projectDir.replace(/[^a-zA-Z0-9]/g, '-');
+    const projClaudeDir = join(claudeDir, encodedWs);
+    mkdirSync(projClaudeDir, { recursive: true });
+    writeFileSync(
+      join(projClaudeDir, 'sess_adv_1.jsonl'),
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'sess_adv_1',
+        cwd: projectDir,
+        timestamp: nowMs,
+        message: {
+          id: 'msg_adv_1',
+          model: 'glm-5.3',
+          usage: { input_tokens: 40_000, output_tokens: 1_000, cache_read_input_tokens: 110_000 },
+        },
+      }) + '\n',
+      'utf8',
+    );
+
+    const mem = createMemoryStorage();
+    const store = new PersistentGuardStore(mem.backend);
+    const rotationEngine = new GenerationRotationEngine();
+    const audit = new AuditLogger({ nowFn: () => nowMs });
+    let launchCalls = 0;
+    let state: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+      },
+    };
+    const runtime: ReturnType<typeof createContextGuardRuntime> = createContextGuardRuntime({
+      getState: () => state,
+      setState: (next) => {
+        state = next;
+      },
+      persistState: async () => {
+        state = { ...state, auditEntries: audit.list() };
+        await store.save(state);
+      },
+      getAudit: () => audit,
+      rotationEngine,
+      getAllowedWorkspaceRoots: () => [projectDir],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      listWorkersStrict: async () => ({ ok: true, items: [] }),
+      listSessionsStrict: async () => ({
+        ok: true,
+        items: [{ orcaSessionId: 'sess_adv_1', state: 'done', worktreeId: `wt::${projectDir}` }],
+      }),
+      listRunTasksStrict: async () => ({
+        ok: true,
+        items: [
+          { id: 't1', status: 'completed', title: 'Task 1', dependsOn: [] },
+          { id: 't2', status: 'pending', title: 'Task 2', dependsOn: [] },
+          { id: 't3', status: 'pending', title: 'Task 3', dependsOn: [] },
+          { id: 't4', status: 'pending', title: 'Task 4', dependsOn: [] },
+        ],
+      }),
+      listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      launchFreshAgent: async () => {
+        launchCalls += 1;
+        return { ok: true, sessionId: 'should_not_launch', kind: 'launched' };
+      },
+      antigravitySessionsDir: agyDir,
+      claudeProjectsDir: claudeDir,
+      codexSessionsDir: codexDir,
+      buildDashboard: () => makeTestDashboard(runtime.buildSummary()),
+      nowFn: () => nowMs,
+    });
+
+    rotationEngine.registerCoordinatorBinding({
+      projectId: 'proj-adv',
+      worktreeId: `wt::${projectDir}`,
+      runId: 'run_adv_1',
+      coordinatorSessionId: 'sess_adv_1',
+      coordinatorHandle: null,
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model: 'glm-5.3',
+      effort: null,
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: nowMs,
+    });
+
+    await runtime.handleSetConfig({
+      projectId: 'proj-adv',
+      mode: 'active',
+      allowAutoRotation: false,
+    });
+
+    runtime.collectObservations({
+      knownSessionIds: new Set(['sess_adv_1']),
+      knownWorkspacePaths: [projectDir],
+      claudeRoutedToZai: true,
+      now: nowMs,
+    });
+
+    // Tick 1: records advisory recommendation + audit entry, zero rotations/launches
+    await runtime.reconcileRotations(nowMs);
+    // Tick 2: same recommended action -> audit entry MUST be deduplicated
+    await runtime.reconcileRotations(nowMs + 5_000);
+
+    assert.equal(launchCalls, 0);
+    assert.equal(rotationEngine.listRotations().length, 0);
+
+    const summary = runtime.buildSummary();
+    assert.ok(summary.advisoryRecommendations && summary.advisoryRecommendations.length === 1);
+    const adv = summary.advisoryRecommendations[0]!;
+    assert.equal(adv.projectId, 'proj-adv');
+    assert.equal(adv.runId, 'run_adv_1');
+    assert.equal(adv.sessionId, 'sess_adv_1');
+    assert.equal(adv.harness, 'claude');
+    assert.equal(adv.action, 'rotate_at_boundary');
+    assert.equal(adv.contextTokens, 150_000);
+    assert.equal(adv.autoRotationDisabled, true);
+
+    const advAudits = audit
+      .list()
+      .filter((e) => e.reasonCodes.includes('rotation_advisory_evaluated'));
+    assert.equal(advAudits.length, 1);
+    assert.equal(advAudits[0]!.reasonCodes.includes('rotate_at_boundary'), true);
+
+    // compactDashboardForPanel caps advisoryRecommendations to 20 entries when compacting
+    const manyAdvisories = Array.from({ length: 30 }, (_, i) => ({
+      ...adv,
+      runId: `run_${i}`,
+    }));
+    const bigSnapshot: DashboardSnapshot = {
+      ...makeTestDashboard({
+        ...summary,
+        advisoryRecommendations: manyAdvisories,
+      }),
+      auditEntries: Array.from({ length: 200 }, (_, i) => ({
+        timestamp: nowMs + i,
+        eventKind: 'reconcile' as const,
+        targetRef: `t_${i}`,
+        reasonCodes: ['r'.repeat(800)],
+        outcome: 'o'.repeat(1_200),
+        dryRun: false,
+      })),
+    };
+    const compacted = compactDashboardForPanel(bigSnapshot);
+    assert.ok((compacted.contextGuard?.advisoryRecommendations?.length ?? 0) <= 20);
+  });
 });
