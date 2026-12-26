@@ -77,6 +77,22 @@ import {
 import { AGENT_CAPABILITY_MATRIX } from './adapters/usage/types.ts';
 import { AuditLogger, redactSensitiveText } from './core/audit.ts';
 import { evaluateRotationEconomics } from './core/cache-policy.ts';
+import {
+  evaluateCoordinatorSwitchDecision,
+  isTargetEligibleForSwitch,
+  MAX_GLOBAL_SWITCH_RULES,
+  MAX_PROJECT_SWITCH_RULES,
+  normalizeSwitchProviderId,
+  resolveEffortSupportFromModels,
+  validateCoordinatorSwitchRule,
+  validateSwitchTargetProfile,
+  type CoordinatorSwitchRule,
+  type RequestedSwitchTarget,
+  type SwitchHistoryEntry,
+  type SwitchTargetProfile,
+  type SwitchTriggerKind,
+  type TargetPolicyStatus,
+} from './core/coordinator-switch.ts';
 import type {
   ContextObservation,
   ObservationConfidence,
@@ -86,6 +102,7 @@ import type {
 } from './core/context-types.ts';
 import { evaluateFreshness } from './core/freshness.ts';
 import {
+  buildCandidateFromBinding,
   COOPERATIVE_RETIREMENT_MAX_STOP_ATTEMPTS,
   COOPERATIVE_RETIREMENT_STOP_RETRY_INTERVAL_MS,
   COORDINATOR_RETIREMENT_PROMPT,
@@ -186,6 +203,7 @@ import type {
   DashboardSnapshot,
   DiscoveredProjectView,
   GuardHealthSummary,
+  HarnessUpstreamCapabilityView,
   PanelCoordinatorView,
   PanelStandaloneChatView,
   PanelWorkerView,
@@ -833,6 +851,8 @@ export function resolveObservedLaunchIdentity(params: {
   readonly newHandle: string | null;
   readonly observedIdentities: Record<string, SessionIdentity>;
   readonly latestUsage: readonly UsageSnapshot[];
+  readonly latestUsageWithFreshness?: readonly UsageWithFreshness[];
+  readonly expectedAccountFingerprint?: string | null;
   readonly claudeRoutedToZai: boolean;
 }): {
   readonly provider: string | null;
@@ -871,7 +891,32 @@ export function resolveObservedLaunchIdentity(params: {
     accountFingerprint = observedId.accountFingerprint.trim();
   }
   if (!accountFingerprint && provider && provider.toLowerCase() !== 'unknown') {
-    accountFingerprint = inferAccountFingerprintFromUsage(provider, params.latestUsage);
+    const inferred = inferAccountFingerprintFromUsage(provider, params.latestUsage);
+    const expected = params.expectedAccountFingerprint?.trim() || '';
+    const isExplicitNonDefault = expected !== '' && expected.toLowerCase() !== 'default';
+    if (inferred) {
+      if (isExplicitNonDefault) {
+        const normProv = normalizeQuotaProviderId(provider);
+        const freshnessOk =
+          !params.latestUsageWithFreshness ||
+          (() => {
+            const matching = params.latestUsageWithFreshness.filter(
+              (u) => normalizeQuotaProviderId(u.snapshot.provider) === normProv,
+            );
+            return (
+              matching.length > 0 &&
+              matching.every(
+                (u) => u.snapshot.status === 'ok' && u.freshness.state === 'fresh',
+              )
+            );
+          })();
+        if (inferred === expected && freshnessOk) {
+          accountFingerprint = inferred;
+        }
+      } else {
+        accountFingerprint = inferred;
+      }
+    }
   }
 
   return { provider, accountFingerprint };
@@ -882,14 +927,28 @@ function inferAccountFingerprintFromUsage(
   snapshots: readonly UsageSnapshot[],
 ): string | null {
   const norm = normalizeQuotaProviderId(provider);
-  const matched = snapshots.find(
-    (s) => normalizeQuotaProviderId(s.provider) === norm && s.accountFingerprint?.trim(),
-  );
-  return matched?.accountFingerprint?.trim() || null;
+  const distinct = new Set<string>();
+  for (const s of snapshots) {
+    if (normalizeQuotaProviderId(s.provider) !== norm) continue;
+    const fp = s.accountFingerprint?.trim();
+    if (fp) distinct.add(fp);
+  }
+  if (distinct.size !== 1) return null;
+  return [...distinct][0]!;
 }
 
 export const PANEL_DASHBOARD_MAX_AUDIT_ENTRIES = 100;
 export const PANEL_DASHBOARD_SOFT_MAX_BYTES = 200 * 1024; // comfortably under Orca's 256 KiB panels.post limit
+
+function stripConfigSwitchRules(cg: ContextGuardConfig): ContextGuardConfig {
+  const nextOverrides: Record<string, ProjectContextGuardOverride> = {};
+  for (const [k, v] of Object.entries(cg.projectOverrides)) {
+    const { switchRules: _drop, ...rest } = v;
+    nextOverrides[k] = rest;
+  }
+  const { switchRules: _dropGlobal, ...restCg } = cg;
+  return { ...restCg, projectOverrides: nextOverrides };
+}
 
 /**
  * Ensures any DashboardSnapshot posted or returned to an Orca panel stays comfortably below
@@ -942,15 +1001,112 @@ export function compactDashboardForPanel(
   }
 
   if (current.contextGuard) {
+    let cg = current.contextGuard;
+    cg = {
+      ...cg,
+      rotations: cg.rotations.slice(-10),
+      migrations: cg.migrations.slice(-10),
+      observations: cg.observations.slice(-20),
+      ...(cg.switchHistory ? { switchHistory: cg.switchHistory.slice(-10) } : {}),
+    };
     current = {
       ...current,
       auditEntries: current.auditEntries.slice(-5),
-      contextGuard: {
-        ...current.contextGuard,
-        rotations: current.contextGuard.rotations.slice(-10),
-        migrations: current.contextGuard.migrations.slice(-10),
-        observations: current.contextGuard.observations.slice(-20),
+      contextGuard: cg,
+    };
+    if (byteLen(current) <= maxBytes) return current;
+
+    // Progressive hard trim fallback to guarantee <= maxBytes.
+    cg = {
+      ...cg,
+      ...(cg.switchHistory ? { switchHistory: [] } : {}),
+      ...(cg.discoveredProjects ? { discoveredProjects: [] } : {}),
+      ...(cg.switchRules ? { switchRules: [] } : {}),
+    };
+    current = {
+      ...current,
+      auditEntries: [],
+      contextGuard: cg,
+    };
+    if (byteLen(current) <= maxBytes) return current;
+
+    cg = {
+      ...cg,
+      rotations: [],
+      migrations: [],
+      observations: [],
+    };
+    current = {
+      ...current,
+      contextGuard: cg,
+    };
+    if (byteLen(current) <= maxBytes) return current;
+
+    // Drop duplicated switchRules from nested config copies if still over budget.
+    cg = {
+      ...cg,
+      config: stripConfigSwitchRules(cg.config),
+    };
+    current = {
+      ...current,
+      config: current.config.contextGuard
+        ? {
+            ...current.config,
+            contextGuard: stripConfigSwitchRules(current.config.contextGuard),
+          }
+        : current.config,
+      contextGuard: cg,
+    };
+    if (byteLen(current) <= maxBytes) return current;
+
+    cg = {
+      ...cg,
+      ...(cg.availableModels ? { availableModels: {} } : {}),
+      ...(cg.switchOrigins ? { switchOrigins: [] } : {}),
+      ...(cg.upstreamCapabilities ? { upstreamCapabilities: [] } : {}),
+      coordinatorBindings: cg.coordinatorBindings.filter((b) => b.status !== 'retired'),
+    };
+    current = {
+      ...current,
+      contextGuard: cg,
+    };
+    if (byteLen(current) <= maxBytes) return current;
+
+    cg = {
+      ...cg,
+      coordinatorBindings: [],
+      config: {
+        ...cg.config,
+        projectOverrides: {},
       },
+    };
+    current = {
+      ...current,
+      contextGuard: cg,
+      config: current.config.contextGuard
+        ? {
+            ...current.config,
+            contextGuard: {
+              ...current.config.contextGuard,
+              projectOverrides: {},
+            },
+          }
+        : current.config,
+    };
+    if (byteLen(current) <= maxBytes) return current;
+  }
+
+  if (byteLen(current) > maxBytes) {
+    current = {
+      ...current,
+      auditEntries: [],
+      workers: [],
+      coordinators: [],
+      ...(current.standaloneChats ? { standaloneChats: [] } : {}),
+      overrides: [],
+      latches: [],
+      usage: [],
+      supportMatrix: [],
     };
   }
   return current;
@@ -1644,6 +1800,19 @@ export interface ContextGuardRuntimeDeps {
     readonly blocked: boolean;
     readonly reason: string | null;
   };
+  /** Optional provider policy evaluation lookup for cross-provider switching & rollback safety. */
+  readonly getProviderPolicy?: (provider: string) => {
+    readonly shouldStop: boolean;
+    readonly activeStopReasons: readonly { readonly kind: string; readonly code: string }[];
+    readonly quotaLatched: boolean;
+    readonly scheduleStopped: boolean;
+  } | null;
+  /** Optional usage snapshots with freshness assessments for switch eligibility evaluation. */
+  readonly getUsageWithFreshness?: () => readonly UsageWithFreshness[];
+  /** Optional transient 429/rate-limit signal for switch trigger evaluation. */
+  readonly isProviderRateLimited?: (provider: string) => boolean;
+  /** Optional operator notification hook (e.g. Orca `notifications.show`) for unsafe rollback holds. */
+  readonly notifyOperator?: (title: string, body: string) => Promise<void>;
   /** Optional deterministic CLI runner override for opt-in SemanticClassifier (Finding 1-2). */
   readonly semanticClassifierExecRunner?: ExecRunner;
   /** Optional read-only git worktree inspector override (Findings 1-3 & 1-5). */
@@ -1799,6 +1968,22 @@ export interface ContextGuardRuntime {
     readonly reason: string;
   }>;
   readonly handleCancelRotation: (input: unknown) => Promise<{
+    readonly dashboard: DashboardSnapshot;
+    readonly rotation: GenerationRotationRecord | null;
+    readonly ok: boolean;
+    readonly reason: string;
+  }>;
+  readonly handleSaveSwitchRule: (input: unknown) => Promise<{
+    readonly dashboard: DashboardSnapshot;
+    readonly ok: boolean;
+    readonly rule: CoordinatorSwitchRule | null;
+    readonly reason: string;
+  }>;
+  readonly handleDeleteSwitchRule: (input: unknown) => Promise<{
+    readonly dashboard: DashboardSnapshot;
+    readonly ok: boolean;
+  }>;
+  readonly handleRequestSwitch: (input: unknown) => Promise<{
     readonly dashboard: DashboardSnapshot;
     readonly rotation: GenerationRotationRecord | null;
     readonly ok: boolean;
@@ -2924,6 +3109,197 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       activeRotations: exported.activeRotations,
       retiredRunIds: [...(exported.retiredRunIds ?? [])],
       retiredSessionIds: [...(exported.retiredSessionIds ?? [])],
+      switchOrigins: exported.switchOrigins ?? {},
+      switchHistory: [...(exported.switchHistory ?? [])],
+    });
+  };
+
+  const buildUpstreamCapabilities = (): readonly HarnessUpstreamCapabilityView[] =>
+    (['claude', 'codex', 'antigravity'] as const).map((harness) => ({
+      harness,
+      isolatedTelemetryVerified: true,
+      nativeChatPreBlockAvailable: hasVerifiedBootstrapPreBlock('chat', harness),
+      productionAutoSwitchStatus: 'blocked_upstream',
+      reason: 'bootstrap_preblock_unavailable',
+    }));
+
+  const buildEffectiveSwitchRules = (
+    cgCfg: ContextGuardConfig,
+    binding: { readonly projectId: string; readonly worktreeId?: string | null },
+  ): readonly CoordinatorSwitchRule[] => {
+    const override = resolveProjectOverride(cgCfg, {
+      projectId: binding.projectId,
+      worktreeId: binding.worktreeId ?? null,
+      projectRoot: isAbsolute(binding.projectId) ? binding.projectId : null,
+    });
+    const projectRules = override?.switchRules ?? [];
+    const globalRules = cgCfg.switchRules ?? [];
+    const seen = new Set<string>();
+    const merged: CoordinatorSwitchRule[] = [];
+    for (const r of projectRules) {
+      if (seen.has(r.id)) continue;
+      seen.add(r.id);
+      merged.push(r);
+    }
+    for (const r of globalRules) {
+      if (seen.has(r.id)) continue;
+      seen.add(r.id);
+      merged.push(r);
+    }
+    return merged;
+  };
+
+  const buildAllConfiguredSwitchRules = (
+    cgCfg: ContextGuardConfig,
+  ): readonly CoordinatorSwitchRule[] => {
+    const rules: CoordinatorSwitchRule[] = [...(cgCfg.switchRules ?? [])];
+    for (const ov of Object.values(cgCfg.projectOverrides)) {
+      if (ov?.switchRules && ov.switchRules.length > 0) {
+        rules.push(...ov.switchRules);
+      }
+    }
+    return rules;
+  };
+
+  const buildProviderPoliciesLookup = (
+    binding: CoordinatorGenerationBinding,
+    rules: readonly CoordinatorSwitchRule[],
+    origin: { readonly original: { readonly provider: string } } | null,
+    usageWithFreshness: readonly UsageWithFreshness[],
+  ): Record<string, TargetPolicyStatus> => {
+    const providers = new Set<string>([binding.provider]);
+    if (origin) providers.add(origin.original.provider);
+    for (const u of usageWithFreshness) providers.add(u.snapshot.provider);
+    for (const r of rules) {
+      if (r.source.provider) providers.add(r.source.provider);
+      for (const c of r.candidates) providers.add(c.provider);
+    }
+    const map: Record<string, TargetPolicyStatus> = {};
+    for (const prov of providers) {
+      const pol = deps.getProviderPolicy?.(prov) ?? null;
+      if (pol) {
+        const first = pol.activeStopReasons[0];
+        const status: TargetPolicyStatus = {
+          shouldStop: pol.shouldStop,
+          reason: first ? `${first.kind}:${first.code}` : pol.quotaLatched ? 'quota_latch' : pol.scheduleStopped ? 'schedule_stop' : null,
+        };
+        map[prov] = status;
+        map[normalizeSwitchProviderId(prov)] = status;
+      }
+    }
+    if (!map[normalizeSwitchProviderId(binding.provider)]) {
+      const flags = deps.getSafetyFlagsForProject(binding.projectId, binding.runId);
+      if (flags.quotaLatched || flags.scheduleStopped || flags.manualPaused) {
+        const reason = flags.manualPaused
+          ? 'manual_pause'
+          : flags.quotaLatched
+            ? 'quota_latch'
+            : 'schedule_stop';
+        const status: TargetPolicyStatus = { shouldStop: true, reason };
+        map[binding.provider] = status;
+        map[normalizeSwitchProviderId(binding.provider)] = status;
+      }
+    }
+    return map;
+  };
+
+  const isTargetProviderBlockedForSwitch = (
+    targetProvider: string,
+    binding: CoordinatorGenerationBinding | null,
+    requestedTarget: RequestedSwitchTarget | null | undefined,
+  ): { readonly blocked: boolean; readonly detail?: string } => {
+    const pol = deps.getProviderPolicy?.(targetProvider) ?? null;
+    if (pol?.shouldStop) {
+      const first = pol.activeStopReasons[0];
+      return {
+        blocked: true,
+        detail: first
+          ? `target_policy_stopped:${first.kind}:${first.code}`
+          : pol.quotaLatched
+            ? 'target_policy_stopped:quota_latch'
+            : pol.scheduleStopped
+              ? 'target_policy_stopped:schedule_stop'
+              : 'target_policy_stopped',
+      };
+    }
+    const usageWithFreshness = deps.getUsageWithFreshness?.();
+    if (usageWithFreshness && requestedTarget && binding) {
+      const policies: Record<string, TargetPolicyStatus> = {};
+      if (pol) {
+        policies[targetProvider] = { shouldStop: pol.shouldStop, reason: null };
+        policies[normalizeSwitchProviderId(targetProvider)] = {
+          shouldStop: pol.shouldStop,
+          reason: null,
+        };
+      }
+      const eligibility = isTargetEligibleForSwitch({
+        current: {
+          harness: binding.harness,
+          provider: binding.provider,
+          accountFingerprint: binding.accountFingerprint,
+          model: binding.model,
+          effort: binding.effort,
+        },
+        candidate: {
+          harness: requestedTarget.harness,
+          provider: requestedTarget.provider,
+          accountFingerprint: requestedTarget.accountFingerprint || null,
+          model: requestedTarget.model,
+          effort: requestedTarget.effort,
+          minAvailableHeadroomPercent:
+            typeof requestedTarget.minAvailableHeadroomPercent === 'number' &&
+            Number.isFinite(requestedTarget.minAvailableHeadroomPercent)
+              ? requestedTarget.minAvailableHeadroomPercent
+              : 0,
+          allowPayAsYouGo: requestedTarget.allowPayAsYouGo === true,
+        },
+        usageWithFreshness,
+        providerPolicies: policies,
+        availableModelsByHarness: deps.getAvailableModels?.() ?? {},
+        claudeRoutedToZai: deps.isClaudeRoutedToZai?.() ?? false,
+      });
+      if (!eligibility.eligible) {
+        return { blocked: true, detail: eligibility.reason };
+      }
+    }
+    return { blocked: false };
+  };
+
+  const recordSwitchOutcome = (
+    record: GenerationRotationRecord,
+    outcome: SwitchHistoryEntry['outcome'],
+    reason: string,
+    verificationLevel?: SwitchHistoryEntry['verificationLevel'],
+  ): void => {
+    const isSwitch =
+      record.switchTriggerKind !== undefined || record.requestedTarget != null;
+    if (!isSwitch) return;
+    const oldBinding = deps.rotationEngine.getCoordinatorBinding(record.projectId, record.oldRunId);
+    const target = record.requestedTarget ?? record.candidate ?? null;
+    deps.rotationEngine.recordSwitchHistory({
+      at: nowFn(),
+      projectId: record.projectId,
+      fromRunId: record.oldRunId,
+      toRunId: record.newRunId,
+      triggerKind: record.switchTriggerKind ?? 'manual',
+      ruleId: record.switchRuleId ?? null,
+      fromTarget: {
+        harness: oldBinding?.harness ?? '',
+        provider: oldBinding?.provider ?? '',
+        model: oldBinding?.model ?? null,
+        effort: oldBinding?.effort ?? null,
+        accountFingerprint: oldBinding?.accountFingerprint ?? '',
+      },
+      toTarget: {
+        harness: target?.harness ?? oldBinding?.harness ?? '',
+        provider: target?.provider ?? oldBinding?.provider ?? '',
+        model: target?.model ?? null,
+        effort: target?.effort ?? null,
+        accountFingerprint: target?.accountFingerprint ?? '',
+      },
+      outcome,
+      reason,
+      ...(verificationLevel !== undefined ? { verificationLevel } : {}),
     });
   };
 
@@ -3081,6 +3457,11 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
 
     const availableModels = deps.getAvailableModels?.();
     const discoveredProjects = deps.getDiscoveredProjects?.();
+    const switchRules = buildAllConfiguredSwitchRules(cgCfg);
+    const switchOrigins = Object.values(exported.switchOrigins ?? {});
+    const rawSwitchHistory = exported.switchHistory ?? [];
+    const switchHistory = rawSwitchHistory.slice(-20);
+    const upstreamCapabilities = buildUpstreamCapabilities();
 
     return {
       config: cgCfg,
@@ -3096,6 +3477,10 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       },
       ...(availableModels && Object.keys(availableModels).length > 0 ? { availableModels } : {}),
       ...(discoveredProjects ? { discoveredProjects } : {}),
+      switchRules,
+      switchOrigins,
+      switchHistory,
+      upstreamCapabilities,
     };
   };
 
@@ -3124,15 +3509,40 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
   /** One-time audits for conditions the lifecycle refuses to act on (avoids per-tick noise). */
   const auditedHoldIds = new Set<string>();
   /** Block reasons produced by the shared safety gate (resumable once the gate allows again). */
-  const SAFETY_HOLD_REASONS: ReadonlySet<string> = new Set<string>(SAFETY_GATE_PRECEDENCE);
+  const SAFETY_HOLD_REASONS: ReadonlySet<string> = new Set<string>([
+    ...SAFETY_GATE_PRECEDENCE,
+    'target_provider_unavailable',
+  ]);
 
-  const rotationSafetyGateFor = (record: GenerationRotationRecord): SharedSafetyGateInput =>
-    buildSafetyGateForProject(
+  const rotationSafetyGateFor = (record: GenerationRotationRecord): SharedSafetyGateInput => {
+    const binding = deps.rotationEngine.getCoordinatorBinding(record.projectId, record.oldRunId);
+    const base = buildSafetyGateForProject(
       'rotation',
       record.projectId,
       record.oldRunId,
       record.candidate?.safeRetirementFenceCapability !== 'unsupported',
     );
+    const isCrossProviderSwitch = Boolean(
+      record.requestedTarget &&
+        binding &&
+        normalizeSwitchProviderId(record.requestedTarget.provider) !==
+          normalizeSwitchProviderId(binding.provider),
+    );
+    if (!isCrossProviderSwitch || !record.requestedTarget) {
+      return base;
+    }
+    const targetCheck = isTargetProviderBlockedForSwitch(
+      record.requestedTarget.provider,
+      binding,
+      record.requestedTarget,
+    );
+    return {
+      ...base,
+      isCrossProviderSwitch: true,
+      targetProviderBlocked: targetCheck.blocked,
+      ...(targetCheck.detail ? { detail: targetCheck.detail } : {}),
+    };
+  };
 
   const auditRotation = (
     targetRef: string,
@@ -3311,37 +3721,107 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       }
     }
 
-    let effortSupport: EffortSupportKind =
-      binding?.effortSupport && binding.model === model ? binding.effortSupport : 'unknown';
-    if (effortSupport === 'unknown' && harness !== 'unknown' && model) {
-      const models = await getModelsForHarness(harness);
-      effortSupport = resolveEffortSupportForModel(models, model);
+    const target = record.requestedTarget ?? null;
+    const targetHarness = target ? target.harness : harness;
+    const targetModel = target ? target.model : model;
+    let effortSupport: EffortSupportKind = 'unknown';
+    let targetModelsResolved: readonly AgentModelDescriptor[] | undefined;
+    if (targetHarness && targetHarness !== 'unknown' && targetModel) {
+      const cachedModels = deps.getAvailableModels?.()?.[targetHarness];
+      targetModelsResolved =
+        cachedModels && cachedModels.length > 0
+          ? cachedModels
+          : await getModelsForHarness(targetHarness);
+      effortSupport = resolveEffortSupportFromModels(targetModelsResolved, targetModel);
     }
+    if (effortSupport === 'unknown' && !target && binding?.effortSupport && binding.model === model) {
+      effortSupport = binding.effortSupport;
+    }
+    if (target) {
+      const availModels = deps.getAvailableModels?.() ?? {};
+      const modelsForValidation: Readonly<Record<string, readonly AgentModelDescriptor[]>> =
+        availModels[targetHarness] && availModels[targetHarness]!.length > 0
+          ? availModels
+          : {
+              ...availModels,
+              ...(targetModelsResolved ? { [targetHarness]: targetModelsResolved } : {}),
+            };
+      const targetValidation = validateSwitchTargetProfile(
+        {
+          harness: target.harness,
+          provider: target.provider,
+          accountFingerprint: target.accountFingerprint || null,
+          model: target.model,
+          effort: effortSupport === 'unsupported_fixed' ? null : target.effort,
+          minAvailableHeadroomPercent:
+            typeof target.minAvailableHeadroomPercent === 'number' &&
+            Number.isFinite(target.minAvailableHeadroomPercent)
+              ? target.minAvailableHeadroomPercent
+              : 0,
+          allowPayAsYouGo: target.allowPayAsYouGo === true,
+        },
+        modelsForValidation,
+        deps.isClaudeRoutedToZai?.() ?? false,
+      );
+      if (!targetValidation.ok) {
+        const invalidReason = targetValidation.reason ?? 'invalid_switch_target';
+        recordSwitchOutcome(record, 'blocked', invalidReason);
+        auditHoldOnce(
+          record.rotationId,
+          `switch_target_invalid:${invalidReason}`,
+          invalidReason,
+          `Rotation candidate target validation failed closed: ${invalidReason}`,
+        );
+        return { ok: false, record, reason: invalidReason };
+      }
+    }
+
+    const fenceCap: 'cooperative_now_fence' | 'manual_confirmation_required' =
+      isCooperativeEligible(record)
+        ? 'cooperative_now_fence'
+        : 'manual_confirmation_required';
+    const candidateSpec = binding
+      ? buildCandidateFromBinding({
+          binding: {
+            ...binding,
+            harness,
+            provider,
+            accountFingerprint,
+            model,
+            effort,
+            effortSupport,
+          },
+          record: target
+            ? { requestedTarget: { ...target, effortSupport } }
+            : record,
+          handoffPath: verification.handoffPath,
+          handoffHash: verification.handoffHash,
+          uncommittedStateVerified: verification.uncommittedStateVerified,
+          hasUncommittedConflicts: verification.hasUncommittedConflicts,
+          safeRetirementFenceCapability: fenceCap,
+        })
+      : {
+          projectId: record.projectId,
+          worktreeId: record.worktreeId,
+          harness: target ? target.harness : harness,
+          provider: target ? target.provider : provider,
+          accountFingerprint: target ? target.accountFingerprint : accountFingerprint,
+          model: target ? target.model : model,
+          effort: effortSupport === 'unsupported_fixed' ? null : target ? target.effort : effort,
+          effortSupport,
+          surface: 'chat' as const,
+          handoffPath: verification.handoffPath,
+          handoffHash: verification.handoffHash,
+          uncommittedStateVerified: verification.uncommittedStateVerified,
+          hasUncommittedConflicts: verification.hasUncommittedConflicts,
+          safeRetirementFenceCapability: fenceCap,
+        };
 
     const res = deps.rotationEngine.prepareCandidate({
       rotationId: record.rotationId,
       generation: record.fromGeneration,
       safetyGate: rotationSafetyGateFor(record),
-      candidate: {
-        projectId: record.projectId,
-        ...(binding?.projectName !== undefined ? { projectName: binding.projectName } : {}),
-        ...(binding?.workspaceName !== undefined ? { workspaceName: binding.workspaceName } : {}),
-        worktreeId: record.worktreeId,
-        harness,
-        provider,
-        accountFingerprint,
-        model,
-        effort: effortSupport === 'unsupported_fixed' ? null : effort,
-        effortSupport,
-        surface: binding?.surface ?? 'chat',
-        handoffPath: verification.handoffPath,
-        handoffHash: verification.handoffHash,
-        uncommittedStateVerified: verification.uncommittedStateVerified,
-        hasUncommittedConflicts: verification.hasUncommittedConflicts,
-        safeRetirementFenceCapability: isCooperativeEligible(record)
-          ? 'cooperative_now_fence'
-          : 'manual_confirmation_required',
-      },
+      candidate: candidateSpec,
       now: nowFn(),
     });
     if (!verification.ok) {
@@ -3755,6 +4235,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     let postLaunchVerification: ReturnType<typeof verifyLaunchedSessionSettings> | null = null;
     let shownState: string | null = null;
     let shownOk = false;
+    let bootstrapAttemptedInLaunch = false;
     if (launchResult.kind === 'launched') {
       const rawEffort = raw.effort?.trim() ? raw.effort.trim() : null;
       const rawEffortSource = raw.effortSource;
@@ -3867,6 +4348,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         const markNow = nowFn();
 
         // 1) Fence newSessionId in engine/HookGuard before sending the bootstrap prompt and persist.
+        bootstrapAttemptedInLaunch = true;
         deps.rotationEngine.markBootstrapVerificationStarted({
           rotationId,
           generation: record.fromGeneration,
@@ -4101,6 +4583,10 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           newHandle: launchResult.newHandle,
           observedIdentities: deps.getState().observedIdentities,
           latestUsage: deps.getLatestUsageSnapshots?.() ?? [],
+          ...(deps.getUsageWithFreshness
+            ? { latestUsageWithFreshness: deps.getUsageWithFreshness() }
+            : {}),
+          expectedAccountFingerprint: candidate.accountFingerprint,
           claudeRoutedToZai: deps.isClaudeRoutedToZai?.() ?? false,
         });
 
@@ -4155,8 +4641,74 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       newSessionConfirmedInactive: boolean,
     ): Promise<RotationTransitionResult | null> => {
       if (activated.record?.launchOutcomeUncertain === true || !newSessionConfirmedInactive) {
+        if (activated.record) {
+          recordSwitchOutcome(
+            activated.record,
+            'held',
+            `rollback_unsafe:${activated.record.launchOutcomeUncertain === true ? 'launch_outcome_uncertain' : 'new_session_not_inactive'}:${failureReason}`,
+            postLaunchVerification?.verificationLevel,
+          );
+          syncEngineToState();
+          await deps.persistState(nowFn());
+          if (deps.notifyOperator) {
+            await deps
+              .notifyOperator(
+                'Usage Guard: 司令塔切替を安全保留しました',
+                `新セッションの非稼働を確認できないため旧司令塔 (${record.oldRunId}) を自動再開せず安全保留しました (${failureReason})。`,
+              )
+              .catch(() => {});
+          }
+        }
         return null;
       }
+      // Check old coordinator's own safety gate and provider policy BEFORE rolling back or lifting the old fence!
+      const oldBinding = deps.rotationEngine.getCoordinatorBinding(record.projectId, record.oldRunId);
+      const oldProviderPolicy = oldBinding ? (deps.getProviderPolicy?.(oldBinding.provider) ?? null) : null;
+      // Evaluate old coordinator's own gate with isCrossProviderSwitch: false so source provider
+      // quota latch / schedule stop / manual pause / stale / legacy conflict ALWAYS prevent lifting the old fence.
+      const gateAfterRollback = evaluateSharedSafetyGate(
+        buildSafetyGateForProject('rotation', record.projectId, record.oldRunId, true),
+      );
+      const oldProviderStopped = oldProviderPolicy?.shouldStop === true;
+      const unsafeToResumeOld = !gateAfterRollback.allowed || oldProviderStopped;
+      if (unsafeToResumeOld) {
+        const stopDetail = oldProviderStopped
+          ? `old_provider_stopped:${oldBinding?.provider ?? 'unknown'}`
+          : gateAfterRollback.blockingReason ?? 'safety_gate_blocked';
+        const heldRec = deps.rotationEngine.holdRotationBothGenerations({
+          rotationId,
+          generation: record.fromGeneration,
+          reason: `${failureReason}:rollback_continue_held_unsafe`,
+          detail: stopDetail,
+          now: nowFn(),
+        });
+        recordSwitchOutcome(
+          heldRec.record ?? activated.record ?? record,
+          'held',
+          `${failureReason}:rollback_continue_held_unsafe`,
+          postLaunchVerification?.verificationLevel,
+        );
+        syncEngineToState();
+        await deps.persistState(nowFn());
+        auditRotation(
+          rotationId,
+          ['rollback_continue_held_unsafe', failureReason, stopDetail],
+          `Held both generations safely after switch failure because old coordinator ${record.oldRunId} is not safely resumable (${stopDetail}; ${failureReason})`,
+          true,
+        );
+        if (deps.notifyOperator) {
+          await deps
+            .notifyOperator(
+              'Usage Guard: 司令塔切替を安全保留しました',
+              `旧司令塔 (${record.oldRunId}) を安全に再開できないため両世代を隔離保留しました (${stopDetail}; ${failureReason})。`,
+            )
+            .catch(() => {});
+        }
+        return heldRec.record
+          ? { ...heldRec, ok: false, reason: `${failureReason}:rollback_continue_held_unsafe` }
+          : null;
+      }
+
       const rolled = deps.rotationEngine.rollbackFailedLaunchToOldCoordinator({
         rotationId,
         generation: record.fromGeneration,
@@ -4167,14 +4719,11 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       if (!rolled.ok || !rolled.record) {
         return null;
       }
-      syncEngineToState();
-      await deps.persistState(nowFn());
 
       let continueOutcome = 'no_stop_sent';
       const hadRetirementStop = (record.retirementStopAttempts ?? 0) > 0;
       const oldSessionId = record.oldSessionId?.trim() ?? '';
-      const gateAfterRollback = evaluateSharedSafetyGate(rotationSafetyGateFor(rolled.record));
-      if (hadRetirementStop && oldSessionId && gateAfterRollback.allowed && deps.sendAgentMessage) {
+      if (hadRetirementStop && oldSessionId && deps.sendAgentMessage) {
         const releaseContExemptions: Array<() => void> = [];
         try {
           if (deps.registerControlTransaction) {
@@ -4200,7 +4749,22 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         } finally {
           for (const release of releaseContExemptions) release();
         }
+        recordSwitchOutcome(
+          rolled.record,
+          'rolled_back',
+          `${failureReason}:${continueOutcome}`,
+          postLaunchVerification?.verificationLevel,
+        );
+      } else {
+        recordSwitchOutcome(
+          rolled.record,
+          'rolled_back',
+          failureReason,
+          postLaunchVerification?.verificationLevel,
+        );
       }
+      syncEngineToState();
+      await deps.persistState(nowFn());
       auditRotation(
         rotationId,
         ['rotation_rolled_back_to_old_coordinator', failureReason, continueOutcome],
@@ -4273,16 +4837,36 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         return activated;
       }
 
+      const effectiveBootstrapAttempted =
+        bootstrapAttemptedInLaunch ||
+        Boolean(activated.record?.bootstrapAttempted) ||
+        Boolean(deps.rotationEngine.getRotation(rotationId)?.bootstrapAttempted);
       const newSessionConfirmedInactive =
         launchResult.kind === 'launched' &&
-        (!launchResult.newSessionId ||
-          (shownOk &&
-            (normNewState === null ||
-              normNewState === '' ||
-              isVerifiedNonWorkingSessionState(normNewState))));
+        Boolean(launchResult.newSessionId) &&
+        shownOk &&
+        (isVerifiedNonWorkingSessionState(normNewState) ||
+          (!effectiveBootstrapAttempted && (normNewState === null || normNewState === '')));
       if (newSessionConfirmedInactive) {
         const rolled = await maybeRollbackToOldCoordinator(blockReason, true);
         if (rolled) return rolled;
+      }
+      if (activated.record) {
+        const histOutcome: SwitchHistoryEntry['outcome'] =
+          blockReason === 'bootstrap_preblock_unavailable' ||
+          postLaunchVerification.missingRequiredFields.includes('bootstrap_preblock_unavailable')
+            ? 'blocked'
+            : 'held';
+        recordSwitchOutcome(
+          activated.record,
+          histOutcome,
+          postLaunchVerification.missingRequiredFields.includes('bootstrap_preblock_unavailable')
+            ? 'bootstrap_preblock_unavailable'
+            : blockReason,
+          postLaunchVerification.verificationLevel,
+        );
+        syncEngineToState();
+        await deps.persistState(nowFn());
       }
       return activated;
     }
@@ -4378,6 +4962,11 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       );
       const rolled = await maybeRollbackToOldCoordinator(failReason, true);
       if (rolled) return rolled;
+      if (activated.record) {
+        recordSwitchOutcome(activated.record, 'failed', failReason, postLaunchVerification?.verificationLevel);
+        syncEngineToState();
+        await deps.persistState(nowFn());
+      }
       return activated;
     }
     auditRotation(
@@ -4386,6 +4975,24 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       `Successor launch outcome uncertain (${raw.error ?? 'ok'}); workspace fenced, no relaunch: ${activated.reason}`,
       true,
     );
+    if (activated.record) {
+      recordSwitchOutcome(
+        activated.record,
+        'held',
+        `launch_outcome_uncertain:${safeErrorText(raw.error, 'unresolved')}`,
+        postLaunchVerification?.verificationLevel,
+      );
+      syncEngineToState();
+      await deps.persistState(nowFn());
+      if (deps.notifyOperator) {
+        await deps
+          .notifyOperator(
+            'Usage Guard: 司令塔切替を安全保留しました',
+            `新司令塔の起動結果が不確定のため、ワークスペースを隔離し自動再起動を停止しました (${record.oldRunId})。`,
+          )
+          .catch(() => {});
+      }
+    }
     return activated;
   };
 
@@ -4569,10 +5176,13 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         const gate = evaluateSharedSafetyGate(
           buildSafetyGateForProject('rotation', binding.projectId, binding.runId, true),
         );
-        if (!gate.allowed) continue;
+        const effectiveSwitchRules = buildEffectiveSwitchRules(cgCfg, binding);
+        const switchOrigin = deps.rotationEngine.getSwitchOrigin(binding.projectId, binding.worktreeId);
+        const hasSwitchPolicy = effectiveSwitchRules.some((r) => r.enabled) || switchOrigin !== null;
+        if (!gate.allowed && !hasSwitchPolicy) continue;
 
         const obs = findCoordinatorObservation(binding, latestObservations);
-        if (!obs) continue;
+        if (!obs && !hasSwitchPolicy) continue;
 
         const [wRes, sRes, tRes, gRes] = await Promise.all([
           deps.listWorkersStrict(),
@@ -4590,7 +5200,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           ? sRes.items.find((s) => s.orcaSessionId === binding.coordinatorSessionId)
           : undefined;
         const sessionState = (matchedSession?.state ?? '').trim().toLowerCase();
-        const repeatedCompactions = (obs.compactionCount ?? 0) >= 2;
+        const repeatedCompactions = (obs?.compactionCount ?? 0) >= 2;
         const sessionAtCleanBoundary =
           sessionState === 'done' ||
           sessionState === 'idle' ||
@@ -4614,6 +5224,118 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           openRunGates.length === 0 &&
           inProgressTasks.length === 0 &&
           sessionAtCleanBoundary;
+
+        // Unified Coordinator Auto-Switching decision FIRST (before context-pressure fallback)
+        if (hasSwitchPolicy) {
+          const safetyFlags = deps.getSafetyFlagsForProject(binding.projectId, binding.runId);
+          const hardBlockedForSwitch =
+            safetyFlags.manualPaused ||
+            safetyFlags.legacyConflictActive ||
+            safetyFlags.staleSafetyActive ||
+            safetyFlags.dryRun;
+          if (!hardBlockedForSwitch) {
+            const usageWithFreshness = deps.getUsageWithFreshness?.() ?? [];
+            const providerPolicies = buildProviderPoliciesLookup(
+              binding,
+              effectiveSwitchRules,
+              switchOrigin,
+              usageWithFreshness,
+            );
+            const decision = evaluateCoordinatorSwitchDecision({
+              binding,
+              rules: effectiveSwitchRules,
+              origin: switchOrigin,
+              history: deps.rotationEngine.listSwitchHistory(),
+              usageWithFreshness,
+              providerPolicies,
+              availableModelsByHarness: deps.getAvailableModels?.() ?? {},
+              claudeRoutedToZai: deps.isClaudeRoutedToZai?.() ?? false,
+              rateLimitedProvider: deps.isProviderRateLimited?.(binding.provider) === true,
+              safeBoundaryReached: atTaskBoundary,
+              now,
+            });
+            if (
+              (decision.action === 'switch' || decision.action === 'return_to_original') &&
+              decision.selectedTarget
+            ) {
+              const target = decision.selectedTarget;
+              const targetHarness = target.harness.trim();
+              const availableModels = deps.getAvailableModels?.() ?? {};
+              const targetModels =
+                availableModels[targetHarness] ?? (await getModelsForHarness(targetHarness));
+              const modelsForValidation: Readonly<Record<string, readonly AgentModelDescriptor[]>> =
+                availableModels[targetHarness] && availableModels[targetHarness]!.length > 0
+                  ? availableModels
+                  : {
+                      ...availableModels,
+                      ...(targetModels ? { [targetHarness]: targetModels } : {}),
+                    };
+              const targetValidation = validateSwitchTargetProfile(
+                target,
+                modelsForValidation,
+                deps.isClaudeRoutedToZai?.() ?? false,
+              );
+              if (!targetValidation.ok) {
+                auditHoldOnce(
+                  `${binding.projectId}:${binding.runId}`,
+                  `switch_invalid:${decision.ruleId ?? 'none'}:${targetValidation.reason ?? 'invalid_switch_target'}`,
+                  targetValidation.reason ?? 'invalid_switch_target',
+                  `Autonomous switch rejected by server-side target validation: ${targetValidation.reason ?? 'invalid_switch_target'}`,
+                );
+                continue;
+              }
+              const targetEffortSupport = resolveEffortSupportFromModels(
+                targetModels,
+                target.model,
+              );
+              const resolvedAccount = target.accountFingerprint ?? 'default';
+              const requestedTarget: RequestedSwitchTarget = {
+                harness: targetHarness,
+                provider: target.provider.trim(),
+                accountFingerprint: resolvedAccount,
+                model: target.model.trim(),
+                effort: targetEffortSupport === 'unsupported_fixed' ? null : target.effort,
+                effortSupport: targetEffortSupport,
+                minAvailableHeadroomPercent: target.minAvailableHeadroomPercent,
+                allowPayAsYouGo: target.allowPayAsYouGo,
+              };
+              auditRotation(
+                `${binding.projectId}:${binding.runId}`,
+                [
+                  'autonomous_switch_triggered',
+                  `trigger=${decision.triggerKind ?? 'usage_threshold'}`,
+                  `rule=${decision.ruleId ?? 'none'}`,
+                  `target=${requestedTarget.harness}:${requestedTarget.provider}:${requestedTarget.model}`,
+                ],
+                `Autonomous coordinator switch triggered (${decision.triggerKind ?? 'usage_threshold'}, rule=${decision.ruleId ?? 'none'}) -> ${requestedTarget.harness}/${requestedTarget.provider}/${requestedTarget.model}`,
+                false,
+              );
+              await requestRotationInternal({
+                projectId: binding.projectId,
+                runId: binding.runId,
+                reason: 'phase_boundary',
+                switchTriggerKind: decision.triggerKind ?? 'usage_threshold',
+                switchRuleId: decision.ruleId,
+                requestedTarget,
+              });
+              continue;
+            }
+            if (decision.action === 'hold') {
+              const skippedSummary = decision.skippedCandidates
+                .map((s) => `${s.target.harness}/${s.target.model}:${s.reason}`)
+                .join(', ');
+              auditHoldOnce(
+                `${binding.projectId}:${binding.runId}`,
+                `switch_hold:${decision.ruleId ?? 'none'}:${decision.reason}`,
+                decision.reason,
+                `Autonomous switch held for ${binding.runId} (rule=${decision.ruleId ?? 'none'}, reason=${decision.reason}${skippedSummary ? `, skipped=${skippedSummary}` : ''})`,
+              );
+              continue;
+            }
+          }
+        }
+
+        if (!gate.allowed || !obs) continue;
 
         let taskRelatedness: TaskRelatedness = 'unknown';
         if (inProgressTasks.length > 0) {
@@ -4764,6 +5486,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           : current.softHandoffTokenBudget,
       projectOverrides: { ...current.projectOverrides },
       ...(nextGlobalSc !== undefined ? { semanticClassifier: nextGlobalSc } : {}),
+      ...(current.switchRules !== undefined ? { switchRules: current.switchRules } : {}),
     };
 
     if (hasProjectId) {
@@ -4790,6 +5513,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
             ? { excludedPaths: prev.excludedPaths }
             : {}),
         ...(nextProjectSc !== undefined ? { semanticClassifier: nextProjectSc } : {}),
+        ...(prev?.switchRules !== undefined ? { switchRules: prev.switchRules } : {}),
       };
       nextConfig = {
         ...nextConfig,
@@ -5072,15 +5796,17 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     };
   };
 
-  const handleRequestRotation: ContextGuardRuntime['handleRequestRotation'] = async (input) => {
+  const requestRotationInternal = async (req: {
+    readonly projectId?: unknown;
+    readonly runId?: unknown;
+    readonly reason?: unknown;
+    readonly handoffPath?: unknown;
+    readonly handoffHash?: unknown;
+    readonly switchTriggerKind?: SwitchTriggerKind;
+    readonly switchRuleId?: string | null;
+    readonly requestedTarget?: RequestedSwitchTarget | null;
+  }): Promise<ReturnType<ContextGuardRuntime['handleRequestRotation']>> => {
     const now = nowFn();
-    const req = (input && typeof input === 'object' ? input : {}) as {
-      projectId?: unknown;
-      runId?: unknown;
-      reason?: unknown;
-      handoffPath?: unknown;
-      handoffHash?: unknown;
-    };
     const rawProjectId = typeof req.projectId === 'string' ? req.projectId.trim() : '';
     const runId = typeof req.runId === 'string' ? req.runId.trim() : '';
     if (!rawProjectId || !runId) {
@@ -5097,10 +5823,56 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     const worktreeId = binding?.worktreeId ?? '';
     const surface = binding?.surface ?? 'chat';
     const isNativeChat = surface === 'chat';
-    const safetyGate = buildSafetyGateForProject('rotation', projectId, runId, true);
+    const baseGate = buildSafetyGateForProject('rotation', projectId, runId, true);
+    const isCrossProviderSwitch = Boolean(
+      req.requestedTarget &&
+        binding &&
+        normalizeSwitchProviderId(req.requestedTarget.provider) !==
+          normalizeSwitchProviderId(binding.provider),
+    );
+    const targetCheck =
+      isCrossProviderSwitch && req.requestedTarget
+        ? isTargetProviderBlockedForSwitch(req.requestedTarget.provider, binding, req.requestedTarget)
+        : { blocked: false };
+    const safetyGate: SharedSafetyGateInput = isCrossProviderSwitch
+      ? {
+          ...baseGate,
+          isCrossProviderSwitch: true,
+          targetProviderBlocked: targetCheck.blocked,
+          ...(targetCheck.detail ? { detail: targetCheck.detail } : {}),
+        }
+      : baseGate;
     const rotationId = `rot_${now}_${sha256Hex(`${projectId}:${runId}:${now}`).slice(0, 8)}`;
     const reasonCode = sanitizeRotationReason(req.reason, 'manual_request');
     const rejectRotation = async (reason: string, outcome: string): Promise<ReturnType<ContextGuardRuntime['handleRequestRotation']>> => {
+      if (req.switchTriggerKind !== undefined || req.requestedTarget != null) {
+        const target = req.requestedTarget ?? null;
+        deps.rotationEngine.recordSwitchHistory({
+          at: now,
+          projectId,
+          fromRunId: runId,
+          toRunId: null,
+          triggerKind: req.switchTriggerKind ?? 'manual',
+          ruleId: req.switchRuleId ?? null,
+          fromTarget: {
+            harness: binding?.harness ?? '',
+            provider: binding?.provider ?? '',
+            model: binding?.model ?? null,
+            effort: binding?.effort ?? null,
+            accountFingerprint: binding?.accountFingerprint ?? '',
+          },
+          toTarget: {
+            harness: target?.harness ?? binding?.harness ?? '',
+            provider: target?.provider ?? binding?.provider ?? '',
+            model: target?.model ?? null,
+            effort: target?.effort ?? null,
+            accountFingerprint: target?.accountFingerprint ?? '',
+          },
+          outcome: 'blocked',
+          reason,
+        });
+        syncEngineToState();
+      }
       deps.getAudit().record({
         eventKind: 'conflict_guard',
         targetRef: `${projectId}:${runId}`,
@@ -5158,6 +5930,9 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       // Journaled on the rotation so a later tick prepares the candidate with the same handoff.
       ...(rawHandoffPath && isSafeHandoffPathForPrompt(rawHandoffPath) ? { requestedHandoffPath: rawHandoffPath } : {}),
       ...(rawHandoffHash ? { requestedHandoffHash: rawHandoffHash } : {}),
+      ...(req.switchTriggerKind !== undefined ? { switchTriggerKind: req.switchTriggerKind } : {}),
+      ...(req.switchRuleId !== undefined ? { switchRuleId: req.switchRuleId } : {}),
+      ...(req.requestedTarget !== undefined ? { requestedTarget: req.requestedTarget } : {}),
       now,
     });
 
@@ -5177,13 +5952,16 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     const outcome = advanced ?? res;
     const latest = deps.rotationEngine.getRotation(rotationId) ?? res.record;
 
-    syncEngineToState();
     // Waiting on a verified cooperative stop / drain is an accepted, still-running request.
     const cooperativeWaiting =
       latest !== null &&
       isCooperativeEligible(latest) &&
       (outcome.reason === 'retirement_stop_sent_awaiting_verification' || outcome.reason === 'drain_waiting');
     const ok = outcome.ok || cooperativeWaiting;
+    if (!ok && latest && !res.ok && (req.switchTriggerKind !== undefined || req.requestedTarget != null)) {
+      recordSwitchOutcome(latest, 'blocked', outcome.reason);
+    }
+    syncEngineToState();
     deps.getAudit().record({
       eventKind: ok ? 'reconcile' : 'conflict_guard',
       targetRef: `${projectId}:${runId}`,
@@ -5198,6 +5976,375 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       ok,
       reason: outcome.reason,
     };
+  };
+
+  const handleRequestRotation: ContextGuardRuntime['handleRequestRotation'] = async (input) => {
+    const raw = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+    return requestRotationInternal({
+      ...(raw['projectId'] !== undefined ? { projectId: raw['projectId'] } : {}),
+      ...(raw['runId'] !== undefined ? { runId: raw['runId'] } : {}),
+      ...(raw['reason'] !== undefined ? { reason: raw['reason'] } : {}),
+      ...(raw['handoffPath'] !== undefined ? { handoffPath: raw['handoffPath'] } : {}),
+      ...(raw['handoffHash'] !== undefined ? { handoffHash: raw['handoffHash'] } : {}),
+    });
+  };
+
+  const handleSaveSwitchRule: ContextGuardRuntime['handleSaveSwitchRule'] = async (input) => {
+    const now = nowFn();
+    const raw = (input && typeof input === 'object' ? input : {}) as Record<string, unknown>;
+    const normalizedInput: Record<string, unknown> = { ...raw };
+    if (normalizedInput['scope'] === 'project' && typeof normalizedInput['projectKey'] === 'string') {
+      const pk = normalizedInput['projectKey'].trim();
+      normalizedInput['projectKey'] = isAbsolute(pk)
+        ? resolveCanonicalProjectKey({ projectRoot: pk }, deps.getAllowedWorkspaceRoots()) || pk
+        : pk;
+    }
+    const rule = validateCoordinatorSwitchRule(normalizedInput);
+    if (!rule) {
+      return {
+        dashboard: deps.buildDashboard(now),
+        ok: false,
+        rule: null,
+        reason: 'invalid_switch_rule',
+      };
+    }
+
+    const availableModels = deps.getAvailableModels?.() ?? {};
+    const claudeRoutedToZai = deps.isClaudeRoutedToZai?.() ?? false;
+    for (const candidate of rule.candidates) {
+      const check = validateSwitchTargetProfile(candidate, availableModels, claudeRoutedToZai);
+      if (!check.ok) {
+        return {
+          dashboard: deps.buildDashboard(now),
+          ok: false,
+          rule: null,
+          reason: check.reason ?? 'invalid_switch_candidate',
+        };
+      }
+    }
+
+    const state = deps.getState();
+    const current = getContextGuardConfig(state);
+    let nextConfig: ContextGuardConfig;
+    if (rule.scope === 'global') {
+      const existing = current.switchRules ?? [];
+      const nextRules = [...existing.filter((r) => r.id !== rule.id), rule];
+      if (nextRules.length > MAX_GLOBAL_SWITCH_RULES) {
+        return {
+          dashboard: deps.buildDashboard(now),
+          ok: false,
+          rule: null,
+          reason: 'max_switch_rules_exceeded',
+        };
+      }
+      nextConfig = {
+        ...current,
+        switchRules: nextRules,
+      };
+    } else {
+      const pk = rule.projectKey!;
+      const prev = current.projectOverrides[pk];
+      const existingProjRules = prev?.switchRules ?? [];
+      const nextProjRules = [...existingProjRules.filter((r) => r.id !== rule.id), rule];
+      if (nextProjRules.length > MAX_PROJECT_SWITCH_RULES) {
+        return {
+          dashboard: deps.buildDashboard(now),
+          ok: false,
+          rule: null,
+          reason: 'max_switch_rules_exceeded',
+        };
+      }
+      const nextOverride: ProjectContextGuardOverride = {
+        mode: prev?.mode ?? current.defaultMode,
+        approvedMigration: prev?.approvedMigration ?? false,
+        allowAutoRotation: prev?.allowAutoRotation ?? false,
+        ...(prev?.excludedPaths !== undefined ? { excludedPaths: prev.excludedPaths } : {}),
+        ...(prev?.semanticClassifier !== undefined
+          ? { semanticClassifier: prev.semanticClassifier }
+          : {}),
+        switchRules: nextProjRules,
+      };
+      nextConfig = {
+        ...current,
+        projectOverrides: {
+          ...current.projectOverrides,
+          [pk]: nextOverride,
+        },
+      };
+    }
+
+    deps.setState({
+      ...state,
+      config: {
+        ...state.config,
+        contextGuard: nextConfig,
+      },
+    });
+    deps.getAudit().record({
+      eventKind: 'system',
+      targetRef: rule.scope === 'project' ? rule.projectKey! : 'contextGuard',
+      reasonCodes: ['switch_rule_saved', rule.scope, rule.triggerKind],
+      outcome: `Saved coordinator switch rule ${rule.id} (scope=${rule.scope}, enabled=${String(rule.enabled)})`,
+      dryRun: state.config.dryRun,
+    });
+    await deps.persistState(now);
+    return {
+      dashboard: deps.buildDashboard(now),
+      ok: true,
+      rule,
+      reason: 'saved',
+    };
+  };
+
+  const handleDeleteSwitchRule: ContextGuardRuntime['handleDeleteSwitchRule'] = async (input) => {
+    const now = nowFn();
+    const req = (input && typeof input === 'object' ? input : {}) as {
+      ruleId?: unknown;
+      scope?: unknown;
+      projectKey?: unknown;
+    };
+    const ruleId = typeof req.ruleId === 'string' ? req.ruleId.trim() : '';
+    if (!ruleId) {
+      return { dashboard: deps.buildDashboard(now), ok: false };
+    }
+
+    const state = deps.getState();
+    const current = getContextGuardConfig(state);
+    const scope = req.scope === 'global' || req.scope === 'project' ? req.scope : null;
+    const rawPk = typeof req.projectKey === 'string' ? req.projectKey.trim() : '';
+    const pk = rawPk
+      ? isAbsolute(rawPk)
+        ? resolveCanonicalProjectKey({ projectRoot: rawPk }, deps.getAllowedWorkspaceRoots()) || rawPk
+        : rawPk
+      : '';
+
+    let changed = false;
+    let nextGlobalRules = current.switchRules;
+    const nextOverrides: Record<string, ProjectContextGuardOverride> = { ...current.projectOverrides };
+
+    if (scope === 'global' || scope === null) {
+      if (current.switchRules && current.switchRules.some((r) => r.id === ruleId)) {
+        nextGlobalRules = current.switchRules.filter((r) => r.id !== ruleId);
+        changed = true;
+      }
+    }
+
+    if (scope === 'project' || scope === null) {
+      const targetKeys = pk ? [pk] : Object.keys(nextOverrides);
+      for (const key of targetKeys) {
+        const ov = nextOverrides[key];
+        if (!ov?.switchRules || !ov.switchRules.some((r) => r.id === ruleId)) continue;
+        nextOverrides[key] = {
+          ...ov,
+          switchRules: ov.switchRules.filter((r) => r.id !== ruleId),
+        };
+        changed = true;
+      }
+    }
+
+    if (changed) {
+      deps.setState({
+        ...state,
+        config: {
+          ...state.config,
+          contextGuard: {
+            ...current,
+            projectOverrides: nextOverrides,
+            ...(nextGlobalRules !== undefined ? { switchRules: nextGlobalRules } : {}),
+          },
+        },
+      });
+      deps.getAudit().record({
+        eventKind: 'system',
+        targetRef: pk || 'contextGuard',
+        reasonCodes: ['switch_rule_deleted'],
+        outcome: `Deleted coordinator switch rule ${ruleId}`,
+        dryRun: state.config.dryRun,
+      });
+      await deps.persistState(now);
+    }
+
+    return { dashboard: deps.buildDashboard(now), ok: changed };
+  };
+
+  const handleRequestSwitch: ContextGuardRuntime['handleRequestSwitch'] = async (input) => {
+    const now = nowFn();
+    const req = (input && typeof input === 'object' ? input : {}) as {
+      projectId?: unknown;
+      runId?: unknown;
+      target?: unknown;
+    };
+    const rawProjectId = typeof req.projectId === 'string' ? req.projectId.trim() : '';
+    const runId = typeof req.runId === 'string' ? req.runId.trim() : '';
+    if (!rawProjectId || !runId || !req.target || typeof req.target !== 'object') {
+      return {
+        dashboard: deps.buildDashboard(now),
+        rotation: null,
+        ok: false,
+        reason: 'projectId_runId_and_target_required',
+      };
+    }
+
+    const canonicalProjectId = isAbsolute(rawProjectId)
+      ? resolveCanonicalProjectKey({ projectRoot: rawProjectId }, deps.getAllowedWorkspaceRoots()) || rawProjectId
+      : rawProjectId;
+    const binding =
+      deps.rotationEngine.getCoordinatorBinding(rawProjectId, runId) ??
+      deps.rotationEngine.getCoordinatorBinding(canonicalProjectId, runId);
+    if (!binding) {
+      return {
+        dashboard: deps.buildDashboard(now),
+        rotation: null,
+        ok: false,
+        reason: 'coordinator_binding_not_found',
+      };
+    }
+
+    const tRaw = req.target as Record<string, unknown>;
+    const candidate: SwitchTargetProfile = {
+      harness: typeof tRaw['harness'] === 'string' ? tRaw['harness'].trim() : '',
+      provider: typeof tRaw['provider'] === 'string' ? tRaw['provider'].trim() : '',
+      accountFingerprint:
+        typeof tRaw['accountFingerprint'] === 'string' && tRaw['accountFingerprint'].trim()
+          ? tRaw['accountFingerprint'].trim()
+          : null,
+      model: typeof tRaw['model'] === 'string' ? tRaw['model'].trim() : '',
+      effort:
+        typeof tRaw['effort'] === 'string' && tRaw['effort'].trim()
+          ? tRaw['effort'].trim()
+          : null,
+      minAvailableHeadroomPercent:
+        typeof tRaw['minAvailableHeadroomPercent'] === 'number' &&
+        Number.isFinite(tRaw['minAvailableHeadroomPercent'])
+          ? tRaw['minAvailableHeadroomPercent']
+          : 0,
+      allowPayAsYouGo: tRaw['allowPayAsYouGo'] === true,
+    };
+
+    const availableModels = deps.getAvailableModels?.() ?? {};
+    const claudeRoutedToZai = deps.isClaudeRoutedToZai?.() ?? false;
+    const rejectSwitch = async (reason: string) => {
+      deps.rotationEngine.recordSwitchHistory({
+        at: now,
+        projectId: binding.projectId,
+        fromRunId: binding.runId,
+        toRunId: null,
+        triggerKind: 'manual',
+        ruleId: null,
+        fromTarget: {
+          harness: binding.harness,
+          provider: binding.provider,
+          model: binding.model,
+          effort: binding.effort,
+          accountFingerprint: binding.accountFingerprint ?? '',
+        },
+        toTarget: {
+          harness: candidate.harness,
+          provider: candidate.provider,
+          model: candidate.model || null,
+          effort: candidate.effort,
+          accountFingerprint: candidate.accountFingerprint ?? '',
+        },
+        outcome: 'blocked',
+        reason,
+      });
+      syncEngineToState();
+      deps.getAudit().record({
+        eventKind: 'conflict_guard',
+        targetRef: `${binding.projectId}:${binding.runId}`,
+        reasonCodes: ['manual_switch_rejected', reason],
+        outcome: `Manual coordinator switch rejected: ${reason}`,
+        dryRun: deps.getState().config.dryRun,
+      });
+      await deps.persistState(now);
+      return {
+        dashboard: deps.buildDashboard(now),
+        rotation: null,
+        ok: false,
+        reason,
+      };
+    };
+
+    const targetModels =
+      availableModels[candidate.harness] ?? (await getModelsForHarness(candidate.harness));
+    const modelsForValidation: Readonly<Record<string, readonly AgentModelDescriptor[]>> =
+      availableModels[candidate.harness] && availableModels[candidate.harness]!.length > 0
+        ? availableModels
+        : {
+            ...availableModels,
+            ...(targetModels ? { [candidate.harness]: targetModels } : {}),
+          };
+
+    const profileCheck = validateSwitchTargetProfile(
+      candidate,
+      modelsForValidation,
+      claudeRoutedToZai,
+    );
+    if (!profileCheck.ok) {
+      return rejectSwitch(profileCheck.reason ?? 'invalid_switch_target');
+    }
+
+    const usageWithFreshness = deps.getUsageWithFreshness?.();
+    let resolvedAccount = candidate.accountFingerprint ?? 'default';
+    if (usageWithFreshness) {
+      const policies = buildProviderPoliciesLookup(binding, [], null, usageWithFreshness);
+      const targetPol = deps.getProviderPolicy?.(candidate.provider);
+      if (targetPol) {
+        policies[candidate.provider] = {
+          shouldStop: targetPol.shouldStop,
+          reason: targetPol.activeStopReasons[0]
+            ? `${targetPol.activeStopReasons[0].kind}:${targetPol.activeStopReasons[0].code}`
+            : null,
+        };
+        policies[normalizeSwitchProviderId(candidate.provider)] = policies[candidate.provider]!;
+      }
+      const eligibility = isTargetEligibleForSwitch({
+        current: {
+          harness: binding.harness,
+          provider: binding.provider,
+          accountFingerprint: binding.accountFingerprint,
+          model: binding.model,
+          effort: binding.effort,
+        },
+        candidate,
+        usageWithFreshness,
+        providerPolicies: policies,
+        availableModelsByHarness: modelsForValidation,
+        claudeRoutedToZai,
+      });
+      if (!eligibility.eligible) {
+        return rejectSwitch(eligibility.reason);
+      }
+      if (eligibility.resolvedAccountFingerprint) {
+        resolvedAccount = candidate.accountFingerprint ?? eligibility.resolvedAccountFingerprint;
+      }
+    } else {
+      const targetPol = deps.getProviderPolicy?.(candidate.provider);
+      if (targetPol?.shouldStop) {
+        return rejectSwitch('target_policy_stopped');
+      }
+    }
+
+    const effortSupport = resolveEffortSupportFromModels(targetModels, candidate.model);
+    const requestedTarget: RequestedSwitchTarget = {
+      harness: candidate.harness,
+      provider: candidate.provider,
+      accountFingerprint: resolvedAccount,
+      model: candidate.model,
+      effort: effortSupport === 'unsupported_fixed' ? null : candidate.effort,
+      effortSupport,
+      minAvailableHeadroomPercent: candidate.minAvailableHeadroomPercent,
+      allowPayAsYouGo: candidate.allowPayAsYouGo,
+    };
+
+    return requestRotationInternal({
+      projectId: binding.projectId,
+      runId: binding.runId,
+      reason: 'manual_request',
+      switchTriggerKind: 'manual',
+      switchRuleId: null,
+      requestedTarget,
+    });
   };
 
   const handleConfirmOldFence: ContextGuardRuntime['handleConfirmOldFence'] = async (input) => {
@@ -5314,6 +6461,9 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     handleRequestRotation,
     handleConfirmOldFence,
     handleCancelRotation,
+    handleSaveSwitchRule,
+    handleDeleteSwitchRule,
+    handleRequestSwitch,
   };
 }
 
@@ -5324,6 +6474,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
   const agyUsage = new AntigravityStandaloneAdapter();
   const orchBridge = new OrcaOrchestrationCliBridge();
   const rateLimitRecovery = new TransientRateLimitRecoveryTracker();
+  const rateLimitedProviders = new Set<string>();
   const rotationEngine = new GenerationRotationEngine();
 
   const loadedStore = await store.loadWithStatus();
@@ -5333,6 +6484,8 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     activeRotations: state.activeRotations ?? {},
     retiredRunIds: state.retiredRunIds ?? [],
     retiredSessionIds: state.retiredSessionIds ?? [],
+    switchOrigins: state.switchOrigins ?? {},
+    switchHistory: state.switchHistory ?? [],
   });
   let storageHealthy = loadedStore.healthy;
   let storageLoadError: string | null = storageHealthy
@@ -5844,6 +6997,33 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     getSafetyFlagsForProject,
     isClaudeRoutedToZai: () => claudeRoutedToZai,
     getLatestUsageSnapshots: () => latestSnapshots,
+    getProviderPolicy: (provider) => {
+      const normalized = normalizeQuotaProviderId(provider);
+      const swNorm = normalizeSwitchProviderId(provider);
+      const pol =
+        providerPolicyCache.get(provider) ??
+        providerPolicyCache.get(normalized) ??
+        providerPolicyCache.get(swNorm) ??
+        null;
+      if (!pol) return null;
+      return {
+        shouldStop: pol.shouldStop,
+        activeStopReasons: pol.activeStopReasons.map((r) => ({ kind: r.kind, code: r.code })),
+        quotaLatched: pol.activeStopReasons.some((r) => r.kind === 'quota'),
+        scheduleStopped: pol.activeStopReasons.some((r) => r.kind === 'schedule'),
+      };
+    },
+    getUsageWithFreshness: () => {
+      const now = Date.now();
+      return latestSnapshots.map((snapshot) => ({
+        snapshot,
+        freshness: evaluateFreshness(snapshot, now, state.config.freshness),
+      }));
+    },
+    isProviderRateLimited: (provider) => rateLimitedProviders.has(normalizeSwitchProviderId(provider)),
+    notifyOperator: async (title, body) => {
+      await orca.host.call('notifications.show', { title, body }).catch(() => {});
+    },
     getProviderQuotaStatus: (provider) => {
       const normalized = normalizeQuotaProviderId(provider);
       const pol = providerPolicyCache.get(normalized) ?? providerPolicyCache.get(provider);
@@ -6244,6 +7424,8 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
             activeRotations: state.activeRotations ?? {},
             retiredRunIds: state.retiredRunIds ?? [],
             retiredSessionIds: state.retiredSessionIds ?? [],
+            switchOrigins: state.switchOrigins ?? {},
+            switchHistory: state.switchHistory ?? [],
           });
           storageHealthy = true;
           storageLoadError = null;
@@ -7106,6 +8288,13 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
           isProviderStopped: (provider) => providerPolicyCache.get(provider)?.shouldStop === true,
           now: nowWall,
         });
+        rateLimitedProviders.clear();
+        if (recovery.retryTarget) {
+          rateLimitedProviders.add(normalizeSwitchProviderId(recovery.retryTarget.session.provider));
+        }
+        for (const alert of recovery.exhaustedAlerts) {
+          rateLimitedProviders.add(normalizeSwitchProviderId(alert.provider));
+        }
         if (recovery.retryTarget && recovery.retryTarget.session.updatedAt !== null) {
           const { session, attemptNumber } = recovery.retryTarget;
           const errorUpdatedAt = recovery.retryTarget.session.updatedAt;
@@ -7927,6 +9116,15 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       ),
       orca.panels.handle('context.cancelRotation', (input) =>
         contextGuardRuntime.handleCancelRotation(input),
+      ),
+      orca.panels.handle('context.saveSwitchRule', (input) =>
+        contextGuardRuntime.handleSaveSwitchRule(input),
+      ),
+      orca.panels.handle('context.deleteSwitchRule', (input) =>
+        contextGuardRuntime.handleDeleteSwitchRule(input),
+      ),
+      orca.panels.handle('context.requestSwitch', (input) =>
+        contextGuardRuntime.handleRequestSwitch(input),
       ),
     );
   }

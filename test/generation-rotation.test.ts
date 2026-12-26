@@ -2529,6 +2529,290 @@ if (args[0] === 'agent' && args[1] === 'show') {
       assert.equal(bad.state.config.autoResume, false);
     }
   });
+
+  it('[P1-1] does not record invalid switchOrigin when switching from binding with model=null so restart preserves retired fences', async () => {
+    const mem = new Map<string, unknown>();
+    const backend: StorageBackend = {
+      async get(key) { return mem.get(key); },
+      async set(key, value) { mem.set(key, value); },
+    };
+    const store = new PersistentGuardStore(backend);
+
+    const engine = new GenerationRotationEngine();
+    engine.registerCoordinatorBinding({
+      projectId: 'proj-null-model',
+      worktreeId: 'repo::/wt/null-model',
+      runId: 'run_old_null',
+      coordinatorSessionId: 'sess_old_null',
+      coordinatorHandle: null,
+      harness: 'antigravity',
+      provider: 'antigravity',
+      accountFingerprint: 'acct_agy_1',
+      model: null,
+      effort: null,
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: 1_000,
+    });
+
+    const gate = allowedSafetyGate();
+    engine.requestRotation({
+      rotationId: 'rot_null_model',
+      projectId: 'proj-null-model',
+      worktreeId: 'repo::/wt/null-model',
+      role: 'coordinator',
+      oldRunId: 'run_old_null',
+      oldSessionId: 'sess_old_null',
+      oldHandle: null,
+      fromGeneration: 1,
+      launchOperationId: 'op_null_1',
+      fenceRequestId: 'fence_null_1',
+      safetyGate: gate,
+      switchTriggerKind: 'quota_exhausted',
+      switchRuleId: 'rule-1',
+      requestedTarget: {
+        harness: 'codex',
+        provider: 'codex',
+        accountFingerprint: 'acct_codex_1',
+        model: 'gpt-6.2-sol',
+        effort: 'medium',
+        effortSupport: 'supported',
+      },
+      now: 1_100,
+    });
+    engine.startDrain({ rotationId: 'rot_null_model', generation: 1, safetyGate: gate, now: 1_150 });
+    engine.evaluateDrain({
+      rotationId: 'rot_null_model',
+      generation: 1,
+      safetyGate: gate,
+      workerListResult: { ok: true, items: [] },
+      sessionListResult: { ok: true, items: [{ orcaSessionId: 'sess_old_null', state: 'idle' }] },
+      taskListResult: { ok: true, items: [] },
+      gateListResult: { ok: true, items: [] },
+      now: 1_200,
+    });
+    engine.prepareCandidate({
+      rotationId: 'rot_null_model',
+      generation: 1,
+      safetyGate: gate,
+      candidate: makeCandidate({
+        projectId: 'proj-null-model',
+        worktreeId: 'repo::/wt/null-model',
+        harness: 'codex',
+        provider: 'codex',
+        accountFingerprint: 'acct_codex_1',
+        model: 'gpt-6.2-sol',
+        effort: 'medium',
+        effortSupport: 'supported',
+      }),
+      now: 1_300,
+    });
+    engine.fenceOldGeneration({
+      rotationId: 'rot_null_model',
+      generation: 1,
+      safetyGate: gate,
+      fenceVerified: true,
+      oldSessionState: 'idle',
+      now: 1_400,
+    });
+    engine.activateNewGeneration({
+      rotationId: 'rot_null_model',
+      generation: 1,
+      launchOperationId: 'op_null_1',
+      safetyGate: gate,
+      launchResult: {
+        kind: 'launched',
+        newRunId: 'run_new_codex',
+        newSessionId: 'sess_new_codex',
+        newHandle: null,
+      },
+      verifiedLaunchReceipt: true,
+      postLaunchVerification: {
+        ok: true,
+        mismatches: [],
+        missingRequiredFields: [],
+        verificationLevel: 'verified',
+        checkedFields: ['sessionId', 'worktreeId', 'harness', 'provider', 'accountFingerprint', 'model', 'effort'],
+      },
+      now: 1_500,
+    });
+    engine.beginCleanup({ rotationId: 'rot_null_model', generation: 2, safetyGate: gate, now: 1_600 });
+    const committed = engine.commitRotation({ rotationId: 'rot_null_model', generation: 2, now: 1_700 });
+    assert.equal(committed.ok, true);
+    assert.equal(engine.listSwitchOrigins().length, 0);
+
+    const exported = engine.exportState();
+    await store.save({
+      ...createDefaultPersistedState(),
+      coordinatorGenerations: exported.coordinatorGenerations,
+      activeRotations: exported.activeRotations,
+      retiredRunIds: exported.retiredRunIds ?? [],
+      retiredSessionIds: exported.retiredSessionIds ?? [],
+      switchOrigins: exported.switchOrigins ?? {},
+      switchHistory: exported.switchHistory ?? [],
+    });
+
+    const loaded = await store.loadWithStatus();
+    assert.equal(loaded.healthy, true);
+    assert.ok(loaded.state.retiredRunIds?.includes('run_old_null'));
+    assert.ok(loaded.state.retiredSessionIds?.includes('sess_old_null'));
+  });
+
+  it('[P1-5] holdRotationBothGenerations fences old binding and blocks dispatch for both generations', () => {
+    const engine = new GenerationRotationEngine();
+    engine.registerCoordinatorBinding({
+      projectId: 'proj-hold',
+      worktreeId: 'repo::/wt/hold',
+      runId: 'run_old',
+      coordinatorSessionId: 'sess_old',
+      coordinatorHandle: null,
+      harness: 'antigravity',
+      provider: 'antigravity',
+      accountFingerprint: 'acct_agy_1',
+      model: 'gemini-helium',
+      effort: 'high',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: 1_000,
+    });
+    const gate = allowedSafetyGate();
+    engine.requestRotation({
+      rotationId: 'rot_hold',
+      projectId: 'proj-hold',
+      worktreeId: 'repo::/wt/hold',
+      role: 'coordinator',
+      oldRunId: 'run_old',
+      oldSessionId: 'sess_old',
+      oldHandle: null,
+      fromGeneration: 1,
+      launchOperationId: 'op_hold',
+      fenceRequestId: 'fence_hold',
+      safetyGate: gate,
+      now: 1_100,
+    });
+    const held = engine.holdRotationBothGenerations({
+      rotationId: 'rot_hold',
+      generation: 1,
+      reason: 'launch_failed:rollback_continue_held_unsafe',
+      detail: 'old_provider_stopped:antigravity',
+      now: 1_200,
+    });
+    assert.equal(held.ok, true);
+    assert.equal(held.record?.phase, 'blocked');
+    assert.equal(held.record?.holdBothGenerations, true);
+    assert.equal(held.record?.oldGenerationFenced, true);
+    assert.equal(engine.getCoordinatorBinding('proj-hold', 'run_old')?.status, 'fenced');
+    assert.equal(engine.checkDispatchFence({ runId: 'run_old' })?.fenced, true);
+    assert.equal(engine.checkDispatchFence({ sessionId: 'sess_old' })?.fenced, true);
+  });
+
+  it('[P2-1] recordSwitchHistory evicts oldest blocked entries before committed/failed/held entries', () => {
+    const engine = new GenerationRotationEngine();
+    const baseTarget = {
+      harness: 'codex',
+      provider: 'codex',
+      model: 'gpt-6.2-sol',
+      effort: 'medium',
+      accountFingerprint: 'acct_1',
+    };
+    engine.recordSwitchHistory({
+      at: 1_000,
+      projectId: 'proj-a',
+      fromRunId: 'run_a1',
+      toRunId: 'run_a2',
+      triggerKind: 'usage_threshold',
+      ruleId: 'r1',
+      fromTarget: { ...baseTarget, harness: 'antigravity', provider: 'antigravity' },
+      toTarget: baseTarget,
+      outcome: 'committed',
+      reason: 'committed:1->2',
+    });
+    engine.recordSwitchHistory({
+      at: 1_500,
+      projectId: 'proj-a',
+      fromRunId: 'run_a2',
+      toRunId: null,
+      triggerKind: 'usage_threshold',
+      ruleId: 'r1',
+      fromTarget: baseTarget,
+      toTarget: { ...baseTarget, harness: 'antigravity', provider: 'antigravity' },
+      outcome: 'held',
+      reason: 'rollback_unsafe',
+    });
+    for (let i = 0; i < 60; i += 1) {
+      engine.recordSwitchHistory({
+        at: 2_000 + i,
+        projectId: 'proj-b',
+        fromRunId: 'run_b1',
+        toRunId: null,
+        triggerKind: 'usage_threshold',
+        ruleId: 'r2',
+        fromTarget: baseTarget,
+        toTarget: baseTarget,
+        outcome: 'blocked',
+        reason: `blocked_${i}`,
+      });
+    }
+    const hist = engine.listSwitchHistory();
+    assert.equal(hist.length, 50);
+    assert.ok(hist.some((e) => e.projectId === 'proj-a' && e.outcome === 'committed'), 'committed entry must survive blocked flood');
+    assert.ok(hist.some((e) => e.projectId === 'proj-a' && e.outcome === 'held'), 'held entry must survive blocked flood');
+  });
+
+  it('[P2-3] hydratePersistedState caps global and per-project switchRules at 20 without dropping fences', () => {
+    const mkRule = (id: string, scope: 'global' | 'project', projectKey: string | null) => ({
+      id,
+      name: `Rule ${id}`,
+      enabled: true,
+      scope,
+      projectKey,
+      source: { provider: 'antigravity', harness: 'antigravity', model: null, accountFingerprint: null },
+      triggerKind: 'usage_threshold' as const,
+      quotaKey: null,
+      thresholdPercent: 80,
+      candidates: [
+        {
+          harness: 'codex',
+          provider: 'codex',
+          accountFingerprint: 'acct_1',
+          model: 'gpt-6.2-sol',
+          effort: 'medium',
+          minAvailableHeadroomPercent: 20,
+          allowPayAsYouGo: false,
+        },
+      ],
+      autoReturnToOriginal: false,
+      returnMaxUsedPercent: 20,
+      cooldownMs: 600_000,
+      maxConsecutiveFailures: 2,
+      maxSwitchesPerWindow: 3,
+    });
+    const hydrated = hydratePersistedState({
+      ...createDefaultPersistedState(),
+      retiredRunIds: ['run_retired_keep'],
+      config: {
+        ...createDefaultPersistedState().config,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          switchRules: Array.from({ length: 25 }, (_, i) => mkRule(`g_${i}`, 'global', null)),
+          projectOverrides: {
+            'proj-cap': {
+              mode: 'active',
+              approvedMigration: false,
+              allowAutoRotation: true,
+              switchRules: Array.from({ length: 25 }, (_, i) => mkRule(`p_${i}`, 'project', 'proj-cap')),
+            },
+          },
+        },
+      },
+    });
+    assert.equal(hydrated.config.contextGuard?.switchRules?.length, 20);
+    assert.equal(hydrated.config.contextGuard?.projectOverrides['proj-cap']?.switchRules?.length, 20);
+    assert.ok(hydrated.retiredRunIds?.includes('run_retired_keep'));
+  });
 });
 
 describe('Task R1: Reversible pre-commit fence & safe rollback continuity', () => {

@@ -7,6 +7,16 @@
  */
 
 import type { TaskRelatedness } from './context-types.ts';
+import {
+  isValidSwitchHistoryEntry,
+  isValidSwitchOriginRecord,
+  makeSwitchOriginKey,
+  MAX_SWITCH_HISTORY_ENTRIES,
+  type RequestedSwitchTarget,
+  type SwitchHistoryEntry,
+  type SwitchOriginRecord,
+  type SwitchTriggerKind,
+} from './coordinator-switch.ts';
 import type { AgentSurface, PolicyEvaluation } from './types.ts';
 
 // ---------------------------------------------------------------------------
@@ -77,7 +87,21 @@ export const SAFETY_GATE_PRECEDENCE = [
   'capability_unsupported',
 ] as const;
 
-export type SafetyGateReason = (typeof SAFETY_GATE_PRECEDENCE)[number];
+export type SafetyGateReason =
+  | (typeof SAFETY_GATE_PRECEDENCE)[number]
+  | 'target_provider_unavailable';
+
+const EXTENDED_SAFETY_GATE_PRECEDENCE: readonly SafetyGateReason[] = [
+  'manual_pause',
+  'legacy_conflict',
+  'quota_latch',
+  'schedule_stop',
+  'stale_safety',
+  'target_provider_unavailable',
+  'dry_run',
+  'project_opt_in_not_active',
+  'capability_unsupported',
+];
 
 export type SafetyGateOperation = 'rotation' | 'migration' | 'deferred_resume';
 
@@ -89,6 +113,7 @@ const HARD_STOP_REASONS: ReadonlySet<SafetyGateReason> = new Set<SafetyGateReaso
   'quota_latch',
   'schedule_stop',
   'stale_safety',
+  'target_provider_unavailable',
 ]);
 
 export interface SharedSafetyGateInput {
@@ -103,6 +128,10 @@ export interface SharedSafetyGateInput {
   readonly projectAllowAutoRotation?: boolean;
   readonly projectApprovedMigration?: boolean;
   readonly capabilitySupported: boolean;
+  /** When true, source-provider quota/schedule stops do not block switching to a healthy target. */
+  readonly isCrossProviderSwitch?: boolean;
+  /** When true, the target provider is blocked (quota latch, schedule stop, pause, or unavailable). */
+  readonly targetProviderBlocked?: boolean;
   readonly policyEvaluation?: PolicyEvaluation | null;
   readonly detail?: string;
 }
@@ -120,13 +149,18 @@ export interface SharedSafetyGateResult {
  *
  * Precedence (highest first):
  * manual_pause > legacy_conflict > quota_latch > schedule_stop > stale_safety
- *   > dry_run > project_opt_in_not_active > capability_unsupported
+ *   > target_provider_unavailable > dry_run > project_opt_in_not_active > capability_unsupported
+ *
+ * When `isCrossProviderSwitch` is true, source-provider `quota_latch` and `schedule_stop`
+ * do not block switching away to a healthy target, while `manual_pause`, `legacy_conflict`,
+ * `stale_safety`, `dry_run`, and `targetProviderBlocked` always block.
  *
  * Rotation, migration, and deferred resume must NEVER clear, bypass, or override any
  * stop reason emitted by Usage Guard.
  */
 export function evaluateSharedSafetyGate(input: SharedSafetyGateInput): SharedSafetyGateResult {
   const active = new Set<SafetyGateReason>();
+  const isCrossProvider = input.isCrossProviderSwitch === true;
 
   if (input.manualPaused || input.projectMode === 'paused') {
     active.add('manual_pause');
@@ -134,14 +168,17 @@ export function evaluateSharedSafetyGate(input: SharedSafetyGateInput): SharedSa
   if (input.legacyConflictActive) {
     active.add('legacy_conflict');
   }
-  if (input.quotaLatched) {
+  if (!isCrossProvider && input.quotaLatched) {
     active.add('quota_latch');
   }
-  if (input.scheduleStopped) {
+  if (!isCrossProvider && input.scheduleStopped) {
     active.add('schedule_stop');
   }
   if (input.staleSafetyActive) {
     active.add('stale_safety');
+  }
+  if (input.targetProviderBlocked) {
+    active.add('target_provider_unavailable');
   }
 
   // Merge active stop reasons from PolicyEvaluation if provided (OR-combined, never weakened).
@@ -152,10 +189,10 @@ export function evaluateSharedSafetyGate(input: SharedSafetyGateInput): SharedSa
           active.add('manual_pause');
           break;
         case 'quota':
-          active.add('quota_latch');
+          if (!isCrossProvider) active.add('quota_latch');
           break;
         case 'schedule':
-          active.add('schedule_stop');
+          if (!isCrossProvider) active.add('schedule_stop');
           break;
         case 'stale_safety':
           active.add('stale_safety');
@@ -186,7 +223,7 @@ export function evaluateSharedSafetyGate(input: SharedSafetyGateInput): SharedSa
     active.add('capability_unsupported');
   }
 
-  const ordered = SAFETY_GATE_PRECEDENCE.filter((reason) => active.has(reason));
+  const ordered = EXTENDED_SAFETY_GATE_PRECEDENCE.filter((reason) => active.has(reason));
   const blockingReason = ordered[0] ?? null;
   const holdBothGenerations = ordered.some((r) => HARD_STOP_REASONS.has(r));
 
@@ -299,6 +336,10 @@ export interface GenerationRotationRecord {
    */
   readonly requestedHandoffPath?: string | null;
   readonly requestedHandoffHash?: string | null;
+  /** Optional auto-switching metadata (backward compatible; absent on legacy records). */
+  readonly switchTriggerKind?: SwitchTriggerKind;
+  readonly switchRuleId?: string | null;
+  readonly requestedTarget?: RequestedSwitchTarget | null;
   readonly oldGenerationFenced: boolean;
   readonly operatorFenceConfirmed: boolean;
   readonly carriedBacklogTaskIds: readonly string[];
@@ -393,6 +434,10 @@ export interface RequestRotationInput {
   /** Optional handoff location for the successor (bounded and sanitized; see the record fields). */
   readonly requestedHandoffPath?: string;
   readonly requestedHandoffHash?: string;
+  /** Optional auto-switching metadata (backward compatible). */
+  readonly switchTriggerKind?: SwitchTriggerKind;
+  readonly switchRuleId?: string | null;
+  readonly requestedTarget?: RequestedSwitchTarget | null;
   readonly now: number;
 }
 
@@ -617,6 +662,60 @@ function collectRunAndDescendantWorkers(
   return included;
 }
 
+function trimSwitchHistory(entries: readonly SwitchHistoryEntry[]): SwitchHistoryEntry[] {
+  if (entries.length <= MAX_SWITCH_HISTORY_ENTRIES) {
+    return [...entries];
+  }
+  const result = [...entries];
+
+  // Protect the newest committed entry and newest failure entry (failed/rolled_back/held) per project.
+  const protectedIndices = new Set<number>();
+  const seenCommittedByProject = new Set<string>();
+  const seenFailureByProject = new Set<string>();
+  for (let i = result.length - 1; i >= 0; i -= 1) {
+    const e = result[i]!;
+    if (e.outcome === 'committed' && !seenCommittedByProject.has(e.projectId)) {
+      seenCommittedByProject.add(e.projectId);
+      protectedIndices.add(i);
+    } else if (
+      (e.outcome === 'failed' || e.outcome === 'rolled_back' || e.outcome === 'held') &&
+      !seenFailureByProject.has(e.projectId)
+    ) {
+      seenFailureByProject.add(e.projectId);
+      protectedIndices.add(i);
+    }
+  }
+
+  let excess = result.length - MAX_SWITCH_HISTORY_ENTRIES;
+  const toRemove = new Set<number>();
+
+  // Pass 1: evict oldest 'blocked' entries first.
+  for (let i = 0; i < result.length && excess > 0; i += 1) {
+    if (result[i]!.outcome === 'blocked') {
+      toRemove.add(i);
+      excess -= 1;
+    }
+  }
+
+  // Pass 2: evict oldest non-protected entries.
+  for (let i = 0; i < result.length && excess > 0; i += 1) {
+    if (!toRemove.has(i) && !protectedIndices.has(i)) {
+      toRemove.add(i);
+      excess -= 1;
+    }
+  }
+
+  // Pass 3: fallback when > MAX_SWITCH_HISTORY_ENTRIES distinct projects hold protected entries.
+  for (let i = 0; i < result.length && excess > 0; i += 1) {
+    if (!toRemove.has(i)) {
+      toRemove.add(i);
+      excess -= 1;
+    }
+  }
+
+  return result.filter((_, idx) => !toRemove.has(idx));
+}
+
 function appendEvent(
   record: GenerationRotationRecord,
   toPhase: RotationPhase,
@@ -637,6 +736,55 @@ function appendEvent(
     detail,
   };
   return [...record.events, event];
+}
+
+export interface BuildCandidateFromBindingInput {
+  readonly binding: CoordinatorGenerationBinding;
+  readonly record?: Pick<GenerationRotationRecord, 'requestedTarget'> | null;
+  readonly handoffPath: string | null;
+  readonly handoffHash: string | null;
+  readonly uncommittedStateVerified: boolean;
+  readonly hasUncommittedConflicts?: boolean;
+  readonly safeRetirementFenceCapability: SafeRetirementFenceCapability;
+  readonly launchPromptRef?: string | null;
+}
+
+/**
+ * Builds a RotationCandidateSpec from an active coordinator binding, honoring
+ * `record.requestedTarget` when performing a cross-target / cross-provider switch so
+ * candidate integrity and post-launch verification check the ACTUAL target.
+ */
+export function buildCandidateFromBinding(
+  input: BuildCandidateFromBindingInput,
+): RotationCandidateSpec {
+  const { binding, record } = input;
+  const target = record?.requestedTarget ?? null;
+  const effortSupport: EffortSupportKind = target
+    ? (target.effortSupport ?? 'unknown')
+    : (binding.effortSupport ?? 'unknown');
+  const rawEffort = target ? target.effort : binding.effort;
+
+  return {
+    projectId: binding.projectId,
+    ...(binding.projectName !== undefined ? { projectName: binding.projectName } : {}),
+    ...(binding.workspaceName !== undefined ? { workspaceName: binding.workspaceName } : {}),
+    worktreeId: binding.worktreeId,
+    harness: target ? target.harness : binding.harness,
+    provider: target ? target.provider : binding.provider,
+    accountFingerprint: target ? target.accountFingerprint : binding.accountFingerprint,
+    model: target ? target.model : binding.model,
+    effort: effortSupport === 'unsupported_fixed' ? null : rawEffort,
+    effortSupport,
+    surface: binding.surface,
+    handoffPath: input.handoffPath,
+    handoffHash: input.handoffHash,
+    uncommittedStateVerified: input.uncommittedStateVerified,
+    ...(input.hasUncommittedConflicts !== undefined
+      ? { hasUncommittedConflicts: input.hasUncommittedConflicts }
+      : {}),
+    safeRetirementFenceCapability: input.safeRetirementFenceCapability,
+    ...(input.launchPromptRef !== undefined ? { launchPromptRef: input.launchPromptRef } : {}),
+  };
 }
 
 export function validateCandidateIntegrity(candidate: RotationCandidateSpec): string | null {
@@ -808,10 +956,27 @@ export interface GenerationRotationEngineState {
   readonly retiredRunIds?: readonly string[];
   /** Old coordinator sessions permanently fenced after retirement (anti dual-execution fence). */
   readonly retiredSessionIds?: readonly string[];
+  /** Original coordinator targets preserved across switches for quota-reset auto-return. */
+  readonly switchOrigins?: Record<string, SwitchOriginRecord>;
+  /** Bounded audit log of coordinator switch attempts/outcomes (max 50 entries). */
+  readonly switchHistory?: readonly SwitchHistoryEntry[];
 }
 
 function isPlainRecord(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function isTargetChanged(
+  from: CoordinatorGenerationBinding | null,
+  to: RotationCandidateSpec | null,
+): boolean {
+  if (!from || !to) return false;
+  if (from.harness.trim().toLowerCase() !== to.harness.trim().toLowerCase()) return true;
+  if (from.provider.trim().toLowerCase() !== to.provider.trim().toLowerCase()) return true;
+  if ((from.accountFingerprint ?? '') !== (to.accountFingerprint ?? '')) return true;
+  if ((from.model ?? '').trim().toLowerCase() !== (to.model ?? '').trim().toLowerCase()) return true;
+  if ((from.effort ?? '').trim().toLowerCase() !== (to.effort ?? '').trim().toLowerCase()) return true;
+  return false;
 }
 
 /**
@@ -841,6 +1006,8 @@ export class GenerationRotationEngine {
   private readonly retiredSessionIds = new Set<string>();
   /** Newly launched sessions blocked by post-launch settings mismatch or unverified settings. */
   private readonly fencedMismatchedSessionIds = new Set<string>();
+  private readonly switchOrigins = new Map<string, SwitchOriginRecord>();
+  private switchHistory: SwitchHistoryEntry[] = [];
 
   constructor(initialState?: Partial<GenerationRotationEngineState> | unknown) {
     if (isPlainRecord(initialState)) {
@@ -942,6 +1109,23 @@ export class GenerationRotationEngine {
         }
       }
     }
+
+    // Replace switch origins / history only when explicitly supplied (same partial-hydration guard).
+    const suppliedSwitchOrigins = state['switchOrigins'];
+    if (isPlainRecord(suppliedSwitchOrigins)) {
+      this.switchOrigins.clear();
+      for (const [key, value] of Object.entries(suppliedSwitchOrigins)) {
+        if (isValidSwitchOriginRecord(value)) {
+          this.switchOrigins.set(key, value);
+        }
+      }
+    }
+
+    const suppliedSwitchHistory = state['switchHistory'];
+    if (Array.isArray(suppliedSwitchHistory)) {
+      const valid = suppliedSwitchHistory.filter(isValidSwitchHistoryEntry);
+      this.switchHistory = trimSwitchHistory(valid);
+    }
   }
 
   exportState(): GenerationRotationEngineState {
@@ -953,12 +1137,34 @@ export class GenerationRotationEngine {
     for (const [key, value] of this.rotations) {
       activeRotations[key] = value;
     }
+    const switchOrigins: Record<string, SwitchOriginRecord> = {};
+    for (const [key, value] of this.switchOrigins) {
+      switchOrigins[key] = value;
+    }
     return {
       coordinatorGenerations,
       activeRotations,
       retiredRunIds: [...this.retiredRunIds],
       retiredSessionIds: [...this.retiredSessionIds],
+      switchOrigins,
+      switchHistory: [...this.switchHistory],
     };
+  }
+
+  listSwitchOrigins(): readonly SwitchOriginRecord[] {
+    return [...this.switchOrigins.values()];
+  }
+
+  getSwitchOrigin(projectId: string, worktreeId: string): SwitchOriginRecord | null {
+    return this.switchOrigins.get(makeSwitchOriginKey(projectId, worktreeId)) ?? null;
+  }
+
+  listSwitchHistory(): readonly SwitchHistoryEntry[] {
+    return [...this.switchHistory];
+  }
+
+  recordSwitchHistory(entry: SwitchHistoryEntry): void {
+    this.switchHistory = trimSwitchHistory([...this.switchHistory, entry]);
   }
 
   getRetiredRunIds(): readonly string[] {
@@ -1342,6 +1548,11 @@ export class GenerationRotationEngine {
       launchAttempted: false,
       requestedHandoffPath: normalizeHandoffReference(input.requestedHandoffPath, 260),
       requestedHandoffHash: normalizeHandoffReference(input.requestedHandoffHash, 128),
+      ...(input.switchTriggerKind !== undefined
+        ? { switchTriggerKind: input.switchTriggerKind }
+        : {}),
+      ...(input.switchRuleId !== undefined ? { switchRuleId: input.switchRuleId } : {}),
+      ...(input.requestedTarget !== undefined ? { requestedTarget: input.requestedTarget } : {}),
       oldGenerationFenced: false,
       operatorFenceConfirmed: false,
       carriedBacklogTaskIds: [],
@@ -2449,6 +2660,97 @@ export class GenerationRotationEngine {
       // left open can never be auto-resumed, re-woken, or used to dispatch.
       this.retiredSessionIds.add(record.oldSessionId);
     }
+
+    const oldBinding = this.getCoordinatorBinding(record.projectId, record.oldRunId);
+
+    // Ensure the committed successor binding carries the committed candidate target settings.
+    if (record.newRunId && record.candidate) {
+      this.registerCoordinatorBinding({
+        projectId: record.candidate.projectId,
+        ...(record.candidate.projectName !== undefined
+          ? { projectName: record.candidate.projectName }
+          : {}),
+        ...(record.candidate.workspaceName !== undefined
+          ? { workspaceName: record.candidate.workspaceName }
+          : {}),
+        worktreeId: record.candidate.worktreeId,
+        runId: record.newRunId,
+        coordinatorSessionId: record.newSessionId,
+        coordinatorHandle: record.newHandle,
+        harness: record.candidate.harness,
+        provider: record.candidate.provider,
+        accountFingerprint: record.candidate.accountFingerprint,
+        model: record.candidate.model,
+        effort: record.candidate.effort,
+        ...(record.candidate.effortSupport !== undefined
+          ? { effortSupport: record.candidate.effortSupport }
+          : {}),
+        surface: record.candidate.surface,
+        generation: record.toGeneration,
+        status: 'active',
+        updatedAt: input.now,
+      });
+    }
+
+    const isSwitch =
+      record.switchTriggerKind !== undefined ||
+      record.requestedTarget != null ||
+      isTargetChanged(oldBinding, record.candidate);
+    if (isSwitch) {
+      const originKey = makeSwitchOriginKey(record.projectId, record.worktreeId);
+      if (record.switchTriggerKind === 'quota_reset_return') {
+        this.switchOrigins.delete(originKey);
+      } else if (!this.switchOrigins.has(originKey) && oldBinding && oldBinding.model?.trim()) {
+        const originCandidate: SwitchOriginRecord = {
+          projectId: record.projectId,
+          worktreeId: record.worktreeId,
+          original: {
+            harness: oldBinding.harness,
+            provider: oldBinding.provider,
+            accountFingerprint: oldBinding.accountFingerprint ?? '',
+            model: oldBinding.model.trim(),
+            effort: oldBinding.effort,
+            ...(oldBinding.effortSupport !== undefined
+              ? { effortSupport: oldBinding.effortSupport }
+              : {}),
+          },
+          switchedByRuleId: record.switchRuleId ?? record.rotationId,
+          switchedAt: input.now,
+        };
+        if (isValidSwitchOriginRecord(originCandidate)) {
+          this.switchOrigins.set(originKey, originCandidate);
+        }
+      }
+
+      this.recordSwitchHistory({
+        at: input.now,
+        projectId: record.projectId,
+        fromRunId: record.oldRunId,
+        toRunId: record.newRunId,
+        triggerKind: record.switchTriggerKind ?? 'context_pressure',
+        ruleId: record.switchRuleId ?? null,
+        fromTarget: {
+          harness: oldBinding?.harness ?? '',
+          provider: oldBinding?.provider ?? '',
+          model: oldBinding?.model ?? null,
+          effort: oldBinding?.effort ?? null,
+          accountFingerprint: oldBinding?.accountFingerprint ?? '',
+        },
+        toTarget: {
+          harness: record.candidate?.harness ?? oldBinding?.harness ?? '',
+          provider: record.candidate?.provider ?? oldBinding?.provider ?? '',
+          model: record.candidate?.model ?? null,
+          effort: record.candidate?.effort ?? null,
+          accountFingerprint: record.candidate?.accountFingerprint ?? '',
+        },
+        outcome: 'committed',
+        reason: `committed:${record.fromGeneration}->${record.toGeneration}`,
+        ...(record.postLaunchVerification
+          ? { verificationLevel: record.postLaunchVerification.verificationLevel }
+          : {}),
+      });
+    }
+
     this.updateCoordinatorBindingStatus(record.projectId, record.oldRunId, 'retired', input.now);
     return { ok: true, record: updated, reason: 'committed' };
   }
@@ -2499,6 +2801,49 @@ export class GenerationRotationEngine {
     }
 
     return { ok: true, record: updated, reason: 'rolled_back' };
+  }
+
+  /**
+   * Keeps both generations fenced and marks the old coordinator binding as fenced when a failed
+   * switch cannot safely resume the old coordinator (e.g., old provider is quota-latched,
+   * schedule-stopped, or blocked by manual pause / stale safety / legacy conflict).
+   */
+  holdRotationBothGenerations(input: {
+    readonly rotationId: string;
+    readonly generation: number;
+    readonly reason: string;
+    readonly detail?: string;
+    readonly now: number;
+  }): RotationTransitionResult {
+    const fresh = this.checkFreshness(input.rotationId, input.generation);
+    if (!fresh.ok) {
+      return { ok: false, record: fresh.record, reason: fresh.reason };
+    }
+    const record = fresh.record;
+    if (record.phase === 'committed') {
+      return { ok: false, record, reason: 'cannot_hold_committed' };
+    }
+    const updated: GenerationRotationRecord = {
+      ...record,
+      phase: 'blocked',
+      blockReason: input.reason,
+      holdReason: 'rollback_held_old_unsafe',
+      holdBothGenerations: true,
+      oldGenerationFenced: true,
+      events: appendEvent(
+        record,
+        'blocked',
+        'rotation_held_both_generations',
+        input.detail
+          ? `Held both generations safely (${input.detail}): ${input.reason}`
+          : `Held both generations safely: ${input.reason}`,
+        input.now,
+      ),
+      updatedAt: input.now,
+    };
+    this.rotations.set(updated.rotationId, updated);
+    this.updateCoordinatorBindingStatus(record.projectId, record.oldRunId, 'fenced', input.now);
+    return { ok: true, record: updated, reason: 'held_both_generations' };
   }
 
   /**

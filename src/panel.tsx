@@ -37,6 +37,11 @@ import {
   type PanelContext,
 } from 'orca';
 import type { DashboardSnapshot } from './protocol.ts';
+import type {
+  CoordinatorSwitchRule,
+  SwitchTargetProfile,
+  SwitchTriggerKind,
+} from './core/coordinator-switch.ts';
 import type { ScheduleRule, Weekday } from './core/types.ts';
 import {
   buildDynamicQuotaGroups,
@@ -96,6 +101,78 @@ const ctxProjScDraftsAtom = atom<
       readonly model?: string;
       readonly effort?: string;
       readonly maxCalls?: string;
+    }
+  >
+>({});
+
+// Coordinator Auto-Switch Rule form atoms
+interface SwitchCandidateDraft {
+  readonly harness: string;
+  readonly provider: string;
+  readonly accountFingerprint: string;
+  readonly model: string;
+  readonly effort: string;
+  readonly minAvailableHeadroomPercent: string;
+  readonly allowPayAsYouGo: boolean;
+}
+interface SwitchRuleDraft {
+  readonly open: boolean;
+  readonly id: string | null;
+  readonly name: string;
+  readonly enabled: boolean;
+  readonly scope: 'global' | 'project';
+  readonly projectKey: string;
+  readonly srcProvider: string;
+  readonly srcHarness: string;
+  readonly srcModel: string;
+  readonly srcAccount: string;
+  readonly triggerKind: SwitchTriggerKind;
+  readonly quotaKey: string;
+  readonly thresholdPercent: string;
+  readonly candidates: readonly SwitchCandidateDraft[];
+  readonly autoReturnToOriginal: boolean;
+  readonly returnMaxUsedPercent: string;
+  readonly cooldownMin: string;
+}
+const DEFAULT_SWITCH_CANDIDATE: SwitchCandidateDraft = {
+  harness: 'codex',
+  provider: 'codex',
+  accountFingerprint: '',
+  model: '',
+  effort: 'medium',
+  minAvailableHeadroomPercent: '15',
+  allowPayAsYouGo: false,
+};
+const EMPTY_SWITCH_RULE_DRAFT: SwitchRuleDraft = {
+  open: false,
+  id: null,
+  name: '',
+  enabled: true,
+  scope: 'global',
+  projectKey: '',
+  srcProvider: '',
+  srcHarness: '',
+  srcModel: '',
+  srcAccount: '',
+  triggerKind: 'usage_threshold',
+  quotaKey: '',
+  thresholdPercent: '80',
+  candidates: [DEFAULT_SWITCH_CANDIDATE],
+  autoReturnToOriginal: true,
+  returnMaxUsedPercent: '40',
+  cooldownMin: '15',
+};
+const ctxSwitchRuleDraftAtom = atom<SwitchRuleDraft>(EMPTY_SWITCH_RULE_DRAFT);
+const ctxManualSwitchDraftsAtom = atom<
+  Record<
+    string,
+    {
+      readonly harness: string;
+      readonly provider: string;
+      readonly model: string;
+      readonly effort: string;
+      readonly accountFingerprint: string;
+      readonly allowPayAsYouGo: boolean;
     }
   >
 >({});
@@ -319,6 +396,65 @@ const UI_TEXT = {
     ctxSemanticMaxCalls: 'Max AI Calls per Run (1-50)',
     ctxSemanticSave: 'Save Semantic AI',
     ctxEffortFixedShort: 'fixed',
+    ctxSwitchUpstreamTitle: 'Upstream Pre-Block Limitation (Orca 1.4.322)',
+    ctxSwitchUpstreamBody:
+      'Isolated telemetry verification is proven for Claude Code, Codex, and Antigravity, but Orca 1.4.322 lacks Native Chat pre-execution tool blocking (bootstrap_preblock_unavailable). Production automatic switching stays fail-closed until Orca adds passive launch metadata or Native Chat pre-blocking.',
+    ctxSwitchReady: 'Ready',
+    ctxSwitchBlockedUpstream: 'Blocked (Upstream)',
+    ctxSwitchRulesCard: 'Coordinator Auto-Switch Rules',
+    ctxSwitchNoRules: 'No auto-switch rules configured yet.',
+    ctxSwitchAddRule: 'Add Rule',
+    ctxSwitchEditRule: 'Edit',
+    ctxSwitchToggleOn: 'On',
+    ctxSwitchToggleOff: 'Off',
+    ctxSwitchDeleteRule: 'Delete',
+    ctxSwitchSaveRule: 'Save Rule',
+    ctxSwitchCancel: 'Cancel',
+    ctxSwitchRuleName: 'Rule Name',
+    ctxSwitchRuleEnabled: 'Enabled',
+    ctxSwitchScope: 'Scope',
+    ctxSwitchScopeGlobal: 'Global',
+    ctxSwitchScopeProject: 'Project',
+    ctxSwitchProject: 'Project',
+    ctxSwitchSrcProvider: 'Source Provider',
+    ctxSwitchSrcHarness: 'Source Harness',
+    ctxSwitchSrcModel: 'Source Model',
+    ctxSwitchSrcAccount: 'Source Account',
+    ctxSwitchAny: 'Any',
+    ctxSwitchTrigger: 'Trigger',
+    ctxSwitchTrigLabels: {
+      usage_threshold: 'Usage %',
+      quota_exhausted: 'Quota Exhausted',
+      schedule_stop: 'Schedule Stop',
+      quota_reset_return: 'Quota Reset Return',
+      context_pressure: 'Context Pressure',
+      manual: 'Manual',
+    },
+    ctxSwitchQuotaWindow: 'Quota Window',
+    ctxSwitchThreshold: 'Threshold (%)',
+    ctxSwitchCandidates: 'Priority Candidates',
+    ctxSwitchAddCandidate: 'Add Candidate',
+    ctxSwitchMoveUp: 'Up',
+    ctxSwitchMoveDown: 'Down',
+    ctxSwitchRemove: 'Remove',
+    ctxSwitchAccount: 'Account (optional)',
+    ctxSwitchMinHeadroom: 'Min Headroom (%)',
+    ctxSwitchAllowPayg: 'Allow PAYG (API-billed)',
+    ctxSwitchAutoReturn: 'Auto-Return to Original',
+    ctxSwitchReturnMaxUsed: 'Return Max Used (%)',
+    ctxSwitchCooldownMin: 'Cooldown (min)',
+    ctxSwitchOriginBadge: 'Switched Away',
+    ctxSwitchManualTitle: 'Manual Switch',
+    ctxSwitchManualBtn: 'Switch Coordinator',
+    ctxSwitchHistoryCard: 'Switch & Rotation History',
+    ctxSwitchHistoryEmpty: 'No switch or rotation history yet.',
+    ctxSwitchOutcomeLabels: {
+      committed: 'Committed',
+      blocked: 'Blocked',
+      rolled_back: 'Rolled Back',
+      held: 'Held',
+      failed: 'Failed',
+    },
   },
   ja: {
     title: 'Usage Guard',
@@ -538,6 +674,65 @@ const UI_TEXT = {
     ctxSemanticMaxCalls: '最大AI呼出数 / 回 (1-50)',
     ctxSemanticSave: '意味分類設定を保存',
     ctxEffortFixedShort: '固定',
+    ctxSwitchUpstreamTitle: 'Orca 側の事前ブロック制約 (Orca 1.4.322)',
+    ctxSwitchUpstreamBody:
+      'Claude Code・Codex・Antigravity のテレメトリ照合は隔離テストで実証済みですが、Orca 1.4.322 には Native Chat の事前ツール実行ブロック (bootstrap_preblock_unavailable) がありません。Orca 側が受動的起動メタデータまたは事前ブロックに対応するまで、本番の自動切替は fail-closed で保留されます。',
+    ctxSwitchReady: '利用可能',
+    ctxSwitchBlockedUpstream: '上流制約で保留',
+    ctxSwitchRulesCard: '司令塔の自動切替ルール',
+    ctxSwitchNoRules: '自動切替ルールはまだ登録されていません。',
+    ctxSwitchAddRule: 'ルール追加',
+    ctxSwitchEditRule: '編集',
+    ctxSwitchToggleOn: '有効',
+    ctxSwitchToggleOff: '無効',
+    ctxSwitchDeleteRule: '削除',
+    ctxSwitchSaveRule: 'ルールを保存',
+    ctxSwitchCancel: 'キャンセル',
+    ctxSwitchRuleName: 'ルール名',
+    ctxSwitchRuleEnabled: '有効',
+    ctxSwitchScope: '適用範囲',
+    ctxSwitchScopeGlobal: '全体',
+    ctxSwitchScopeProject: 'プロジェクト',
+    ctxSwitchProject: 'プロジェクト',
+    ctxSwitchSrcProvider: '切替元プロバイダー',
+    ctxSwitchSrcHarness: '切替元ハーネス',
+    ctxSwitchSrcModel: '切替元モデル',
+    ctxSwitchSrcAccount: '切替元アカウント',
+    ctxSwitchAny: '指定なし',
+    ctxSwitchTrigger: 'トリガー',
+    ctxSwitchTrigLabels: {
+      usage_threshold: '使用率 %',
+      quota_exhausted: 'クォータ枯渇',
+      schedule_stop: '時間帯停止',
+      quota_reset_return: 'リセット復帰',
+      context_pressure: 'コンテキスト圧迫',
+      manual: '手動',
+    },
+    ctxSwitchQuotaWindow: '対象クォータ枠',
+    ctxSwitchThreshold: 'しきい値 (%)',
+    ctxSwitchCandidates: '優先候補リスト',
+    ctxSwitchAddCandidate: '候補を追加',
+    ctxSwitchMoveUp: '上へ',
+    ctxSwitchMoveDown: '下へ',
+    ctxSwitchRemove: '削除',
+    ctxSwitchAccount: 'アカウント（任意）',
+    ctxSwitchMinHeadroom: '必要残量 (%)',
+    ctxSwitchAllowPayg: '従量課金(PAYG)を許可',
+    ctxSwitchAutoReturn: '回復後に元へ自動復帰',
+    ctxSwitchReturnMaxUsed: '復帰上限使用率 (%)',
+    ctxSwitchCooldownMin: 'クールダウン (分)',
+    ctxSwitchOriginBadge: '切替元あり',
+    ctxSwitchManualTitle: '手動切替',
+    ctxSwitchManualBtn: '司令塔を切替',
+    ctxSwitchHistoryCard: '切替・交代履歴 / 保留理由',
+    ctxSwitchHistoryEmpty: '切替・交代の履歴はまだありません。',
+    ctxSwitchOutcomeLabels: {
+      committed: '完了',
+      blocked: 'ブロック',
+      rolled_back: '巻戻し',
+      held: '保留',
+      failed: '失敗',
+    },
   },
 } as const;
 
@@ -1990,9 +2185,559 @@ export default function UsageGuardPanel() {
                 .filter((o) => Boolean(o.correlation.sessionId))
                 .map((o) => [o.correlation.sessionId!, o]),
             );
+            const switchRules = cg?.switchRules ?? [];
+            const switchOrigins = cg?.switchOrigins ?? [];
+            const switchOriginByKey = new Map(
+              switchOrigins.map((o) => [`${o.projectId}::${o.worktreeId}`, o]),
+            );
+            const switchHistoryNewest = [...(cg?.switchHistory ?? [])].sort((a, b) => b.at - a.at);
+            const upstreamCaps = cg?.upstreamCapabilities ?? [];
+            const swDraft = read(ctxSwitchRuleDraftAtom);
+            const manualSwDrafts = read(ctxManualSwitchDraftsAtom);
+            const setSwDraft = (patch: Partial<SwitchRuleDraft>) => {
+              set(ctxSwitchRuleDraftAtom, { ...read(ctxSwitchRuleDraftAtom), ...patch });
+            };
+            const switchProviderOptions = [
+              { value: 'antigravity', label: formatProviderName('antigravity', lang) },
+              { value: 'codex', label: formatProviderName('codex', lang) },
+              { value: 'zai-glm', label: formatProviderName('zai-glm', lang) },
+              { value: 'anthropic', label: formatProviderName('anthropic', lang) },
+            ];
+            const liveQuotaWindowOptions = Array.from(
+              new Map(
+                snap.usage.flatMap((u) =>
+                  u.snapshot.windows.map((w) => [
+                    w.quotaKey,
+                    {
+                      value: w.quotaKey,
+                      label: `${formatProviderName(u.snapshot.provider, lang)} · ${formatWindowName(w.label, w.windowKind, lang)}`,
+                    },
+                  ]),
+                ),
+              ).values(),
+            );
+            const triggerOptions: Array<{ value: SwitchTriggerKind; label: string }> = [
+              { value: 'usage_threshold', label: L.ctxSwitchTrigLabels.usage_threshold },
+              { value: 'quota_exhausted', label: L.ctxSwitchTrigLabels.quota_exhausted },
+              { value: 'schedule_stop', label: L.ctxSwitchTrigLabels.schedule_stop },
+              { value: 'quota_reset_return', label: L.ctxSwitchTrigLabels.quota_reset_return },
+              { value: 'context_pressure', label: L.ctxSwitchTrigLabels.context_pressure },
+            ];
+            const loadRuleIntoDraft = (rule: CoordinatorSwitchRule): SwitchRuleDraft => ({
+              open: true,
+              id: rule.id,
+              name: rule.name,
+              enabled: rule.enabled,
+              scope: rule.scope,
+              projectKey: rule.projectKey ?? '',
+              srcProvider: rule.source.provider ?? '',
+              srcHarness: rule.source.harness ?? '',
+              srcModel: rule.source.model ?? '',
+              srcAccount: rule.source.accountFingerprint ?? '',
+              triggerKind: rule.triggerKind,
+              quotaKey: rule.quotaKey ?? '',
+              thresholdPercent: rule.thresholdPercent !== null ? String(rule.thresholdPercent) : '80',
+              candidates: rule.candidates.map((c) => ({
+                harness: c.harness,
+                provider: c.provider,
+                accountFingerprint: c.accountFingerprint ?? '',
+                model: c.model,
+                effort: c.effort ?? '',
+                minAvailableHeadroomPercent: String(c.minAvailableHeadroomPercent),
+                allowPayAsYouGo: c.allowPayAsYouGo,
+              })),
+              autoReturnToOriginal: rule.autoReturnToOriginal,
+              returnMaxUsedPercent: String(rule.returnMaxUsedPercent),
+              cooldownMin: String(Math.round(rule.cooldownMs / 60_000)),
+            });
+            const defaultSwitchProviderForHarness = (h: string): string => {
+              if (h === 'antigravity') return 'antigravity';
+              if (h === 'codex') return 'codex';
+              return 'zai-glm';
+            };
+            const canSaveSwitchRule =
+              swDraft.name.trim().length > 0 &&
+              (swDraft.scope === 'global' || swDraft.projectKey.trim().length > 0) &&
+              swDraft.candidates.length > 0 &&
+              swDraft.candidates.every((c) => c.harness.trim() && c.provider.trim() && c.model.trim());
 
             return (
               <Stack gap="sm">
+                <Callout tone="warning" title={L.ctxSwitchUpstreamTitle}>
+                  <Stack gap="xs">
+                    <Text size="xs">{L.ctxSwitchUpstreamBody}</Text>
+                    {upstreamCaps.length > 0 ? (
+                      <Row gap="xs" wrap>
+                        {upstreamCaps.map((cap) => (
+                          <Badge
+                            key={cap.harness}
+                            tone={cap.productionAutoSwitchStatus === 'ready' ? 'success' : 'warning'}
+                          >
+                            {`${cap.harness}: ${
+                              cap.productionAutoSwitchStatus === 'ready'
+                                ? L.ctxSwitchReady
+                                : L.ctxSwitchBlockedUpstream
+                            }`}
+                          </Badge>
+                        ))}
+                      </Row>
+                    ) : null}
+                  </Stack>
+                </Callout>
+
+                <Card title={L.ctxSwitchRulesCard}>
+                  <Stack gap="sm">
+                    {switchRules.length === 0 ? (
+                      <Text size="xs" muted>{L.ctxSwitchNoRules}</Text>
+                    ) : (
+                      switchRules.map((rule) => (
+                        <Box key={`${rule.scope}:${rule.projectKey ?? 'global'}:${rule.id}`} border radius="sm" padding="sm">
+                          <Stack gap="xs">
+                            <Row justify="between" align="center" wrap>
+                              <Text weight="semibold" size="xs">{rule.name}</Text>
+                              <Row gap="xs" wrap>
+                                <Badge tone="neutral">
+                                  {rule.scope === 'global'
+                                    ? L.ctxSwitchScopeGlobal
+                                    : formatProjectDisplayLabel(rule.projectKey ?? '')}
+                                </Badge>
+                                <Badge tone={rule.enabled ? 'success' : 'neutral'}>
+                                  {rule.enabled ? L.ctxSwitchToggleOn : L.ctxSwitchToggleOff}
+                                </Badge>
+                              </Row>
+                            </Row>
+                            <Text size="xs" muted>
+                              {`${rule.source.provider ?? L.ctxSwitchAny}${
+                                rule.source.harness ? `/${rule.source.harness}` : ''
+                              } → ${L.ctxSwitchTrigLabels[rule.triggerKind]}${
+                                rule.thresholdPercent !== null ? ` (${rule.thresholdPercent}%)` : ''
+                              } → ${rule.candidates.map((c) => `${c.provider}/${c.model}`).join(', ')}`}
+                            </Text>
+                            <Row justify="between" align="center" wrap>
+                              <Row gap="xs" wrap>
+                                {rule.autoReturnToOriginal ? (
+                                  <Badge tone="accent">{`${L.ctxSwitchAutoReturn} ≤${rule.returnMaxUsedPercent}%`}</Badge>
+                                ) : null}
+                                <Badge tone="neutral">{`${Math.round(rule.cooldownMs / 60_000)}m`}</Badge>
+                              </Row>
+                              <Row gap="xs" wrap>
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  disabled={busy}
+                                  onPress={() =>
+                                    void callWorker('context.saveSwitchRule', {
+                                      ...rule,
+                                      enabled: !rule.enabled,
+                                    })
+                                  }
+                                >
+                                  {rule.enabled ? L.ctxSwitchToggleOff : L.ctxSwitchToggleOn}
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="outline"
+                                  disabled={busy}
+                                  onPress={() => set(ctxSwitchRuleDraftAtom, loadRuleIntoDraft(rule))}
+                                >
+                                  {L.ctxSwitchEditRule}
+                                </Button>
+                                <Button
+                                  size="xs"
+                                  variant="ghost"
+                                  tone="danger"
+                                  disabled={busy}
+                                  onPress={() =>
+                                    void callWorker('context.deleteSwitchRule', {
+                                      ruleId: rule.id,
+                                      scope: rule.scope,
+                                      projectKey: rule.projectKey,
+                                    })
+                                  }
+                                >
+                                  {L.ctxSwitchDeleteRule}
+                                </Button>
+                              </Row>
+                            </Row>
+                          </Stack>
+                        </Box>
+                      ))
+                    )}
+
+                    {!swDraft.open ? (
+                      <Button
+                        size="sm"
+                        variant="outline"
+                        disabled={busy}
+                        onPress={() =>
+                          set(ctxSwitchRuleDraftAtom, {
+                            ...EMPTY_SWITCH_RULE_DRAFT,
+                            open: true,
+                            projectKey: allProjectKeys[0] ?? '',
+                            candidates: [
+                              {
+                                ...DEFAULT_SWITCH_CANDIDATE,
+                                model: availableModels['codex']?.[0]?.id ?? '',
+                              },
+                            ],
+                          })
+                        }
+                      >
+                        {L.ctxSwitchAddRule}
+                      </Button>
+                    ) : (
+                      <Box border radius="sm" padding="sm">
+                        <Stack gap="xs">
+                          <Input
+                            label={L.ctxSwitchRuleName}
+                            value={swDraft.name}
+                            disabled={busy}
+                            onChange={(val) => setSwDraft({ name: val })}
+                          />
+                          <Switch
+                            label={L.ctxSwitchRuleEnabled}
+                            checked={swDraft.enabled}
+                            disabled={busy}
+                            onChange={(checked) => setSwDraft({ enabled: checked })}
+                          />
+                          <Select
+                            label={L.ctxSwitchScope}
+                            value={swDraft.scope}
+                            options={[
+                              { value: 'global', label: L.ctxSwitchScopeGlobal },
+                              { value: 'project', label: L.ctxSwitchScopeProject },
+                            ]}
+                            onChange={(val) =>
+                              setSwDraft({
+                                scope: val === 'project' ? 'project' : 'global',
+                                projectKey: swDraft.projectKey || allProjectKeys[0] || '',
+                              })
+                            }
+                          />
+                          {swDraft.scope === 'project' ? (
+                            <Select
+                              label={L.ctxSwitchProject}
+                              value={swDraft.projectKey}
+                              options={allProjectKeys.map((pk) => ({
+                                value: pk,
+                                label: formatProjectDisplayLabel(pk),
+                              }))}
+                              onChange={(val) => setSwDraft({ projectKey: val })}
+                            />
+                          ) : null}
+                          <Select
+                            label={L.ctxSwitchSrcProvider}
+                            value={swDraft.srcProvider}
+                            options={[
+                              { value: '', label: L.ctxSwitchAny },
+                              ...switchProviderOptions,
+                            ]}
+                            onChange={(val) => setSwDraft({ srcProvider: val })}
+                          />
+                          <Select
+                            label={L.ctxSwitchSrcHarness}
+                            value={swDraft.srcHarness}
+                            options={[{ value: '', label: L.ctxSwitchAny }, ...harnessOptions]}
+                            onChange={(val) => setSwDraft({ srcHarness: val })}
+                          />
+                          <Input
+                            label={L.ctxSwitchSrcModel}
+                            value={swDraft.srcModel}
+                            placeholder={L.ctxSwitchAny}
+                            disabled={busy}
+                            onChange={(val) => setSwDraft({ srcModel: val })}
+                          />
+                          <Input
+                            label={L.ctxSwitchSrcAccount}
+                            value={swDraft.srcAccount}
+                            placeholder={L.ctxSwitchAny}
+                            disabled={busy}
+                            onChange={(val) => setSwDraft({ srcAccount: val })}
+                          />
+                          <Select
+                            label={L.ctxSwitchTrigger}
+                            value={swDraft.triggerKind}
+                            options={triggerOptions}
+                            onChange={(val) =>
+                              setSwDraft({ triggerKind: val as SwitchTriggerKind })
+                            }
+                          />
+                          <Select
+                            label={L.ctxSwitchQuotaWindow}
+                            value={swDraft.quotaKey}
+                            options={[
+                              { value: '', label: L.ctxSwitchAny },
+                              ...liveQuotaWindowOptions,
+                            ]}
+                            onChange={(val) => setSwDraft({ quotaKey: val })}
+                          />
+                          {swDraft.triggerKind === 'usage_threshold' ||
+                          swDraft.triggerKind === 'context_pressure' ? (
+                            <Input
+                              label={L.ctxSwitchThreshold}
+                              value={swDraft.thresholdPercent}
+                              disabled={busy}
+                              onChange={(val) => setSwDraft({ thresholdPercent: val })}
+                            />
+                          ) : null}
+
+                          <Separator />
+                          <Text weight="semibold" size="xs">{L.ctxSwitchCandidates}</Text>
+                          {swDraft.candidates.map((cand, idx) => {
+                            const candEffortUi = resolveEffortUi(cand.harness, cand.model);
+                            const updateCand = (patch: Partial<SwitchCandidateDraft>) => {
+                              const next = swDraft.candidates.map((c, i) =>
+                                i === idx ? { ...c, ...patch } : c,
+                              );
+                              setSwDraft({ candidates: next });
+                            };
+                            const moveCand = (delta: number) => {
+                              const targetIdx = idx + delta;
+                              if (targetIdx < 0 || targetIdx >= swDraft.candidates.length) return;
+                              const next = [...swDraft.candidates];
+                              const [moved] = next.splice(idx, 1);
+                              if (!moved) return;
+                              next.splice(targetIdx, 0, moved);
+                              setSwDraft({ candidates: next });
+                            };
+                            return (
+                              <Box key={`cand-${idx}`} border radius="sm" padding="xs">
+                                <Stack gap="xs">
+                                  <Row justify="between" align="center" wrap>
+                                    <Badge tone="neutral">{`#${idx + 1}`}</Badge>
+                                    <Row gap="xs">
+                                      <Button
+                                        size="xs"
+                                        variant="ghost"
+                                        disabled={busy || idx === 0}
+                                        onPress={() => moveCand(-1)}
+                                      >
+                                        {L.ctxSwitchMoveUp}
+                                      </Button>
+                                      <Button
+                                        size="xs"
+                                        variant="ghost"
+                                        disabled={busy || idx === swDraft.candidates.length - 1}
+                                        onPress={() => moveCand(1)}
+                                      >
+                                        {L.ctxSwitchMoveDown}
+                                      </Button>
+                                      <Button
+                                        size="xs"
+                                        variant="ghost"
+                                        tone="danger"
+                                        disabled={busy || swDraft.candidates.length <= 1}
+                                        onPress={() =>
+                                          setSwDraft({
+                                            candidates: swDraft.candidates.filter((_, i) => i !== idx),
+                                          })
+                                        }
+                                      >
+                                        {L.ctxSwitchRemove}
+                                      </Button>
+                                    </Row>
+                                  </Row>
+                                  <Select
+                                    label={L.ctxSemanticHarness}
+                                    value={cand.harness}
+                                    options={harnessOptions}
+                                    onChange={(val) => {
+                                      const firstModel = availableModels[val]?.[0]?.id ?? '';
+                                      updateCand({
+                                        harness: val,
+                                        provider: defaultSwitchProviderForHarness(val),
+                                        model: firstModel,
+                                      });
+                                    }}
+                                  />
+                                  <Select
+                                    label={L.ctxSemanticProvider}
+                                    value={cand.provider}
+                                    options={
+                                      switchProviderOptions.some((o) => o.value === cand.provider)
+                                        ? switchProviderOptions
+                                        : [
+                                            { value: cand.provider, label: cand.provider },
+                                            ...switchProviderOptions,
+                                          ]
+                                    }
+                                    onChange={(val) => updateCand({ provider: val })}
+                                  />
+                                  <Select
+                                    label={L.ctxSemanticModel}
+                                    value={cand.model}
+                                    options={buildModelSelectOptions(cand.harness, cand.model)}
+                                    onChange={(val) => updateCand({ model: val })}
+                                  />
+                                  {candEffortUi.kind === 'fixed' ? (
+                                    <Row justify="between" align="center" wrap>
+                                      <Text size="xs" muted>{L.ctxSemanticEffort}</Text>
+                                      <Badge tone="neutral">{L.ctxSemanticEffortFixed}</Badge>
+                                    </Row>
+                                  ) : (
+                                    <Select
+                                      label={L.ctxSemanticEffort}
+                                      value={
+                                        candEffortUi.efforts.includes(cand.effort)
+                                          ? cand.effort
+                                          : (candEffortUi.efforts[0] ?? 'medium')
+                                      }
+                                      options={candEffortUi.efforts.map((e) => ({
+                                        value: e,
+                                        label: e,
+                                      }))}
+                                      onChange={(val) => updateCand({ effort: val })}
+                                    />
+                                  )}
+                                  <Input
+                                    label={L.ctxSwitchAccount}
+                                    value={cand.accountFingerprint}
+                                    disabled={busy}
+                                    onChange={(val) => updateCand({ accountFingerprint: val })}
+                                  />
+                                  <Input
+                                    label={L.ctxSwitchMinHeadroom}
+                                    value={cand.minAvailableHeadroomPercent}
+                                    disabled={busy}
+                                    onChange={(val) =>
+                                      updateCand({ minAvailableHeadroomPercent: val })
+                                    }
+                                  />
+                                  <Switch
+                                    label={L.ctxSwitchAllowPayg}
+                                    checked={cand.allowPayAsYouGo}
+                                    disabled={busy}
+                                    onChange={(checked) =>
+                                      updateCand({ allowPayAsYouGo: checked })
+                                    }
+                                  />
+                                </Stack>
+                              </Box>
+                            );
+                          })}
+                          <Button
+                            size="xs"
+                            variant="outline"
+                            disabled={busy}
+                            onPress={() =>
+                              setSwDraft({
+                                candidates: [
+                                  ...swDraft.candidates,
+                                  {
+                                    ...DEFAULT_SWITCH_CANDIDATE,
+                                    model: availableModels['codex']?.[0]?.id ?? '',
+                                  },
+                                ],
+                              })
+                            }
+                          >
+                            {L.ctxSwitchAddCandidate}
+                          </Button>
+
+                          <Separator />
+                          <Switch
+                            label={L.ctxSwitchAutoReturn}
+                            checked={swDraft.autoReturnToOriginal}
+                            disabled={busy}
+                            onChange={(checked) => setSwDraft({ autoReturnToOriginal: checked })}
+                          />
+                          <Input
+                            label={L.ctxSwitchReturnMaxUsed}
+                            value={swDraft.returnMaxUsedPercent}
+                            disabled={busy}
+                            onChange={(val) => setSwDraft({ returnMaxUsedPercent: val })}
+                          />
+                          <Input
+                            label={L.ctxSwitchCooldownMin}
+                            value={swDraft.cooldownMin}
+                            disabled={busy}
+                            onChange={(val) => setSwDraft({ cooldownMin: val })}
+                          />
+                          <Row gap="xs" wrap>
+                            <Button
+                              size="sm"
+                              tone="accent"
+                              disabled={busy || !canSaveSwitchRule}
+                              onPress={() => {
+                                const ruleId =
+                                  swDraft.id ?? `rule_${Date.now()}`;
+                                const threshold =
+                                  swDraft.triggerKind === 'usage_threshold' ||
+                                  swDraft.triggerKind === 'context_pressure'
+                                    ? Math.min(100, Math.max(1, Number(swDraft.thresholdPercent) || 80))
+                                    : null;
+                                const candidates: SwitchTargetProfile[] = swDraft.candidates.map(
+                                  (c) => {
+                                    const eUi = resolveEffortUi(c.harness, c.model);
+                                    const effort =
+                                      eUi.kind === 'fixed'
+                                        ? null
+                                        : eUi.efforts.includes(c.effort)
+                                          ? c.effort
+                                          : (eUi.efforts[0] ?? 'medium');
+                                    return {
+                                      harness: c.harness.trim(),
+                                      provider: c.provider.trim(),
+                                      accountFingerprint: c.accountFingerprint.trim() || null,
+                                      model: c.model.trim(),
+                                      effort,
+                                      minAvailableHeadroomPercent: Math.min(
+                                        100,
+                                        Math.max(0, Number(c.minAvailableHeadroomPercent) || 0),
+                                      ),
+                                      allowPayAsYouGo: c.allowPayAsYouGo,
+                                    };
+                                  },
+                                );
+                                const payload: CoordinatorSwitchRule = {
+                                  id: ruleId,
+                                  name: swDraft.name.trim(),
+                                  enabled: swDraft.enabled,
+                                  scope: swDraft.scope,
+                                  projectKey:
+                                    swDraft.scope === 'project'
+                                      ? swDraft.projectKey.trim() || null
+                                      : null,
+                                  source: {
+                                    provider: swDraft.srcProvider.trim() || null,
+                                    harness: swDraft.srcHarness.trim() || null,
+                                    model: swDraft.srcModel.trim() || null,
+                                    accountFingerprint: swDraft.srcAccount.trim() || null,
+                                  },
+                                  triggerKind: swDraft.triggerKind,
+                                  quotaKey: swDraft.quotaKey.trim() || null,
+                                  thresholdPercent: threshold,
+                                  candidates,
+                                  autoReturnToOriginal: swDraft.autoReturnToOriginal,
+                                  returnMaxUsedPercent: Math.min(
+                                    100,
+                                    Math.max(0, Number(swDraft.returnMaxUsedPercent) || 40),
+                                  ),
+                                  cooldownMs: Math.max(0, (Number(swDraft.cooldownMin) || 0) * 60_000),
+                                  maxConsecutiveFailures: 2,
+                                  maxSwitchesPerWindow: 4,
+                                };
+                                set(ctxSwitchRuleDraftAtom, EMPTY_SWITCH_RULE_DRAFT);
+                                void callWorker('context.saveSwitchRule', payload);
+                              }}
+                            >
+                              {L.ctxSwitchSaveRule}
+                            </Button>
+                            <Button
+                              size="sm"
+                              variant="ghost"
+                              disabled={busy}
+                              onPress={() => set(ctxSwitchRuleDraftAtom, EMPTY_SWITCH_RULE_DRAFT)}
+                            >
+                              {L.ctxSwitchCancel}
+                            </Button>
+                          </Row>
+                        </Stack>
+                      </Box>
+                    )}
+                  </Stack>
+                </Card>
+
                 <Card title={L.ctxConfigCard}>
                   <Stack gap="sm">
                     <Select
@@ -2486,6 +3231,44 @@ export default function UsageGuardPanel() {
                         const needsFenceConfirm =
                           rot?.phase === 'blocked' &&
                           rot.blockReason === 'native_chat_hard_fence_unavailable';
+                        const originRec =
+                          switchOriginByKey.get(`${b.projectId}::${b.worktreeId}`) ?? null;
+                        const existingMSw = manualSwDrafts[key];
+                        const mHarness = existingMSw?.harness ?? (b.harness === 'codex' ? 'antigravity' : 'codex');
+                        const mProvider = existingMSw?.provider ?? defaultSwitchProviderForHarness(mHarness);
+                        const mModel = existingMSw?.model ?? availableModels[mHarness]?.[0]?.id ?? '';
+                        const mEffortUi = resolveEffortUi(mHarness, mModel);
+                        const mEffort =
+                          mEffortUi.kind === 'fixed'
+                            ? null
+                            : mEffortUi.efforts.includes(existingMSw?.effort ?? '')
+                              ? (existingMSw?.effort ?? (mEffortUi.efforts[0] ?? 'medium'))
+                              : (mEffortUi.efforts[0] ?? 'medium');
+                        const mAccount = existingMSw?.accountFingerprint ?? '';
+                        const mAllowPayg = existingMSw?.allowPayAsYouGo ?? false;
+                        const setMSw = (
+                          patch: Partial<{
+                            harness: string;
+                            provider: string;
+                            model: string;
+                            effort: string;
+                            accountFingerprint: string;
+                            allowPayAsYouGo: boolean;
+                          }>,
+                        ) => {
+                          set(ctxManualSwitchDraftsAtom, {
+                            ...read(ctxManualSwitchDraftsAtom),
+                            [key]: {
+                              harness: mHarness,
+                              provider: mProvider,
+                              model: mModel,
+                              effort: mEffort ?? '',
+                              accountFingerprint: mAccount,
+                              allowPayAsYouGo: mAllowPayg,
+                              ...patch,
+                            },
+                          });
+                        };
 
                         return (
                           <Box key={key} border radius="sm" padding="sm">
@@ -2494,8 +3277,13 @@ export default function UsageGuardPanel() {
                                 <Text weight="semibold" size="xs">
                                   {displayLabel}
                                 </Text>
-                                <Row gap="xs" align="center">
+                                <Row gap="xs" align="center" wrap>
                                   <Badge tone="neutral">{`Gen ${b.generation}`}</Badge>
+                                  {originRec ? (
+                                    <Badge tone="accent">
+                                      {`${L.ctxSwitchOriginBadge}: ${originRec.original.provider}/${originRec.original.model}`}
+                                    </Badge>
+                                  ) : null}
                                   <Badge
                                     tone={
                                       b.status === 'active'
@@ -2517,6 +3305,7 @@ export default function UsageGuardPanel() {
                                   : b.effort
                                     ? ` (${b.effort})`
                                     : ''}
+                                {b.accountFingerprint ? ` · ${b.accountFingerprint}` : ''}
                                 {` · ${coordView?.activeWorkerCount ?? 0} ${L.workerCountLabel}`}
                               </Text>
                               <Row justify="between" align="center" wrap>
@@ -2597,6 +3386,143 @@ export default function UsageGuardPanel() {
                                   </Button>
                                 ) : null}
                               </Row>
+                              {!isActiveRot && b.status === 'active' ? (
+                                <Collapsible title={L.ctxSwitchManualTitle} defaultOpen={false}>
+                                  <Stack gap="xs">
+                                    <Select
+                                      label={L.ctxSemanticHarness}
+                                      value={mHarness}
+                                      options={harnessOptions}
+                                      onChange={(val) =>
+                                        setMSw({
+                                          harness: val,
+                                          provider: defaultSwitchProviderForHarness(val),
+                                          model: availableModels[val]?.[0]?.id ?? '',
+                                        })
+                                      }
+                                    />
+                                    <Select
+                                      label={L.ctxSemanticProvider}
+                                      value={mProvider}
+                                      options={
+                                        switchProviderOptions.some((o) => o.value === mProvider)
+                                          ? switchProviderOptions
+                                          : [
+                                              { value: mProvider, label: mProvider },
+                                              ...switchProviderOptions,
+                                            ]
+                                      }
+                                      onChange={(val) => setMSw({ provider: val })}
+                                    />
+                                    <Select
+                                      label={L.ctxSemanticModel}
+                                      value={mModel}
+                                      options={buildModelSelectOptions(mHarness, mModel)}
+                                      onChange={(val) => setMSw({ model: val })}
+                                    />
+                                    {mEffortUi.kind === 'fixed' ? (
+                                      <Row justify="between" align="center" wrap>
+                                        <Text size="xs" muted>{L.ctxSemanticEffort}</Text>
+                                        <Badge tone="neutral">{L.ctxSemanticEffortFixed}</Badge>
+                                      </Row>
+                                    ) : (
+                                      <Select
+                                        label={L.ctxSemanticEffort}
+                                        value={mEffort ?? 'medium'}
+                                        options={mEffortUi.efforts.map((e) => ({
+                                          value: e,
+                                          label: e,
+                                        }))}
+                                        onChange={(val) => setMSw({ effort: val })}
+                                      />
+                                    )}
+                                    <Input
+                                      label={L.ctxSwitchAccount}
+                                      value={mAccount}
+                                      disabled={busy}
+                                      onChange={(val) => setMSw({ accountFingerprint: val })}
+                                    />
+                                    <Switch
+                                      label={L.ctxSwitchAllowPayg}
+                                      checked={mAllowPayg}
+                                      disabled={busy}
+                                      onChange={(checked) => setMSw({ allowPayAsYouGo: checked })}
+                                    />
+                                    <Button
+                                      size="xs"
+                                      variant="outline"
+                                      tone="accent"
+                                      disabled={busy || !mModel.trim()}
+                                      onPress={() =>
+                                        void callWorker('context.requestSwitch', {
+                                          projectId: b.projectId,
+                                          runId: b.runId,
+                                          target: {
+                                            harness: mHarness,
+                                            provider: mProvider,
+                                            accountFingerprint: mAccount.trim() || null,
+                                            model: mModel.trim(),
+                                            effort: mEffort,
+                                            minAvailableHeadroomPercent: 0,
+                                            allowPayAsYouGo: mAllowPayg,
+                                          },
+                                        })
+                                      }
+                                    >
+                                      {L.ctxSwitchManualBtn}
+                                    </Button>
+                                  </Stack>
+                                </Collapsible>
+                              ) : null}
+                            </Stack>
+                          </Box>
+                        );
+                      })
+                    )}
+                  </Stack>
+                </Card>
+
+                <Card title={L.ctxSwitchHistoryCard}>
+                  <Stack gap="xs">
+                    {switchHistoryNewest.length === 0 ? (
+                      <Text size="xs" muted>{L.ctxSwitchHistoryEmpty}</Text>
+                    ) : (
+                      switchHistoryNewest.map((entry, i) => {
+                        const outTone =
+                          entry.outcome === 'committed'
+                            ? 'success'
+                            : entry.outcome === 'failed' || entry.outcome === 'blocked'
+                              ? 'danger'
+                              : 'warning';
+                        return (
+                          <Box key={`sw-hist-${entry.at}-${i}`} border radius="sm" padding="xs">
+                            <Stack gap="none">
+                              <Row justify="between" align="center" wrap>
+                                <Row gap="xs" wrap>
+                                  <Badge tone="neutral">
+                                    {L.ctxSwitchTrigLabels[entry.triggerKind]}
+                                  </Badge>
+                                  <Badge tone={outTone}>
+                                    {L.ctxSwitchOutcomeLabels[entry.outcome]}
+                                  </Badge>
+                                  {entry.verificationLevel ? (
+                                    <Badge
+                                      tone={
+                                        entry.verificationLevel === 'verified'
+                                          ? 'success'
+                                          : 'warning'
+                                      }
+                                    >
+                                      {entry.verificationLevel}
+                                    </Badge>
+                                  ) : null}
+                                </Row>
+                                <Text size="xs" muted>{formatDateTime(entry.at)}</Text>
+                              </Row>
+                              <Text size="xs">
+                                {`${entry.fromTarget.provider}/${entry.fromTarget.model ?? '—'} → ${entry.toTarget.provider}/${entry.toTarget.model ?? '—'}`}
+                              </Text>
+                              <Text size="xs" muted>{entry.reason}</Text>
                             </Stack>
                           </Box>
                         );

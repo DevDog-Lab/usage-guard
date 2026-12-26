@@ -33,6 +33,8 @@ import { ControlTransactionRegistry } from '../src/core/transactions.ts';
 import type { PolicyEvaluation } from '../src/core/types.ts';
 import { EN_MESSAGES } from '../src/i18n/en.ts';
 import { JA_MESSAGES } from '../src/i18n/ja.ts';
+import type { UsageWithFreshness } from '../src/protocol.ts';
+import type { CoordinatorSwitchRule } from '../src/core/coordinator-switch.ts';
 import type { DashboardSnapshot } from '../src/protocol.ts';
 import { MAX_ORCA_TOOLTIP_LENGTH } from '../src/ui/status-bar.ts';
 import {
@@ -48,6 +50,7 @@ import {
   PANEL_DASHBOARD_SOFT_MAX_BYTES,
   resolveCanonicalProjectKey,
   resolveEffortSupportForModel,
+  resolveObservedLaunchIdentity,
   resolveProjectOverride,
   GENERATED_ARCHIVE_MARKER,
   reconcileActiveRotationsWithSafetyGate,
@@ -4691,6 +4694,1734 @@ describe('Task R1: Telemetry-verified rotation & safe rollback continuity', () =
       compacted.contextGuard?.discoveredProjects?.some((p) => p.projectKey === pinnedOverrideKey),
       true,
       'must preserve configured projectOverride entry during compaction',
+    );
+  });
+});
+
+describe('unified coordinator auto-switching runtime integration', () => {
+  const mkFreshUsage = (
+    provider: string,
+    accountFingerprint: string,
+    quotaKey: string,
+    usedPercent: number,
+    now: number,
+  ): UsageWithFreshness => ({
+    snapshot: {
+      provider,
+      accountFingerprint,
+      status: 'ok',
+      readAt: now,
+      sourceUpdatedAt: now,
+      serverTimestampAvailable: true,
+      source: 'test',
+      windows: [
+        {
+          quotaKey,
+          windowKind: 'session',
+          windowMinutes: 300,
+          usedPercent,
+          estimatedOnly: false,
+          resetsAt: now + 3_600_000,
+        },
+      ],
+    },
+    freshness: {
+      state: 'fresh',
+      dataAgeMs: 0,
+      allowAutoResume: true,
+      triggerStaleSafetyStop: false,
+      reason: 'ok',
+    },
+  });
+
+  const makeRule = (overrides: Partial<CoordinatorSwitchRule> = {}): CoordinatorSwitchRule => ({
+    id: 'rule_agy_to_codex',
+    name: 'AGY 80% -> Codex',
+    enabled: true,
+    scope: 'global',
+    projectKey: null,
+    source: {
+      provider: 'antigravity',
+      harness: 'antigravity',
+      model: 'gemini-4-neon',
+      accountFingerprint: null,
+    },
+    triggerKind: 'usage_threshold',
+    quotaKey: 'antigravity:default:gemini-5h',
+    thresholdPercent: 80,
+    candidates: [
+      {
+        harness: 'codex',
+        provider: 'codex',
+        accountFingerprint: 'default',
+        model: 'gpt-6.2-sol',
+        effort: 'medium',
+        minAvailableHeadroomPercent: 20,
+        allowPayAsYouGo: false,
+      },
+    ],
+    autoReturnToOriginal: true,
+    returnMaxUsedPercent: 40,
+    cooldownMs: 15 * 60_000,
+    maxConsecutiveFailures: 2,
+    maxSwitchesPerWindow: 4,
+    ...overrides,
+  });
+
+  const MODELS_CATALOG = {
+    antigravity: [
+      {
+        id: 'gemini-4-neon',
+        label: 'Gemini 4 Neon',
+        resolvedModel: 'gemini-4-neon',
+        efforts: ['low', 'medium', 'high'],
+        effortsKnown: true,
+        isDefault: true,
+      },
+    ],
+    codex: [
+      {
+        id: 'gpt-6.2-sol',
+        label: 'GPT 6.2 Sol',
+        resolvedModel: 'gpt-6.2-sol',
+        efforts: ['low', 'medium', 'high'],
+        effortsKnown: true,
+        isDefault: true,
+      },
+      {
+        id: 'gpt-6.2-luna',
+        label: 'GPT 6.2 Luna',
+        resolvedModel: 'gpt-6.2-luna',
+        efforts: ['low', 'medium'],
+        effortsKnown: true,
+        isDefault: false,
+      },
+    ],
+    claude: [
+      {
+        id: 'glm-5.3-flash',
+        label: 'GLM 5.3 Flash',
+        resolvedModel: 'glm-5.3-flash',
+        efforts: [],
+        effortsKnown: true,
+        isDefault: true,
+      },
+    ],
+  };
+
+  function makeTestDashboard(summary: ReturnType<ReturnType<typeof createContextGuardRuntime>['buildSummary']>): DashboardSnapshot {
+    return {
+      generatedAt: 1_800_000_000_000,
+      statusKind: 'normal',
+      health: {
+        healthy: true,
+        storageHealthy: true,
+        startedAt: 1_800_000_000_000,
+        lastTickAt: 1_800_000_000_000,
+        lastUsageReadAt: 1_800_000_000_000,
+        lastResetCheckAt: null,
+        lastResetCheckStatus: null,
+        lastResetCheckSummary: null,
+        nextResetCheckAt: null,
+        nextResetCheckProvider: null,
+        scheduledResetChecks: [],
+      },
+      config: createDefaultPersistedState().config,
+      legacyConflict: {
+        active: false,
+        legacyStopActive: false,
+        legacyResumeActive: false,
+        launchAgentLoaded: false,
+        heartbeatAgeMs: null,
+        pendingLegacyHolds: [],
+        reason: 'ok',
+      },
+      usage: [],
+      latches: [],
+      workers: [],
+      coordinators: [],
+      overrides: [],
+      manualPausedTargets: [],
+      nextTransitionAt: null,
+      supportMatrix: AGENT_CAPABILITY_MATRIX,
+      auditEntries: [],
+      lastError: null,
+      contextGuard: summary,
+    };
+  }
+
+  it('autonomous usage-threshold switch: Antigravity -> Codex verifies rollout JSONL 6 fields, commits Gen 2, records switchOrigin and switchHistory', async () => {
+    const dir = realpathSync(createTempDir('ug-sw-agy-codex-'));
+    const codexSessionsDir = join(dir, '.codex-sessions');
+    mkdirSync(codexSessionsDir, { recursive: true });
+    const handoff = writeTestHandoffFile(dir);
+    const wt = `repo::${dir}`;
+    const now = Date.now();
+
+    const { backend } = createMemoryStorage();
+    const store = new PersistentGuardStore(backend);
+    const audit = new AuditLogger();
+    const rotationEngine = new GenerationRotationEngine();
+    rotationEngine.registerCoordinatorBinding({
+      projectId: dir,
+      worktreeId: wt,
+      runId: 'run_agy_1',
+      coordinatorSessionId: 'sess_agy_1',
+      coordinatorHandle: null,
+      harness: 'antigravity',
+      provider: 'antigravity',
+      accountFingerprint: 'default',
+      model: 'gemini-4-neon',
+      effort: 'high',
+      effortSupport: 'supported',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: now,
+    });
+
+    let state: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            [dir]: {
+              mode: 'active',
+              approvedMigration: false,
+              allowAutoRotation: true,
+            },
+          },
+          switchRules: [makeRule()],
+        },
+      },
+      coordinatorGenerations: rotationEngine.exportState().coordinatorGenerations,
+    };
+
+    const usage: UsageWithFreshness[] = [
+      mkFreshUsage('antigravity', 'default', 'antigravity:default:gemini-5h', 82, now),
+      mkFreshUsage('codex', 'default', 'codex:default:session', 15, now),
+    ];
+
+    const sentMessages: Array<{ sessionId: string; text: string }> = [];
+    let launchParams: { agent: string; model: string | null; effort: string | null } | null = null;
+    let showCalls = 0;
+
+    const runtime = createContextGuardRuntime({
+      getState: () => state,
+      setState: (next) => { state = next; },
+      persistState: async () => { await store.save(state); },
+      getAudit: () => audit,
+      rotationEngine,
+      getAllowedWorkspaceRoots: () => [dir],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      getProviderPolicy: () => ({
+        shouldStop: false,
+        activeStopReasons: [],
+        quotaLatched: false,
+        scheduleStopped: false,
+      }),
+      getUsageWithFreshness: () => usage,
+      getLatestUsageSnapshots: () => usage.map((u) => u.snapshot),
+      getAvailableModels: () => MODELS_CATALOG,
+      verifyRotationCheckpoint: async () => ({
+        ok: true,
+        handoffPath: handoff.absPath,
+        handoffHash: handoff.sha256,
+        uncommittedStateVerified: true,
+        hasUncommittedConflicts: false,
+        reason: 'verified',
+      }),
+      codexSessionsDir,
+      allowUnblockedBootstrapVerification: true,
+      listWorkersStrict: async () => ({ ok: true, items: [] }),
+      listSessionsStrict: async () => ({
+        ok: true,
+        items: [{ orcaSessionId: 'sess_agy_1', state: 'done' }],
+      }),
+      listRunTasksStrict: async () => ({ ok: true, items: [] }),
+      listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      createRun: async () => ({ ok: true, runId: 'run_codex_2' }),
+      launchFreshAgent: async (params) => {
+        launchParams = { agent: params.agent, model: params.model, effort: params.effort };
+        return {
+          ok: true,
+          sessionId: 'sess_codex_2',
+          kind: 'launched',
+          worktreeId: params.worktreeId,
+          agent: 'codex',
+        };
+      },
+      showAgentSession: async (sessionId) => {
+        showCalls += 1;
+        return {
+          ok: true,
+          session: {
+            orcaSessionId: sessionId,
+            agent: 'codex',
+            state: showCalls === 1 ? 'idle' : 'done',
+            worktreeId: wt,
+            repo: 'repo',
+            workspace: 'main',
+            title: null,
+            model: null,
+            effort: null,
+            provider: 'codex',
+            accountFingerprint: 'default',
+          },
+        };
+      },
+      sendAgentMessage: async (sessionId, text) => {
+        sentMessages.push({ sessionId, text });
+        if (text.includes('UG-VERIFY-')) {
+          const nonce = text.match(/UG-VERIFY-[A-Za-z0-9_-]+/)?.[0] ?? 'UG-VERIFY-missing';
+          const rolloutPath = join(codexSessionsDir, 'rollout-codex-2.jsonl');
+          const lines = [
+            JSON.stringify({
+              type: 'session_meta',
+              payload: {
+                id: 'sess_codex_2',
+                cwd: dir,
+                model_provider: 'openai',
+              },
+            }),
+            JSON.stringify({
+              type: 'turn_context',
+              payload: {
+                cwd: dir,
+                model: 'gpt-6.2-sol',
+                effort: 'medium',
+              },
+            }),
+            JSON.stringify({
+              type: 'response_item',
+              payload: {
+                type: 'message',
+                role: 'user',
+                content: [{ type: 'input_text', text: nonce }],
+              },
+            }),
+            JSON.stringify({
+              type: 'response_item',
+              payload: {
+                type: 'message',
+                role: 'assistant',
+                content: [{ type: 'output_text', text: 'OK' }],
+              },
+            }),
+          ].join('\n');
+          writeFileSync(rolloutPath, lines + '\n', 'utf8');
+        }
+        return { ok: true, requestId: 'req_boot_1' };
+      },
+      waitAgentTurn: async () => ({
+        ok: true,
+        status: 'completed',
+        outcome: 'done',
+      }),
+      buildDashboard: () => makeTestDashboard(runtime.buildSummary()),
+      nowFn: () => now,
+    });
+
+    await runtime.reconcileRotations(now);
+
+    assert.deepEqual(launchParams, {
+      agent: 'codex',
+      model: 'gpt-6.2-sol',
+      effort: 'medium',
+    });
+
+    const newBinding = rotationEngine.getCoordinatorBinding(dir, 'run_codex_2');
+    assert.ok(newBinding, 'Gen 2 Codex binding must be created');
+    assert.equal(newBinding.generation, 2);
+    assert.equal(newBinding.harness, 'codex');
+    assert.equal(newBinding.provider, 'codex');
+    assert.equal(newBinding.model, 'gpt-6.2-sol');
+    assert.equal(newBinding.effort, 'medium');
+    assert.equal(newBinding.status, 'active');
+
+    const origins = rotationEngine.listSwitchOrigins();
+    assert.equal(origins.length, 1);
+    assert.equal(origins[0]!.original.provider, 'antigravity');
+    assert.equal(origins[0]!.original.model, 'gemini-4-neon');
+    assert.equal(origins[0]!.switchedByRuleId, 'rule_agy_to_codex');
+
+    const history = rotationEngine.listSwitchHistory();
+    assert.equal(history.length, 1);
+    assert.equal(history[0]!.outcome, 'committed');
+    assert.equal(history[0]!.triggerKind, 'usage_threshold');
+    assert.equal(history[0]!.verificationLevel, 'verified');
+    assert.equal(history[0]!.toTarget.provider, 'codex');
+    assert.equal(history[0]!.toTarget.model, 'gpt-6.2-sol');
+
+    const reloaded = await store.load();
+    assert.equal(reloaded.switchOrigins && Object.keys(reloaded.switchOrigins).length, 1);
+    assert.equal(reloaded.switchHistory?.length, 1);
+
+    const summary = runtime.buildSummary();
+    assert.equal(summary.switchOrigins?.length, 1);
+    assert.equal(summary.switchHistory?.length, 1);
+    assert.equal(summary.upstreamCapabilities?.length, 3);
+    assert.ok(
+      summary.upstreamCapabilities?.every(
+        (c) =>
+          c.isolatedTelemetryVerified === true &&
+          c.nativeChatPreBlockAvailable === false &&
+          c.productionAutoSwitchStatus === 'blocked_upstream',
+      ),
+    );
+  });
+
+  it('production default blocks with bootstrap_preblock_unavailable and quota-latched rollback holds old coordinator without sending continue prompt', async () => {
+    const dir = realpathSync(createTempDir('ug-sw-prod-rollback-'));
+    const handoff = writeTestHandoffFile(dir);
+    const wt = `repo::${dir}`;
+    const now = Date.now();
+
+    const { backend } = createMemoryStorage();
+    const store = new PersistentGuardStore(backend);
+    const audit = new AuditLogger();
+    const rotationEngine = new GenerationRotationEngine();
+    rotationEngine.registerCoordinatorBinding({
+      projectId: dir,
+      worktreeId: wt,
+      runId: 'run_agy_1',
+      coordinatorSessionId: 'sess_agy_1',
+      coordinatorHandle: null,
+      harness: 'antigravity',
+      provider: 'antigravity',
+      accountFingerprint: 'default',
+      model: 'gemini-4-neon',
+      effort: 'high',
+      effortSupport: 'supported',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: now,
+    });
+
+    let state: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            [dir]: {
+              mode: 'active',
+              approvedMigration: false,
+              allowAutoRotation: true,
+            },
+          },
+          switchRules: [
+            makeRule({
+              id: 'rule_quota_escape',
+              triggerKind: 'quota_exhausted',
+              thresholdPercent: null,
+              quotaKey: null,
+            }),
+          ],
+        },
+      },
+      coordinatorGenerations: rotationEngine.exportState().coordinatorGenerations,
+    };
+
+    const usage: UsageWithFreshness[] = [
+      mkFreshUsage('antigravity', 'default', 'antigravity:default:gemini-5h', 100, now),
+      mkFreshUsage('codex', 'default', 'codex:default:session', 10, now),
+    ];
+
+    const sentMessages: Array<{ sessionId: string; text: string }> = [];
+    const notifications: Array<{ title: string; body: string }> = [];
+    let agyWorking = true;
+
+    const runtime = createContextGuardRuntime({
+      getState: () => state,
+      setState: (next) => { state = next; },
+      persistState: async () => { await store.save(state); },
+      getAudit: () => audit,
+      rotationEngine,
+      getAllowedWorkspaceRoots: () => [dir],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: true, // source Antigravity is quota-latched!
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      getProviderPolicy: (provider) =>
+        provider === 'antigravity'
+          ? {
+              shouldStop: true,
+              activeStopReasons: [{ kind: 'quota', code: 'quota_exhausted' }],
+              quotaLatched: true,
+              scheduleStopped: false,
+            }
+          : {
+              shouldStop: false,
+              activeStopReasons: [],
+              quotaLatched: false,
+              scheduleStopped: false,
+            },
+      getUsageWithFreshness: () => usage,
+      getLatestUsageSnapshots: () => usage.map((u) => u.snapshot),
+      getAvailableModels: () => MODELS_CATALOG,
+      notifyOperator: async (title, body) => {
+        notifications.push({ title, body });
+      },
+      verifyRotationCheckpoint: async () => ({
+        ok: true,
+        handoffPath: handoff.absPath,
+        handoffHash: handoff.sha256,
+        uncommittedStateVerified: true,
+        hasUncommittedConflicts: false,
+        reason: 'verified',
+      }),
+      // allowUnblockedBootstrapVerification intentionally OMITTED (production default!)
+      listWorkersStrict: async () => ({ ok: true, items: [] }),
+      listSessionsStrict: async () => ({
+        ok: true,
+        items: [{ orcaSessionId: 'sess_agy_1', state: agyWorking ? 'working' : 'done' }],
+      }),
+      listRunTasksStrict: async () => ({ ok: true, items: [] }),
+      listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      createRun: async () => ({ ok: true, runId: 'run_codex_2' }),
+      launchFreshAgent: async (params) => ({
+        ok: true,
+        sessionId: 'sess_codex_2',
+        kind: 'launched',
+        worktreeId: params.worktreeId,
+        agent: 'codex',
+      }),
+      showAgentSession: async (sessionId) => ({
+        ok: true,
+        session: {
+          orcaSessionId: sessionId,
+          agent: 'codex',
+          state: 'idle',
+          worktreeId: wt,
+          repo: 'repo',
+          workspace: 'main',
+          title: null,
+          model: null,
+          effort: null,
+          provider: 'codex',
+          accountFingerprint: 'default',
+        },
+      }),
+      sendAgentMessage: async (sessionId, text) => {
+        sentMessages.push({ sessionId, text });
+        if (sessionId === 'sess_agy_1' && text === COORDINATOR_RETIREMENT_PROMPT) {
+          agyWorking = false;
+        }
+        return { ok: true, requestId: 'req_1' };
+      },
+      waitAgentTurn: async () => ({ ok: true, status: 'completed', outcome: 'done' }),
+      buildDashboard: () => makeTestDashboard(runtime.buildSummary()),
+      nowFn: () => now,
+    });
+
+    // Tick 1: source quota-latched -> cross-provider switch starts -> sends cooperative stop to old AGY
+    await runtime.reconcileRotations(now);
+    assert.equal(
+      sentMessages.some((m) => m.sessionId === 'sess_agy_1' && m.text === COORDINATOR_RETIREMENT_PROMPT),
+      true,
+    );
+
+    // Tick 2: old AGY is now done -> launches Codex -> production default blocks bootstrap verification ->
+    // rollback does NOT send COORDINATOR_ROLLBACK_CONTINUE_PROMPT because old AGY is quota-latched!
+    await runtime.reconcileRotations(now + 1000);
+
+    assert.equal(
+      sentMessages.some((m) => m.text.includes('UG-VERIFY-')),
+      false,
+      'must NOT send any bootstrap prompt in production default mode',
+    );
+    assert.equal(
+      sentMessages.some((m) => m.text === COORDINATOR_ROLLBACK_CONTINUE_PROMPT),
+      false,
+      'must NOT send rollback continue prompt to quota-latched old coordinator',
+    );
+    assert.ok(
+      audit.list().some((e) => e.reasonCodes.includes('bootstrap_preblock_unavailable')),
+      'must audit bootstrap_preblock_unavailable',
+    );
+    assert.ok(
+      audit.list().some((e) => e.reasonCodes.includes('rollback_continue_held_unsafe')),
+      'must audit rollback_continue_held_unsafe',
+    );
+    assert.ok(
+      notifications.length >= 1 && notifications[0]!.title.includes('安全保留'),
+      'must notify operator when rollback continue is held unsafe',
+    );
+    const history = rotationEngine.listSwitchHistory();
+    assert.ok(history.some((h) => h.outcome === 'held' && h.reason.includes('rollback_continue_held_unsafe')));
+  });
+
+  it('skips ineligible switch candidates (insufficient headroom, stale usage, schedule stop, unapproved PAYG) and selects next eligible candidate or holds', async () => {
+    const dir = realpathSync(createTempDir('ug-sw-skip-'));
+    const wt = `repo::${dir}`;
+    const now = Date.now();
+    const { backend } = createMemoryStorage();
+    const store = new PersistentGuardStore(backend);
+    const audit = new AuditLogger();
+    const rotationEngine = new GenerationRotationEngine();
+    rotationEngine.registerCoordinatorBinding({
+      projectId: dir,
+      worktreeId: wt,
+      runId: 'run_agy_1',
+      coordinatorSessionId: 'sess_agy_1',
+      coordinatorHandle: null,
+      harness: 'antigravity',
+      provider: 'antigravity',
+      accountFingerprint: 'default',
+      model: 'gemini-4-neon',
+      effort: 'high',
+      effortSupport: 'supported',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: now,
+    });
+
+    const multiRule = makeRule({
+      candidates: [
+        // 1. PAYG unapproved -> skipped
+        {
+          harness: 'claude',
+          provider: 'anthropic',
+          accountFingerprint: 'default',
+          model: 'glm-5.3-flash',
+          effort: null,
+          minAvailableHeadroomPercent: 10,
+          allowPayAsYouGo: false,
+        },
+        // 2. Schedule-stopped -> skipped
+        {
+          harness: 'claude',
+          provider: 'zai-glm',
+          accountFingerprint: 'default',
+          model: 'glm-5.3-flash',
+          effort: null,
+          minAvailableHeadroomPercent: 10,
+          allowPayAsYouGo: false,
+        },
+        // 3. Insufficient headroom (90% used, needs 20% headroom) -> skipped
+        {
+          harness: 'codex',
+          provider: 'codex',
+          accountFingerprint: 'low-acct',
+          model: 'gpt-6.2-sol',
+          effort: 'medium',
+          minAvailableHeadroomPercent: 20,
+          allowPayAsYouGo: false,
+        },
+        // 4. Stale usage -> skipped
+        {
+          harness: 'codex',
+          provider: 'codex',
+          accountFingerprint: 'stale-acct',
+          model: 'gpt-6.2-sol',
+          effort: 'medium',
+          minAvailableHeadroomPercent: 10,
+          allowPayAsYouGo: false,
+        },
+        // 5. Eligible!
+        {
+          harness: 'codex',
+          provider: 'codex',
+          accountFingerprint: 'healthy-acct',
+          model: 'gpt-6.2-luna',
+          effort: 'low',
+          minAvailableHeadroomPercent: 20,
+          allowPayAsYouGo: false,
+        },
+      ],
+    });
+
+    let state: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            [dir]: { mode: 'active', approvedMigration: false, allowAutoRotation: true },
+          },
+          switchRules: [multiRule],
+        },
+      },
+      coordinatorGenerations: rotationEngine.exportState().coordinatorGenerations,
+    };
+
+    const usage: UsageWithFreshness[] = [
+      mkFreshUsage('antigravity', 'default', 'antigravity:default:gemini-5h', 85, now),
+      mkFreshUsage('zai-glm', 'default', 'zai-glm:default:session', 10, now),
+      mkFreshUsage('codex', 'low-acct', 'codex:low:session', 90, now),
+      {
+        ...mkFreshUsage('codex', 'stale-acct', 'codex:stale:session', 10, now - 600_000),
+        freshness: {
+          state: 'stale',
+          dataAgeMs: 600_000,
+          allowAutoResume: false,
+          triggerStaleSafetyStop: true,
+          reason: 'stale',
+        },
+      },
+      mkFreshUsage('codex', 'healthy-acct', 'codex:healthy:session', 25, now),
+    ];
+
+    const runtime = createContextGuardRuntime({
+      getState: () => state,
+      setState: (next) => { state = next; },
+      persistState: async () => { await store.save(state); },
+      getAudit: () => audit,
+      rotationEngine,
+      getAllowedWorkspaceRoots: () => [dir],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      getProviderPolicy: (provider) =>
+        provider === 'zai-glm'
+          ? {
+              shouldStop: true,
+              activeStopReasons: [{ kind: 'schedule', code: 'peak_hours' }],
+              quotaLatched: false,
+              scheduleStopped: true,
+            }
+          : {
+              shouldStop: false,
+              activeStopReasons: [],
+              quotaLatched: false,
+              scheduleStopped: false,
+            },
+      getUsageWithFreshness: () => usage,
+      getAvailableModels: () => MODELS_CATALOG,
+      listWorkersStrict: async () => ({ ok: true, items: [] }),
+      listSessionsStrict: async () => ({
+        ok: true,
+        items: [{ orcaSessionId: 'sess_agy_1', state: 'done' }],
+      }),
+      listRunTasksStrict: async () => ({ ok: true, items: [] }),
+      listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      buildDashboard: () => makeTestDashboard(runtime.buildSummary()),
+      nowFn: () => now,
+    });
+
+    await runtime.reconcileRotations(now);
+    const createdRot = rotationEngine.listRotations()[0];
+    assert.ok(createdRot, 'must create rotation for the 5th eligible candidate');
+    assert.equal(createdRot.requestedTarget?.harness, 'codex');
+    assert.equal(createdRot.requestedTarget?.accountFingerprint, 'healthy-acct');
+    assert.equal(createdRot.requestedTarget?.model, 'gpt-6.2-luna');
+    assert.equal(createdRot.requestedTarget?.effort, 'low');
+
+    // Now test hold when NO candidate is eligible
+    const dir2 = realpathSync(createTempDir('ug-sw-hold-'));
+    const engine2 = new GenerationRotationEngine();
+    engine2.registerCoordinatorBinding({
+      projectId: dir2,
+      worktreeId: `repo::${dir2}`,
+      runId: 'run_hold_1',
+      coordinatorSessionId: 'sess_hold_1',
+      coordinatorHandle: null,
+      harness: 'antigravity',
+      provider: 'antigravity',
+      accountFingerprint: 'default',
+      model: 'gemini-4-neon',
+      effort: 'high',
+      effortSupport: 'supported',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: now,
+    });
+    const audit2 = new AuditLogger();
+    let state2: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            [dir2]: { mode: 'active', approvedMigration: false, allowAutoRotation: true },
+          },
+          switchRules: [
+            makeRule({
+              id: 'rule_none_eligible',
+              candidates: [multiRule.candidates[0]!], // only unapproved PAYG
+            }),
+          ],
+        },
+      },
+    };
+    const runtime2 = createContextGuardRuntime({
+      getState: () => state2,
+      setState: (next) => { state2 = next; },
+      persistState: async () => {},
+      getAudit: () => audit2,
+      rotationEngine: engine2,
+      getAllowedWorkspaceRoots: () => [dir2],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      getUsageWithFreshness: () => usage,
+      getAvailableModels: () => MODELS_CATALOG,
+      listWorkersStrict: async () => ({ ok: true, items: [] }),
+      listSessionsStrict: async () => ({
+        ok: true,
+        items: [{ orcaSessionId: 'sess_hold_1', state: 'done' }],
+      }),
+      listRunTasksStrict: async () => ({ ok: true, items: [] }),
+      listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      buildDashboard: () => makeTestDashboard(runtime2.buildSummary()),
+      nowFn: () => now,
+    });
+    await runtime2.reconcileRotations(now);
+    assert.equal(engine2.listRotations().length, 0, 'must NOT launch when no candidate is eligible');
+    assert.ok(audit2.list().some((e) => e.reasonCodes.includes('no_eligible_switch_candidate')));
+  });
+
+  it('handleSaveSwitchRule, handleDeleteSwitchRule, handleRequestSwitch validate inputs, persist across v2 reload, and reject invalid/PAYG targets', async () => {
+    const dir = realpathSync(createTempDir('ug-sw-rpc-'));
+    const now = Date.now();
+    const { backend } = createMemoryStorage();
+    const store = new PersistentGuardStore(backend);
+    const audit = new AuditLogger();
+    const rotationEngine = new GenerationRotationEngine();
+    rotationEngine.registerCoordinatorBinding({
+      projectId: dir,
+      worktreeId: `repo::${dir}`,
+      runId: 'run_rpc_1',
+      coordinatorSessionId: 'sess_rpc_1',
+      coordinatorHandle: null,
+      harness: 'antigravity',
+      provider: 'antigravity',
+      accountFingerprint: 'default',
+      model: 'gemini-4-neon',
+      effort: 'high',
+      effortSupport: 'supported',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: now,
+    });
+    let state: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            [dir]: { mode: 'active', approvedMigration: false, allowAutoRotation: true },
+          },
+        },
+      },
+      coordinatorGenerations: rotationEngine.exportState().coordinatorGenerations,
+    };
+    const usage: UsageWithFreshness[] = [
+      mkFreshUsage('antigravity', 'default', 'antigravity:default:gemini-5h', 50, now),
+      mkFreshUsage('codex', 'default', 'codex:default:session', 10, now),
+    ];
+
+    const runtime = createContextGuardRuntime({
+      getState: () => state,
+      setState: (next) => { state = next; },
+      persistState: async () => { await store.save(state); },
+      getAudit: () => audit,
+      rotationEngine,
+      getAllowedWorkspaceRoots: () => [dir],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      getProviderPolicy: () => ({
+        shouldStop: false,
+        activeStopReasons: [],
+        quotaLatched: false,
+        scheduleStopped: false,
+      }),
+      getUsageWithFreshness: () => usage,
+      getAvailableModels: () => MODELS_CATALOG,
+      buildDashboard: () => makeTestDashboard(runtime.buildSummary()),
+      nowFn: () => now,
+    });
+
+    // Reject unapproved PAYG rule
+    const badPayg = await runtime.handleSaveSwitchRule(
+      makeRule({
+        id: 'rule_bad_payg',
+        candidates: [
+          {
+            harness: 'claude',
+            provider: 'anthropic',
+            accountFingerprint: 'default',
+            model: 'glm-5.3-flash',
+            effort: null,
+            minAvailableHeadroomPercent: 10,
+            allowPayAsYouGo: false,
+          },
+        ],
+      }),
+    );
+    assert.equal(badPayg.ok, false);
+    assert.equal(badPayg.reason, 'pay_as_you_go_blocked');
+
+    // Save valid global rule & project rule
+    const savedGlobal = await runtime.handleSaveSwitchRule(makeRule({ id: 'rule_g1' }));
+    assert.equal(savedGlobal.ok, true);
+    const savedProj = await runtime.handleSaveSwitchRule(
+      makeRule({ id: 'rule_p1', scope: 'project', projectKey: dir }),
+    );
+    assert.equal(savedProj.ok, true);
+
+    // handleSetConfig must preserve saved switchRules
+    await runtime.handleSetConfig({ projectId: dir, mode: 'active', allowAutoRotation: true });
+
+    // Reload from store v2 and verify persistence
+    const reloaded = await store.load();
+    assert.equal(reloaded.schemaVersion, 2);
+    assert.equal(reloaded.config.contextGuard?.switchRules?.some((r) => r.id === 'rule_g1'), true);
+    assert.equal(
+      reloaded.config.contextGuard?.projectOverrides[dir]?.switchRules?.some((r) => r.id === 'rule_p1'),
+      true,
+    );
+
+    // Delete project rule
+    const delProj = await runtime.handleDeleteSwitchRule({
+      ruleId: 'rule_p1',
+      scope: 'project',
+      projectKey: dir,
+    });
+    assert.equal(delProj.ok, true);
+    const reloaded2 = await store.load();
+    assert.equal(
+      reloaded2.config.contextGuard?.projectOverrides[dir]?.switchRules?.length ?? 0,
+      0,
+    );
+
+    // Reject manual PAYG switch
+    const badManual = await runtime.handleRequestSwitch({
+      projectId: dir,
+      runId: 'run_rpc_1',
+      target: {
+        harness: 'claude',
+        provider: 'anthropic',
+        accountFingerprint: 'default',
+        model: 'glm-5.3-flash',
+        effort: null,
+        minAvailableHeadroomPercent: 0,
+        allowPayAsYouGo: false,
+      },
+    });
+    assert.equal(badManual.ok, false);
+    assert.equal(badManual.reason, 'pay_as_you_go_blocked');
+
+    // Valid manual switch creates rotation with triggerKind=manual
+    const goodManual = await runtime.handleRequestSwitch({
+      projectId: dir,
+      runId: 'run_rpc_1',
+      target: {
+        harness: 'codex',
+        provider: 'codex',
+        accountFingerprint: 'default',
+        model: 'gpt-6.2-sol',
+        effort: 'medium',
+        minAvailableHeadroomPercent: 10,
+        allowPayAsYouGo: false,
+      },
+    });
+    assert.equal(goodManual.ok, true);
+    assert.equal(goodManual.rotation?.switchTriggerKind, 'manual');
+    assert.equal(goodManual.rotation?.requestedTarget?.model, 'gpt-6.2-sol');
+  });
+
+  it('compactDashboardForPanel trims switchHistory when payload exceeds 200 KiB', () => {
+    const bigReason = 'r'.repeat(4_000);
+    const switchHistory = Array.from({ length: 60 }, (_, i) => ({
+      at: 1_800_000_000_000 + i * 1_000,
+      projectId: '/repo/proj',
+      fromRunId: `run_old_${i}`,
+      toRunId: `run_new_${i}`,
+      triggerKind: 'usage_threshold' as const,
+      ruleId: 'rule_1',
+      fromTarget: {
+        harness: 'antigravity',
+        provider: 'antigravity',
+        model: 'gemini-4-neon',
+        effort: 'high',
+        accountFingerprint: 'default',
+      },
+      toTarget: {
+        harness: 'codex',
+        provider: 'codex',
+        model: 'gpt-6.2-sol',
+        effort: 'medium',
+        accountFingerprint: 'default',
+      },
+      outcome: 'held' as const,
+      reason: bigReason,
+    }));
+
+    const oversized: DashboardSnapshot = {
+      ...makeTestDashboard({
+        config: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {},
+          switchRules: [makeRule()],
+        },
+        coordinatorBindings: [],
+        observations: [],
+        rotations: [],
+        migrations: [],
+        efficacy: {
+          zeroChangeSkips: 0,
+          archivedTasksCount: 0,
+          estimatedMigrationSavingsTokens: 0,
+          monitoringAiCalls: 0,
+        },
+        switchRules: [makeRule()],
+        switchOrigins: [],
+        switchHistory,
+        upstreamCapabilities: [],
+      }),
+    };
+
+    const rawBytes = Buffer.byteLength(JSON.stringify(oversized), 'utf8');
+    assert.ok(rawBytes > 200 * 1024, `expected raw > 200 KiB, got ${rawBytes}`);
+    const compacted = compactDashboardForPanel(oversized);
+    const compactedBytes = Buffer.byteLength(JSON.stringify(compacted), 'utf8');
+    assert.ok(
+      compactedBytes <= PANEL_DASHBOARD_SOFT_MAX_BYTES,
+      `expected compacted <= ${PANEL_DASHBOARD_SOFT_MAX_BYTES}, got ${compactedBytes}`,
+    );
+    assert.ok(
+      (compacted.contextGuard?.switchHistory?.length ?? 0) <= 10,
+      'must trim switchHistory in Stage 3 compaction',
+    );
+  });
+
+  it('[P1-2] resolveObservedLaunchIdentity refuses ambiguous multi-account usage fallback and mismatched explicit accounts', () => {
+    const baseSnap = (accountFingerprint: string, provider = 'codex') => ({
+      provider,
+      accountFingerprint,
+      status: 'ok' as const,
+      readAt: 1_800_000_000_000,
+      sourceUpdatedAt: 1_800_000_000_000,
+      serverTimestampAvailable: true,
+      source: 'cli' as const,
+      windows: [
+        {
+          quotaKey: `${provider}:${accountFingerprint}:session`,
+          windowKind: 'session' as const,
+          windowMinutes: 300,
+          usedPercent: 10,
+          resetsAt: 1_800_003_600_000,
+          estimatedOnly: false,
+        },
+      ],
+    });
+
+    // 2+ distinct accounts for same provider -> MUST return null (never guess account A).
+    const multi = resolveObservedLaunchIdentity({
+      observedHarness: 'codex',
+      observedModel: 'gpt-6.2-sol',
+      observedProvider: 'codex',
+      observedAccountFingerprint: null,
+      newSessionId: 'sess_new',
+      newHandle: null,
+      observedIdentities: {},
+      latestUsage: [baseSnap('acct_a'), baseSnap('acct_b')],
+      expectedAccountFingerprint: 'acct_a',
+      claudeRoutedToZai: false,
+    });
+    assert.equal(multi.accountFingerprint, null);
+
+    // Explicit non-default expected account mismatched with sole snapshot -> MUST return null.
+    const mismatch = resolveObservedLaunchIdentity({
+      observedHarness: 'codex',
+      observedModel: 'gpt-6.2-sol',
+      observedProvider: 'codex',
+      observedAccountFingerprint: null,
+      newSessionId: 'sess_new',
+      newHandle: null,
+      observedIdentities: {},
+      latestUsage: [baseSnap('acct_b')],
+      expectedAccountFingerprint: 'acct_a',
+      claudeRoutedToZai: false,
+    });
+    assert.equal(mismatch.accountFingerprint, null);
+
+    // Stale sole snapshot for explicit non-default account -> MUST return null.
+    const staleRes = resolveObservedLaunchIdentity({
+      observedHarness: 'codex',
+      observedModel: 'gpt-6.2-sol',
+      observedProvider: 'codex',
+      observedAccountFingerprint: null,
+      newSessionId: 'sess_new',
+      newHandle: null,
+      observedIdentities: {},
+      latestUsage: [baseSnap('acct_a')],
+      latestUsageWithFreshness: [
+        {
+          snapshot: baseSnap('acct_a'),
+          freshness: {
+            state: 'stale',
+            dataAgeMs: 900_000,
+            allowAutoResume: false,
+            triggerStaleSafetyStop: true,
+            reason: 'stale',
+          },
+        },
+      ],
+      expectedAccountFingerprint: 'acct_a',
+      claudeRoutedToZai: false,
+    });
+    assert.equal(staleRes.accountFingerprint, null);
+
+    // Direct observation wins even with multiple usage snapshots.
+    const direct = resolveObservedLaunchIdentity({
+      observedHarness: 'codex',
+      observedModel: 'gpt-6.2-sol',
+      observedProvider: 'codex',
+      observedAccountFingerprint: 'acct_b',
+      newSessionId: 'sess_new',
+      newHandle: null,
+      observedIdentities: {},
+      latestUsage: [baseSnap('acct_a'), baseSnap('acct_b')],
+      expectedAccountFingerprint: 'acct_b',
+      claudeRoutedToZai: false,
+    });
+    assert.equal(direct.accountFingerprint, 'acct_b');
+  });
+
+  it('[P1-4] handleRequestRotation strips internal switch fields and handleRequestSwitch ignores client-supplied effortSupport', async () => {
+    const dir = realpathSync(createTempDir('ug-p14-'));
+    const wt = `repo::${dir}`;
+    const now = 1_800_000_000_000;
+    const { backend } = createMemoryStorage();
+    const store = new PersistentGuardStore(backend);
+    const audit = new AuditLogger();
+    const rotationEngine = new GenerationRotationEngine();
+    rotationEngine.registerCoordinatorBinding({
+      projectId: dir,
+      worktreeId: wt,
+      runId: 'run_1',
+      coordinatorSessionId: 'sess_1',
+      coordinatorHandle: null,
+      harness: 'antigravity',
+      provider: 'antigravity',
+      accountFingerprint: 'default',
+      model: 'gemini-4-neon',
+      effort: 'high',
+      effortSupport: 'supported',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: now,
+    });
+    let state: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            [dir]: { mode: 'active', approvedMigration: false, allowAutoRotation: true },
+          },
+        },
+      },
+      coordinatorGenerations: rotationEngine.exportState().coordinatorGenerations,
+    };
+    const runtime = createContextGuardRuntime({
+      getState: () => state,
+      setState: (next) => { state = next; },
+      persistState: async () => { await store.save(state); },
+      getAudit: () => audit,
+      rotationEngine,
+      getAllowedWorkspaceRoots: () => [dir],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      getUsageWithFreshness: () => [
+        mkFreshUsage('antigravity', 'default', 'antigravity:default:gemini-5h', 50, now),
+        mkFreshUsage('codex', 'default', 'codex:default:session', 10, now),
+      ],
+      getAvailableModels: () => MODELS_CATALOG,
+      listWorkersStrict: async () => ({ ok: true, items: [] }),
+      listSessionsStrict: async () => ({ ok: true, items: [{ orcaSessionId: 'sess_1', state: 'working' }] }),
+      listRunTasksStrict: async () => ({ ok: true, items: [] }),
+      listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      buildDashboard: () => makeTestDashboard(runtime.buildSummary()),
+      nowFn: () => now,
+    });
+
+    // Legacy RPC MUST drop requestedTarget, switchTriggerKind, switchRuleId.
+    const legacy = await runtime.handleRequestRotation({
+      projectId: dir,
+      runId: 'run_1',
+      requestedTarget: {
+        harness: 'codex',
+        provider: 'codex',
+        accountFingerprint: 'default',
+        model: 'gpt-6.2-sol',
+        effort: 'medium',
+        effortSupport: 'supported',
+      },
+      switchTriggerKind: 'manual',
+      switchRuleId: 'forged_rule',
+    } as unknown);
+    assert.equal(legacy.rotation?.requestedTarget ?? null, null);
+    assert.equal(legacy.rotation?.switchTriggerKind, undefined);
+    assert.equal(legacy.rotation?.switchRuleId ?? null, null);
+
+    // Client-supplied effortSupport: 'unsupported_fixed' on effort-capable model MUST be ignored & rejected.
+    const forgedSwitch = await runtime.handleRequestSwitch({
+      projectId: dir,
+      runId: 'run_1',
+      target: {
+        harness: 'codex',
+        provider: 'codex',
+        accountFingerprint: 'default',
+        model: 'gpt-6.2-sol',
+        effort: null,
+        effortSupport: 'unsupported_fixed',
+        minAvailableHeadroomPercent: 10,
+        allowPayAsYouGo: false,
+      },
+    });
+    assert.equal(forgedSwitch.ok, false);
+    assert.equal(forgedSwitch.reason, 'missing_effort_or_unverified');
+  });
+
+  it('[P1-5] rollback holds old binding fenced when old provider is stopped and refuses handle-only inactivity', async () => {
+    const dir = realpathSync(createTempDir('ug-p15-'));
+    const wt = `repo::${dir}`;
+    const now = 1_800_000_000_000;
+    const { backend } = createMemoryStorage();
+    const store = new PersistentGuardStore(backend);
+    const audit = new AuditLogger();
+    const rotationEngine = new GenerationRotationEngine();
+    const notifications: Array<{ title: string; body: string }> = [];
+    let agyWorking = true;
+
+    rotationEngine.registerCoordinatorBinding({
+      projectId: dir,
+      worktreeId: wt,
+      runId: 'run_old_1',
+      coordinatorSessionId: 'sess_old_1',
+      coordinatorHandle: null,
+      harness: 'antigravity',
+      provider: 'antigravity',
+      accountFingerprint: 'default',
+      model: 'gemini-4-neon',
+      effort: 'high',
+      effortSupport: 'supported',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: now,
+    });
+    let state: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            [dir]: { mode: 'active', approvedMigration: false, allowAutoRotation: true },
+          },
+          switchRules: [
+            makeRule({
+              triggerKind: 'quota_exhausted',
+              thresholdPercent: null,
+              candidates: [
+                {
+                  harness: 'codex',
+                  provider: 'codex',
+                  accountFingerprint: 'default',
+                  model: 'gpt-6.2-sol',
+                  effort: 'medium',
+                  minAvailableHeadroomPercent: 10,
+                  allowPayAsYouGo: false,
+                },
+              ],
+            }),
+          ],
+        },
+      },
+      coordinatorGenerations: rotationEngine.exportState().coordinatorGenerations,
+    };
+
+    const handoffPath = join(dir, 'handoff.md');
+    writeFileSync(handoffPath, '# Handoff\nstate ok\n', 'utf8');
+
+    const runtime = createContextGuardRuntime({
+      getState: () => state,
+      setState: (next) => { state = next; },
+      persistState: async () => { await store.save(state); },
+      getAudit: () => audit,
+      rotationEngine,
+      getAllowedWorkspaceRoots: () => [dir],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: true,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      getProviderPolicy: (provider) =>
+        provider === 'antigravity'
+          ? { shouldStop: true, activeStopReasons: [{ kind: 'quota', code: '5h' }], quotaLatched: true, scheduleStopped: false }
+          : { shouldStop: false, activeStopReasons: [], quotaLatched: false, scheduleStopped: false },
+      getUsageWithFreshness: () => [
+        mkFreshUsage('antigravity', 'default', 'antigravity:default:gemini-5h', 95, now),
+        mkFreshUsage('codex', 'default', 'codex:default:session', 10, now),
+      ],
+      getAvailableModels: () => MODELS_CATALOG,
+      notifyOperator: async (title, body) => { notifications.push({ title, body }); },
+      verifyRotationCheckpoint: async () => ({
+        ok: true,
+        handoffPath,
+        handoffHash: sha256Hex('# Handoff\nstate ok\n'),
+        uncommittedStateVerified: true,
+        hasUncommittedConflicts: false,
+        reason: 'verified',
+      }),
+      listWorkersStrict: async () => ({ ok: true, items: [] }),
+      listSessionsStrict: async () => ({
+        ok: true,
+        items: [{ orcaSessionId: 'sess_old_1', state: agyWorking ? 'working' : 'done' }],
+      }),
+      listRunTasksStrict: async () => ({ ok: true, items: [] }),
+      listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      createRun: async () => ({ ok: true, runId: 'run_codex_2' }),
+      launchFreshAgent: async () => ({
+        ok: true,
+        sessionId: 'sess_codex_2',
+        kind: 'launched',
+        worktreeId: wt,
+        agent: 'codex',
+      }),
+      showAgentSession: async (sessionId) => ({
+        ok: true,
+        session: {
+          orcaSessionId: sessionId,
+          agent: 'codex',
+          state: 'idle',
+          worktreeId: wt,
+          repo: 'repo',
+          workspace: 'main',
+          title: null,
+          model: null,
+          effort: null,
+          provider: 'codex',
+          accountFingerprint: 'default',
+        },
+      }),
+      sendAgentMessage: async (sessionId, text) => {
+        if (sessionId === 'sess_old_1' && text === COORDINATOR_RETIREMENT_PROMPT) {
+          agyWorking = false;
+        }
+        return { ok: true, requestId: 'req_1' };
+      },
+      waitAgentTurn: async () => ({ ok: true, status: 'completed', outcome: 'done' }),
+      buildDashboard: () => makeTestDashboard(runtime.buildSummary()),
+      nowFn: () => now,
+    });
+
+    await runtime.reconcileRotations(now);
+    await runtime.reconcileRotations(now + 1000);
+
+    const rot = rotationEngine.listRotations()[0]!;
+    assert.equal(rot.phase, 'blocked');
+    assert.equal(rot.holdBothGenerations, true);
+    assert.equal(rot.oldGenerationFenced, true);
+    assert.equal(
+      rotationEngine.getCoordinatorBinding(dir, 'run_old_1')?.status,
+      'fenced',
+      'old binding MUST stay fenced when old provider is stopped',
+    );
+    assert.ok(notifications.length >= 1);
+    assert.ok(rotationEngine.listSwitchHistory().some((h) => h.outcome === 'held'));
+
+    // Also verify handle-only launch (sessionId: null) is NOT treated as confirmed inactive.
+    const dir2 = realpathSync(createTempDir('ug-p15-handle-'));
+    const wt2 = `repo::${dir2}`;
+    const eng2 = new GenerationRotationEngine();
+    eng2.registerCoordinatorBinding({
+      projectId: dir2,
+      worktreeId: wt2,
+      runId: 'run_h_old',
+      coordinatorSessionId: 'sess_h_old',
+      coordinatorHandle: null,
+      harness: 'antigravity',
+      provider: 'antigravity',
+      accountFingerprint: 'default',
+      model: 'gemini-4-neon',
+      effort: 'high',
+      effortSupport: 'supported',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: now,
+    });
+    let state2: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            [dir2]: { mode: 'active', approvedMigration: false, allowAutoRotation: true },
+          },
+        },
+      },
+      coordinatorGenerations: eng2.exportState().coordinatorGenerations,
+    };
+    const audit2 = new AuditLogger();
+    const notes2: string[] = [];
+    let launchCalls2 = 0;
+    const handoffPath2 = join(dir2, 'handoff.md');
+    writeFileSync(handoffPath2, '# Handoff\nstate ok\n', 'utf8');
+    const rt2 = createContextGuardRuntime({
+      getState: () => state2,
+      setState: (next) => { state2 = next; },
+      persistState: async () => {},
+      getAudit: () => audit2,
+      rotationEngine: eng2,
+      getAllowedWorkspaceRoots: () => [dir2],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      getUsageWithFreshness: () => [
+        mkFreshUsage('antigravity', 'default', 'antigravity:default:gemini-5h', 50, now),
+        mkFreshUsage('codex', 'default', 'codex:default:session', 10, now),
+      ],
+      getAvailableModels: () => MODELS_CATALOG,
+      notifyOperator: async (title) => { notes2.push(title); },
+      verifyRotationCheckpoint: async () => ({
+        ok: true,
+        handoffPath: handoffPath2,
+        handoffHash: sha256Hex('# Handoff\nstate ok\n'),
+        uncommittedStateVerified: true,
+        hasUncommittedConflicts: false,
+        reason: 'verified',
+      }),
+      listWorkersStrict: async () => ({ ok: true, items: [] }),
+      listSessionsStrict: async () => ({ ok: true, items: [{ orcaSessionId: 'sess_h_old', state: 'done' }] }),
+      listRunTasksStrict: async () => ({ ok: true, items: [] }),
+      listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      createRun: async () => ({ ok: true, runId: 'run_h_new' }),
+      launchFreshAgent: async () => {
+        launchCalls2 += 1;
+        return {
+          ok: true,
+          sessionId: null,
+          handle: 'term_handle_only',
+          kind: 'launched',
+          worktreeId: wt2,
+          agent: 'codex',
+        };
+      },
+      sendAgentMessage: async () => ({ ok: true, requestId: 'req_h' }),
+      waitAgentTurn: async () => ({ ok: true, status: 'completed', outcome: 'done' }),
+      buildDashboard: () => makeTestDashboard(rt2.buildSummary()),
+      nowFn: () => now,
+    });
+    const sw2 = await rt2.handleRequestSwitch({
+      projectId: dir2,
+      runId: 'run_h_old',
+      target: {
+        harness: 'codex',
+        provider: 'codex',
+        accountFingerprint: 'default',
+        model: 'gpt-6.2-sol',
+        effort: 'medium',
+        minAvailableHeadroomPercent: 10,
+        allowPayAsYouGo: false,
+      },
+    });
+    assert.equal(launchCalls2, 1, 'must reach launch step to test handle-only rollback guard');
+    assert.equal(sw2.ok, false);
+    assert.equal(eng2.listRotations()[0]?.phase, 'blocked');
+    assert.equal(eng2.listRotations()[0]?.holdBothGenerations, true);
+    assert.ok(eng2.listSwitchHistory().some((h) => h.outcome === 'held'));
+  });
+
+  it('[P2-2] post-drain pre-launch recheck enforces pinned minAvailableHeadroomPercent', async () => {
+    const dir = realpathSync(createTempDir('ug-p22-'));
+    const wt = `repo::${dir}`;
+    const now = 1_800_000_000_000;
+    const audit = new AuditLogger();
+    const rotationEngine = new GenerationRotationEngine();
+    let codexUsedPercent = 20; // 80% headroom initially
+    let launchCalls = 0;
+
+    rotationEngine.registerCoordinatorBinding({
+      projectId: dir,
+      worktreeId: wt,
+      runId: 'run_1',
+      coordinatorSessionId: 'sess_1',
+      coordinatorHandle: null,
+      harness: 'antigravity',
+      provider: 'antigravity',
+      accountFingerprint: 'default',
+      model: 'gemini-4-neon',
+      effort: 'high',
+      effortSupport: 'supported',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: now,
+    });
+    let state: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            [dir]: { mode: 'active', approvedMigration: false, allowAutoRotation: true },
+          },
+        },
+      },
+      coordinatorGenerations: rotationEngine.exportState().coordinatorGenerations,
+    };
+    const runtime = createContextGuardRuntime({
+      getState: () => state,
+      setState: (next) => { state = next; },
+      persistState: async () => {},
+      getAudit: () => audit,
+      rotationEngine,
+      getAllowedWorkspaceRoots: () => [dir],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      getUsageWithFreshness: () => [
+        mkFreshUsage('antigravity', 'default', 'antigravity:default:gemini-5h', 85, now),
+        mkFreshUsage('codex', 'default', 'codex:default:session', codexUsedPercent, now),
+      ],
+      getAvailableModels: () => MODELS_CATALOG,
+      listWorkersStrict: async () => ({
+        ok: true,
+        items:
+          codexUsedPercent < 90
+            ? [
+                {
+                  dispatchId: 'd1',
+                  runId: 'run_1',
+                  taskId: 't1',
+                  worktreeId: wt,
+                  agent: 'codex',
+                  model: 'gpt-6.2-sol',
+                  hostKind: 'chat',
+                  outcome: null,
+                  activity: 'working',
+                  liveness: 'live',
+                  completedAt: null,
+                  title: 'Working task',
+                  role: 'worker',
+                  owned: true,
+                },
+              ]
+            : [],
+      }),
+      listSessionsStrict: async () => ({ ok: true, items: [{ orcaSessionId: 'sess_1', state: 'done' }] }),
+      listRunTasksStrict: async () => ({ ok: true, items: [] }),
+      listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      launchFreshAgent: async () => {
+        launchCalls += 1;
+        return { ok: true, sessionId: 'sess_2', kind: 'launched', worktreeId: wt, agent: 'codex' };
+      },
+      buildDashboard: () => makeTestDashboard(runtime.buildSummary()),
+      nowFn: () => now,
+    });
+
+    const started = await runtime.handleRequestSwitch({
+      projectId: dir,
+      runId: 'run_1',
+      target: {
+        harness: 'codex',
+        provider: 'codex',
+        accountFingerprint: 'default',
+        model: 'gpt-6.2-sol',
+        effort: 'medium',
+        minAvailableHeadroomPercent: 30,
+        allowPayAsYouGo: false,
+      },
+    });
+    assert.equal(started.rotation?.requestedTarget?.minAvailableHeadroomPercent, 30);
+    assert.equal(started.rotation?.requestedTarget?.allowPayAsYouGo, false);
+
+    // During drain, codex headroom drops from 80% -> 5% (used=95%).
+    codexUsedPercent = 95;
+    await runtime.reconcileRotations(now + 1000);
+    assert.equal(launchCalls, 0, 'must NOT launch when headroom dropped below pinned 30% during drain');
+    assert.equal(rotationEngine.listRotations()[0]?.phase, 'blocked');
+    assert.equal(rotationEngine.listRotations()[0]?.blockReason, 'target_provider_unavailable');
+  });
+
+  it('[P2-3] handleSaveSwitchRule enforces max 20 global/project rules and compactDashboardForPanel guarantees hard byte cap', async () => {
+    const dir = realpathSync(createTempDir('ug-p23-'));
+    const now = 1_800_000_000_000;
+    const audit = new AuditLogger();
+    const rotationEngine = new GenerationRotationEngine();
+    let state: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {},
+        },
+      },
+    };
+    const runtime = createContextGuardRuntime({
+      getState: () => state,
+      setState: (next) => { state = next; },
+      persistState: async () => {},
+      getAudit: () => audit,
+      rotationEngine,
+      getAllowedWorkspaceRoots: () => [dir],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      getAvailableModels: () => MODELS_CATALOG,
+      buildDashboard: () => makeTestDashboard(runtime.buildSummary()),
+      nowFn: () => now,
+    });
+
+    for (let i = 0; i < 20; i += 1) {
+      const r = await runtime.handleSaveSwitchRule(makeRule({ id: `g_${i}`, scope: 'global', projectKey: null }));
+      assert.equal(r.ok, true);
+    }
+    const g21 = await runtime.handleSaveSwitchRule(makeRule({ id: 'g_20', scope: 'global', projectKey: null }));
+    assert.equal(g21.ok, false);
+    assert.equal(g21.reason, 'max_switch_rules_exceeded');
+    // Updating existing rule at cap stays allowed.
+    const gUpdate = await runtime.handleSaveSwitchRule(makeRule({ id: 'g_0', name: 'Updated', scope: 'global', projectKey: null }));
+    assert.equal(gUpdate.ok, true);
+
+    for (let i = 0; i < 20; i += 1) {
+      const r = await runtime.handleSaveSwitchRule(makeRule({ id: `p_${i}`, scope: 'project', projectKey: dir }));
+      assert.equal(r.ok, true);
+    }
+    const p21 = await runtime.handleSaveSwitchRule(makeRule({ id: 'p_20', scope: 'project', projectKey: dir }));
+    assert.equal(p21.ok, false);
+    assert.equal(p21.reason, 'max_switch_rules_exceeded');
+
+    // Huge duplicated switchRules across config & contextGuard MUST compact under PANEL_DASHBOARD_SOFT_MAX_BYTES.
+    const hugeRules = Array.from({ length: 100 }, (_, i) =>
+      makeRule({ id: `huge_${i}`, name: 'N'.repeat(90), scope: 'global', projectKey: null }),
+    );
+    const hugeOverrides: Record<string, { mode: 'active'; approvedMigration: boolean; allowAutoRotation: boolean; switchRules: CoordinatorSwitchRule[] }> = {};
+    for (let i = 0; i < 50; i += 1) {
+      hugeOverrides[`/repo/p${i}`] = {
+        mode: 'active',
+        approvedMigration: false,
+        allowAutoRotation: true,
+        switchRules: hugeRules,
+      };
+    }
+    const hugeCg = {
+      defaultMode: 'observe_only' as const,
+      softHandoffTokenBudget: 8_000,
+      projectOverrides: hugeOverrides,
+      switchRules: hugeRules,
+    };
+    const hugeDashboard: DashboardSnapshot = {
+      ...makeTestDashboard({
+        config: hugeCg,
+        coordinatorBindings: [],
+        observations: [],
+        rotations: [],
+        migrations: [],
+        efficacy: {
+          zeroChangeSkips: 0,
+          archivedTasksCount: 0,
+          estimatedMigrationSavingsTokens: 0,
+          monitoringAiCalls: 0,
+        },
+        switchRules: hugeRules,
+        switchOrigins: [],
+        switchHistory: [],
+        upstreamCapabilities: [],
+      }),
+      config: { ...createDefaultPersistedState().config, contextGuard: hugeCg },
+    };
+    const rawSize = Buffer.byteLength(JSON.stringify(hugeDashboard), 'utf8');
+    assert.ok(rawSize > 256 * 1024, `expected raw > 256 KiB, got ${rawSize}`);
+    const compacted = compactDashboardForPanel(hugeDashboard);
+    const compactedSize = Buffer.byteLength(JSON.stringify(compacted), 'utf8');
+    assert.ok(
+      compactedSize <= PANEL_DASHBOARD_SOFT_MAX_BYTES,
+      `expected compacted <= ${PANEL_DASHBOARD_SOFT_MAX_BYTES}, got ${compactedSize}`,
     );
   });
 });

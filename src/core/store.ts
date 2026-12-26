@@ -8,6 +8,16 @@ import {
   type PersistedHealthMonitorState,
   type ResetCheckTarget,
 } from './health-monitor.ts';
+import {
+  isValidSwitchHistoryEntry,
+  isValidSwitchOriginRecord,
+  MAX_GLOBAL_SWITCH_RULES,
+  MAX_PROJECT_SWITCH_RULES,
+  validateCoordinatorSwitchRule,
+  type CoordinatorSwitchRule,
+  type SwitchHistoryEntry,
+  type SwitchOriginRecord,
+} from './coordinator-switch.ts';
 import type {
   CoordinatorGenerationBinding,
   GenerationRotationRecord,
@@ -33,6 +43,7 @@ export interface ProjectContextGuardOverride {
   readonly allowAutoRotation: boolean;
   readonly excludedPaths?: readonly string[];
   readonly semanticClassifier?: SemanticClassifierConfig;
+  readonly switchRules?: readonly CoordinatorSwitchRule[];
 }
 
 export interface ContextGuardConfig {
@@ -40,6 +51,7 @@ export interface ContextGuardConfig {
   readonly softHandoffTokenBudget: number;
   readonly projectOverrides: Record<string, ProjectContextGuardOverride>;
   readonly semanticClassifier?: SemanticClassifierConfig;
+  readonly switchRules?: readonly CoordinatorSwitchRule[];
 }
 
 export type ProjectMigrationStatus =
@@ -128,6 +140,10 @@ export interface PersistedGuardState {
   readonly retiredRunIds?: readonly string[];
   /** Permanently retired old coordinator session IDs (anti-dual-execution fence; backward compatible). */
   readonly retiredSessionIds?: readonly string[];
+  /** Original coordinator targets preserved across switches for quota-reset auto-return. */
+  readonly switchOrigins?: Record<string, SwitchOriginRecord>;
+  /** Bounded audit history of coordinator switch attempts and outcomes. */
+  readonly switchHistory?: readonly SwitchHistoryEntry[];
 }
 
 export interface StorageBackend {
@@ -209,6 +225,8 @@ export function createDefaultPersistedState(): PersistedGuardState {
     projectHandoffStates: {},
     retiredRunIds: [],
     retiredSessionIds: [],
+    switchOrigins: {},
+    switchHistory: [],
   };
 }
 
@@ -320,6 +338,20 @@ function hydrateSemanticClassifierConfig(raw: unknown): SemanticClassifierConfig
   };
 }
 
+function hydrateSwitchRules(
+  raw: unknown,
+  maxRules: number,
+): readonly CoordinatorSwitchRule[] | undefined {
+  if (!Array.isArray(raw)) return undefined;
+  const out: CoordinatorSwitchRule[] = [];
+  for (const item of raw) {
+    if (out.length >= maxRules) break;
+    const validated = validateCoordinatorSwitchRule(item);
+    if (validated) out.push(validated);
+  }
+  return out;
+}
+
 function hydrateContextGuardConfig(raw: unknown): ContextGuardConfig {
   if (!isRecord(raw)) {
     return {
@@ -333,6 +365,7 @@ function hydrateContextGuardConfig(raw: unknown): ContextGuardConfig {
     for (const [key, value] of Object.entries(raw['projectOverrides'])) {
       if (!isRecord(value)) continue;
       const sc = hydrateSemanticClassifierConfig(value['semanticClassifier']);
+      const projSwitchRules = hydrateSwitchRules(value['switchRules'], MAX_PROJECT_SWITCH_RULES);
       const override: ProjectContextGuardOverride = {
         mode: isContextGuardMode(value['mode']) ? value['mode'] : 'observe_only',
         approvedMigration: value['approvedMigration'] === true,
@@ -341,11 +374,13 @@ function hydrateContextGuardConfig(raw: unknown): ContextGuardConfig {
           ? { excludedPaths: value['excludedPaths'].filter((x): x is string => typeof x === 'string') }
           : {}),
         ...(sc !== undefined ? { semanticClassifier: sc } : {}),
+        ...(projSwitchRules !== undefined ? { switchRules: projSwitchRules } : {}),
       };
       projectOverrides[key] = override;
     }
   }
   const globalClassifier = hydrateSemanticClassifierConfig(raw['semanticClassifier']);
+  const globalSwitchRules = hydrateSwitchRules(raw['switchRules'], MAX_GLOBAL_SWITCH_RULES);
   return {
     defaultMode: isContextGuardMode(raw['defaultMode']) ? raw['defaultMode'] : 'observe_only',
     softHandoffTokenBudget:
@@ -356,6 +391,7 @@ function hydrateContextGuardConfig(raw: unknown): ContextGuardConfig {
         : 8_000,
     projectOverrides,
     ...(globalClassifier !== undefined ? { semanticClassifier: globalClassifier } : {}),
+    ...(globalSwitchRules !== undefined ? { switchRules: globalSwitchRules } : {}),
   };
 }
 
@@ -555,6 +591,12 @@ function validateV2Shape(raw: Record<string, unknown>): boolean {
       ) {
         return false;
       }
+      if (cg['switchRules'] !== undefined) {
+        if (!Array.isArray(cg['switchRules'])) return false;
+        for (const r of cg['switchRules']) {
+          if (validateCoordinatorSwitchRule(r) === null) return false;
+        }
+      }
       if (cg['projectOverrides'] !== undefined) {
         if (!isPlainObject(cg['projectOverrides'])) return false;
         for (const v of Object.values(cg['projectOverrides'])) {
@@ -565,6 +607,12 @@ function validateV2Shape(raw: Record<string, unknown>): boolean {
             !isValidSemanticClassifierConfig(v['semanticClassifier'])
           ) {
             return false;
+          }
+          if (v['switchRules'] !== undefined) {
+            if (!Array.isArray(v['switchRules'])) return false;
+            for (const r of v['switchRules']) {
+              if (validateCoordinatorSwitchRule(r) === null) return false;
+            }
           }
         }
       }
@@ -610,6 +658,20 @@ function validateV2Shape(raw: Record<string, unknown>): boolean {
     if (!Array.isArray(raw['retiredSessionIds'])) return false;
     for (const id of raw['retiredSessionIds']) {
       if (typeof id !== 'string' || !id.trim()) return false;
+    }
+  }
+
+  if (raw['switchOrigins'] !== undefined) {
+    if (!isPlainObject(raw['switchOrigins'])) return false;
+    for (const v of Object.values(raw['switchOrigins'])) {
+      if (!isValidSwitchOriginRecord(v)) return false;
+    }
+  }
+
+  if (raw['switchHistory'] !== undefined) {
+    if (!Array.isArray(raw['switchHistory'])) return false;
+    for (const entry of raw['switchHistory']) {
+      if (!isValidSwitchHistoryEntry(entry)) return false;
     }
   }
 
@@ -742,7 +804,31 @@ export function hydratePersistedState(raw: unknown): PersistedGuardState {
           (x): x is string => typeof x === 'string' && x.trim().length > 0,
         )
       : [],
+    switchOrigins: hydrateSwitchOrigins(raw['switchOrigins']),
+    switchHistory: hydrateSwitchHistory(raw['switchHistory']),
   };
+}
+
+function hydrateSwitchOrigins(raw: unknown): Record<string, SwitchOriginRecord> {
+  const out: Record<string, SwitchOriginRecord> = {};
+  if (!isRecord(raw)) return out;
+  for (const [key, value] of Object.entries(raw)) {
+    if (isValidSwitchOriginRecord(value)) {
+      out[key] = value;
+    }
+  }
+  return out;
+}
+
+function hydrateSwitchHistory(raw: unknown): readonly SwitchHistoryEntry[] {
+  if (!Array.isArray(raw)) return [];
+  const out: SwitchHistoryEntry[] = [];
+  for (const entry of raw) {
+    if (isValidSwitchHistoryEntry(entry)) {
+      out.push(entry);
+    }
+  }
+  return out;
 }
 
 function hydrateHealthMonitorState(raw: unknown): PersistedHealthMonitorState {

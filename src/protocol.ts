@@ -7,6 +7,11 @@ import type { AgentCapabilityMatrixEntry } from './adapters/usage/types.ts';
 import type { AuditEntry } from './core/audit.ts';
 import type { ContextObservation } from './core/context-types.ts';
 import type {
+  CoordinatorSwitchRule,
+  SwitchHistoryEntry,
+  SwitchOriginRecord,
+} from './core/coordinator-switch.ts';
+import type {
   CoordinatorGenerationBinding,
   GenerationRotationRecord,
 } from './core/generation-rotation.ts';
@@ -138,6 +143,14 @@ export interface DiscoveredProjectView {
   readonly worktreeId: string | null;
 }
 
+export interface HarnessUpstreamCapabilityView {
+  readonly harness: string;
+  readonly isolatedTelemetryVerified: boolean;
+  readonly nativeChatPreBlockAvailable: boolean;
+  readonly productionAutoSwitchStatus: 'ready' | 'blocked_upstream';
+  readonly reason: string;
+}
+
 export interface ContextGuardDashboardSummary {
   readonly config: ContextGuardConfig;
   readonly coordinatorBindings: readonly CoordinatorGenerationBinding[];
@@ -147,6 +160,10 @@ export interface ContextGuardDashboardSummary {
   readonly efficacy: ContextGuardEfficacyView;
   readonly availableModels?: Record<string, readonly AgentModelDescriptor[]>;
   readonly discoveredProjects?: readonly DiscoveredProjectView[];
+  readonly switchRules?: readonly CoordinatorSwitchRule[];
+  readonly switchOrigins?: readonly SwitchOriginRecord[];
+  readonly switchHistory?: readonly SwitchHistoryEntry[];
+  readonly upstreamCapabilities?: readonly HarnessUpstreamCapabilityView[];
 }
 
 export interface DashboardSnapshot {
