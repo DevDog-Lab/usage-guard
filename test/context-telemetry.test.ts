@@ -26,6 +26,7 @@ import {
   readCodexSessionContext,
   readSessionMetadataForSessionId,
   snapshotHarnessTelemetryFiles,
+  splitAntigravityModelAndEffort,
 } from '../src/adapters/context/telemetry.ts';
 import { AGENT_CAPABILITY_MATRIX } from '../src/adapters/usage/types.ts';
 import {
@@ -1409,6 +1410,196 @@ describe('Task R1: Multi-source harness metadata extraction', () => {
         hasToolUse: false,
         source: 'runtime_telemetry',
       });
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('Task B2: splits Antigravity model/effort suffixes without guessing and reads Orca transcript.jsonl telemetry', () => {
+    assert.deepEqual(splitAntigravityModelAndEffort('gemini-helium-low'), {
+      model: 'gemini-helium',
+      effort: 'low',
+    });
+    assert.deepEqual(splitAntigravityModelAndEffort('gemini-4-neon-high'), {
+      model: 'gemini-4-neon',
+      effort: 'high',
+    });
+    assert.deepEqual(splitAntigravityModelAndEffort('gemini-4-hydrogen-medium'), {
+      model: 'gemini-4-hydrogen',
+      effort: 'medium',
+    });
+    assert.deepEqual(splitAntigravityModelAndEffort('gemini-4-neon-xhigh'), {
+      model: 'gemini-4-neon',
+      effort: 'xhigh',
+    });
+    assert.deepEqual(splitAntigravityModelAndEffort('gemini-pro-persistent'), {
+      model: 'gemini-pro',
+      effort: 'persistent',
+    });
+    assert.deepEqual(splitAntigravityModelAndEffort('gemini-pro'), {
+      model: 'gemini-pro',
+      effort: null,
+    });
+    assert.deepEqual(splitAntigravityModelAndEffort('-high'), {
+      model: '-high',
+      effort: null,
+    });
+    assert.deepEqual(splitAntigravityModelAndEffort('   '), {
+      model: null,
+      effort: null,
+    });
+
+    const root = mkdtempSync(join(tmpdir(), 'ug-b2-agy-'));
+    try {
+      const orcaSessionsDir = join(root, 'agy-sessions');
+      const prePath = join(
+        orcaSessionsDir,
+        'sess-pre',
+        'brain',
+        'conv-pre',
+        '.system_generated',
+        'logs',
+        'transcript.jsonl',
+      );
+      mkdirSync(join(prePath, '..'), { recursive: true });
+      writeFileSync(
+        prePath,
+        [
+          JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>\nUG-VERIFY-pre00001\n</USER_REQUEST>' }),
+          JSON.stringify({ type: 'PLANNER_RESPONSE', model: 'gemini-helium-low', input_tokens: 100, output_tokens: 5, content: 'OK' }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const startedAtMs = Date.now();
+      const preSnap = snapshotHarnessTelemetryFiles({
+        harness: 'antigravity',
+        worktreePath: null,
+        antigravityOrcaSessionsDir: orcaSessionsDir,
+      });
+      assert.equal(preSnap.has(prePath), true);
+
+      // New clean transcript matching nonce with model+effort suffix
+      const cleanPath = join(
+        orcaSessionsDir,
+        'sess-clean',
+        'brain',
+        'conv-clean-1',
+        '.system_generated',
+        'logs',
+        'transcript.jsonl',
+      );
+      mkdirSync(join(cleanPath, '..'), { recursive: true });
+      writeFileSync(
+        cleanPath,
+        [
+          JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>\nUG-VERIFY-clean123\n</USER_REQUEST>' }),
+          JSON.stringify({ type: 'PLANNER_RESPONSE', model: 'gemini-helium-medium', input_tokens: 17378, output_tokens: 44, content: 'OK' }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const cleanHit = findBootstrappedSessionMetadata({
+        harness: 'antigravity',
+        worktreePath: null,
+        sessionId: 'orca-agy-1',
+        nonce: 'UG-VERIFY-clean123',
+        preExistingFiles: preSnap,
+        startedAtMs,
+        antigravityOrcaSessionsDir: orcaSessionsDir,
+      });
+      assert.deepEqual(cleanHit, {
+        found: true,
+        providerSessionId: 'conv-clean-1',
+        model: 'gemini-helium',
+        effort: 'medium',
+        providerHint: 'antigravity',
+        accountFingerprint: null,
+        hasToolUse: false,
+        source: 'runtime_telemetry',
+      });
+
+      // Pre-existing file MUST be ignored even with exact nonce match
+      const preIgnored = findBootstrappedSessionMetadata({
+        harness: 'antigravity',
+        worktreePath: null,
+        sessionId: 'orca-agy-pre',
+        nonce: 'UG-VERIFY-pre00001',
+        preExistingFiles: preSnap,
+        startedAtMs,
+        antigravityOrcaSessionsDir: orcaSessionsDir,
+      });
+      assert.equal(preIgnored.found, false);
+
+      // Model with NO effort suffix -> effort: null (never guessed)
+      const noSuffixPath = join(
+        orcaSessionsDir,
+        'sess-nosuffix',
+        'brain',
+        'conv-nosuffix',
+        '.system_generated',
+        'logs',
+        'transcript.jsonl',
+      );
+      mkdirSync(join(noSuffixPath, '..'), { recursive: true });
+      writeFileSync(
+        noSuffixPath,
+        [
+          JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>\nUG-VERIFY-nosuff1\n</USER_REQUEST>' }),
+          JSON.stringify({ type: 'PLANNER_RESPONSE', model: 'gemini-pro', input_tokens: 500, output_tokens: 10, content: 'OK' }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      const noSuffixHit = findBootstrappedSessionMetadata({
+        harness: 'antigravity',
+        worktreePath: null,
+        sessionId: 'orca-agy-nosuff',
+        nonce: 'UG-VERIFY-nosuff1',
+        preExistingFiles: preSnap,
+        startedAtMs,
+        antigravityOrcaSessionsDir: orcaSessionsDir,
+      });
+      assert.equal(noSuffixHit.found, true);
+      assert.equal(noSuffixHit.model, 'gemini-pro');
+      assert.equal(noSuffixHit.effort, null);
+      assert.equal(noSuffixHit.hasToolUse, false);
+
+      // Non-empty tool_calls array -> hasToolUse: true
+      const toolCallsPath = join(
+        orcaSessionsDir,
+        'sess-tool',
+        'brain',
+        'conv-tool',
+        '.system_generated',
+        'logs',
+        'transcript.jsonl',
+      );
+      mkdirSync(join(toolCallsPath, '..'), { recursive: true });
+      writeFileSync(
+        toolCallsPath,
+        [
+          JSON.stringify({ type: 'USER_INPUT', content: '<USER_REQUEST>\nUG-VERIFY-tool123\n</USER_REQUEST>' }),
+          JSON.stringify({
+            type: 'PLANNER_RESPONSE',
+            model: 'gemini-4-neon-high',
+            tool_calls: [{ name: 'run_command', args: { CommandLine: 'ls' } }],
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+      const toolHit = findBootstrappedSessionMetadata({
+        harness: 'antigravity',
+        worktreePath: null,
+        sessionId: 'orca-agy-tool',
+        nonce: 'UG-VERIFY-tool123',
+        preExistingFiles: preSnap,
+        startedAtMs,
+        antigravityOrcaSessionsDir: orcaSessionsDir,
+      });
+      assert.equal(toolHit.found, true);
+      assert.equal(toolHit.model, 'gemini-4-neon');
+      assert.equal(toolHit.effort, 'high');
+      assert.equal(toolHit.hasToolUse, true);
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

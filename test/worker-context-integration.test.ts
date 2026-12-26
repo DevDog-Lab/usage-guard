@@ -43,6 +43,7 @@ import {
   createContextGuardRuntime,
   evaluateEfficacyComparison,
   extractWorkspacePathFromWorktreeId,
+  hasVerifiedBootstrapPreBlock,
   PANEL_DASHBOARD_MAX_AUDIT_ENTRIES,
   PANEL_DASHBOARD_SOFT_MAX_BYTES,
   resolveCanonicalProjectKey,
@@ -3839,6 +3840,7 @@ describe('Task R1: Telemetry-verified rotation & safe rollback continuity', () =
         reason: 'verified',
       }),
       claudeProjectsDir,
+      allowUnblockedBootstrapVerification: true,
       listWorkersStrict: async () => ({ ok: true, items: [] }),
       listSessionsStrict: async () => ({
         ok: true,
@@ -4018,6 +4020,258 @@ describe('Task R1: Telemetry-verified rotation & safe rollback continuity', () =
     assert.equal(rotationEngine.isSessionRetired('sess_old'), true);
   });
 
+  it('Task B2: verifies Antigravity transcript.jsonl bootstrap rotation and enforces fail-closed pre-block safety gate by default', async () => {
+    assert.equal(hasVerifiedBootstrapPreBlock('chat', 'claude'), false);
+    assert.equal(hasVerifiedBootstrapPreBlock('chat', 'codex'), false);
+    assert.equal(hasVerifiedBootstrapPreBlock('chat', 'antigravity'), false);
+    assert.equal(hasVerifiedBootstrapPreBlock('terminal', 'codex'), false);
+    assert.equal(hasVerifiedBootstrapPreBlock('terminal', 'antigravity'), false);
+    assert.equal(hasVerifiedBootstrapPreBlock('terminal', 'claude'), true);
+    assert.equal(hasVerifiedBootstrapPreBlock('terminal', 'Claude'), true);
+
+    const runAntigravityCase = async (allowUnblocked: boolean) => {
+      const dir = createTempDir(`ug-b2-agy-${allowUnblocked ? 'allow' : 'gate'}-`);
+      const orcaSessionsDir = join(dir, 'agy-sessions');
+      mkdirSync(orcaSessionsDir, { recursive: true });
+      const handoff = writeTestHandoffFile(dir, 'docs/HANDOFF.md');
+      const mem = new Map<string, unknown>();
+      const store = new PersistentGuardStore({
+        get: async (k) => mem.get(k),
+        set: async (k, v) => { mem.set(k, v); },
+      });
+      const audit = new AuditLogger();
+      const rotationEngine = new GenerationRotationEngine();
+      const wt = `wt::${dir}`;
+      rotationEngine.registerCoordinatorBinding({
+        projectId: 'proj-b2',
+        worktreeId: wt,
+        runId: 'run_old',
+        coordinatorSessionId: 'sess_old',
+        coordinatorHandle: null,
+        harness: 'antigravity',
+        provider: 'antigravity',
+        accountFingerprint: 'default',
+        model: 'gemini-helium',
+        effort: 'medium',
+        effortSupport: 'supported',
+        surface: 'chat',
+        generation: 1,
+        status: 'active',
+        updatedAt: 1_800_000_000_000,
+      });
+      let state: PersistedGuardState = {
+        ...createDefaultPersistedState(),
+        config: {
+          ...createDefaultPersistedState().config,
+          dryRun: false,
+          autoResume: true,
+          contextGuard: {
+            defaultMode: 'observe_only',
+            softHandoffTokenBudget: 8_000,
+            projectOverrides: {
+              [dir]: { mode: 'active', allowAutoRotation: true, approvedMigration: false },
+            },
+          },
+        },
+        coordinatorGenerations: rotationEngine.exportState().coordinatorGenerations,
+        activeRotations: {},
+        retiredRunIds: [],
+        retiredSessionIds: [],
+      };
+      const sentMessages: Array<{ sessionId: string; text: string }> = [];
+      let clock = 1_800_000_000_000;
+      let showCalls = 0;
+
+      const runtime = createContextGuardRuntime({
+        getState: () => state,
+        setState: (next) => { state = next; },
+        persistState: async () => { await store.save(state); },
+        getAudit: () => audit,
+        rotationEngine,
+        getAllowedWorkspaceRoots: () => [dir],
+        getSafetyFlagsForProject: () => ({
+          manualPaused: false,
+          legacyConflictActive: false,
+          quotaLatched: false,
+          scheduleStopped: false,
+          staleSafetyActive: false,
+          dryRun: false,
+        }),
+        verifyRotationCheckpoint: async () => ({
+          ok: true,
+          handoffPath: handoff.absPath,
+          handoffHash: handoff.sha256,
+          uncommittedStateVerified: true,
+          hasUncommittedConflicts: false,
+          reason: 'verified',
+        }),
+        antigravityOrcaSessionsDir: orcaSessionsDir,
+        ...(allowUnblocked ? { allowUnblockedBootstrapVerification: true } : {}),
+        listWorkersStrict: async () => ({ ok: true, items: [] }),
+        listSessionsStrict: async () => ({
+          ok: true,
+          items: [{ orcaSessionId: 'sess_old', state: 'done' }],
+        }),
+        listRunTasksStrict: async () => ({ ok: true, items: [] }),
+        listRunGatesStrict: async () => ({ ok: true, items: [] }),
+        showAgentSession: async (sessionId) => {
+          showCalls += 1;
+          if (showCalls === 1) {
+            return {
+              ok: true,
+              session: {
+                orcaSessionId: sessionId,
+                agent: 'antigravity',
+                state: 'idle',
+                worktreeId: wt,
+                repo: 'repo',
+                workspace: 'main',
+                title: null,
+                model: null,
+                effort: null,
+                provider: 'antigravity',
+                accountFingerprint: 'default',
+              },
+            };
+          }
+          return {
+            ok: true,
+            session: {
+              orcaSessionId: sessionId,
+              agent: 'antigravity',
+              state: 'done',
+              worktreeId: wt,
+              repo: 'repo',
+              workspace: 'main',
+              title: null,
+              model: null,
+              effort: null,
+              provider: 'antigravity',
+              accountFingerprint: 'default',
+            },
+          };
+        },
+        getLatestUsageSnapshots: () => [
+          {
+            provider: 'antigravity',
+            accountFingerprint: 'default',
+            status: 'ok',
+            readAt: 1_800_000_000_000,
+            sourceUpdatedAt: 1_800_000_000_000,
+            serverTimestampAvailable: true,
+            source: 'test',
+            windows: [],
+          },
+        ],
+        createRun: async () => ({ ok: true, runId: 'run_new' }),
+        launchFreshAgent: async (params) => ({
+          ok: true,
+          sessionId: 'sess_agy_new',
+          kind: 'launched',
+          worktreeId: params.worktreeId,
+          agent: 'antigravity',
+        }),
+        sendAgentMessage: async (sessionId, text) => {
+          sentMessages.push({ sessionId, text });
+          if (text.includes('UG-VERIFY-')) {
+            const nonce = text.match(/UG-VERIFY-[A-Za-z0-9_-]+/)?.[0] ?? 'UG-VERIFY-missing';
+            const transcriptPath = join(
+              orcaSessionsDir,
+              'sess-new-dir',
+              'brain',
+              'conv-agy-new',
+              '.system_generated',
+              'logs',
+              'transcript.jsonl',
+            );
+            mkdirSync(join(transcriptPath, '..'), { recursive: true });
+            writeFileSync(
+              transcriptPath,
+              [
+                JSON.stringify({ type: 'USER_INPUT', content: `<USER_REQUEST>\n${nonce}\n</USER_REQUEST>` }),
+                JSON.stringify({ type: 'PLANNER_RESPONSE', model: 'gemini-helium-medium', input_tokens: 1200, output_tokens: 12, content: 'OK' }),
+              ].join('\n') + '\n',
+              'utf8',
+            );
+            return { ok: true, requestId: 'req_agy_boot' };
+          }
+          return { ok: true, requestId: 'req_agy_formal' };
+        },
+        waitAgentTurn: async () => ({ ok: true, status: 'done', outcome: 'success' }),
+        buildDashboard: (ts) => ({
+          generatedAt: ts,
+          statusKind: 'normal',
+          health: {
+            healthy: true,
+            storageHealthy: true,
+            startedAt: ts,
+            lastTickAt: ts,
+            lastUsageReadAt: ts,
+            lastResetCheckAt: null,
+            lastResetCheckStatus: null,
+            lastResetCheckSummary: null,
+            nextResetCheckAt: null,
+            nextResetCheckProvider: null,
+            scheduledResetChecks: [],
+          },
+          config: state.config,
+          legacyConflict: {
+            active: false,
+            legacyStopActive: false,
+            legacyResumeActive: false,
+            launchAgentLoaded: false,
+            heartbeatAgeMs: null,
+            pendingLegacyHolds: [],
+            reason: 'inactive',
+          },
+          usage: [],
+          latches: [],
+          workers: [],
+          coordinators: [],
+          overrides: [],
+          manualPausedTargets: [],
+          nextTransitionAt: null,
+          supportMatrix: AGENT_CAPABILITY_MATRIX,
+          auditEntries: audit.list(),
+          lastError: null,
+          contextGuard: runtime.buildSummary(),
+        }),
+        nowFn: () => {
+          clock += 100;
+          return clock;
+        },
+      });
+
+      const res = await runtime.handleRequestRotation({ projectId: 'proj-b2', runId: 'run_old' });
+      return { res, sentMessages, auditEntries: audit.list(), rotationEngine };
+    };
+
+    // 1. Test-mode with allowUnblockedBootstrapVerification: true reaches committed + verified
+    const allowed = await runAntigravityCase(true);
+    assert.equal(allowed.res.ok, true);
+    assert.equal(allowed.res.rotation?.phase, 'committed');
+    assert.equal(allowed.res.rotation?.postLaunchVerification?.ok, true);
+    assert.equal(allowed.res.rotation?.postLaunchVerification?.verificationLevel, 'verified');
+    assert.equal(allowed.sentMessages.length, 2);
+
+    // 2. Default production mode (omitted allowUnblockedBootstrapVerification) fails closed with 0 sent messages
+    const gated = await runAntigravityCase(false);
+    assert.equal(gated.res.ok, false);
+    assert.equal(gated.res.rotation?.phase, 'rolled_back');
+    assert.equal(gated.res.rotation?.postLaunchVerification?.ok, false);
+    assert.deepEqual(gated.res.rotation?.postLaunchVerification?.missingRequiredFields, [
+      'bootstrap_preblock_unavailable',
+    ]);
+    assert.equal(gated.res.rotation?.postLaunchVerification?.verificationLevel, 'unverified');
+    assert.deepEqual(gated.res.rotation?.postLaunchVerification?.checkedFields, ['bootstrap_safety']);
+    assert.equal(gated.sentMessages.length, 0);
+    assert.equal(gated.rotationEngine.getCoordinatorBinding('proj-b2', 'run_old')?.status, 'active');
+    assert.equal(
+      gated.auditEntries.some((e) => e.reasonCodes.includes('bootstrap_preblock_unavailable')),
+      true,
+    );
+  });
+
   it('Task B1: fails closed with bootstrap_unexpected_activity on tool_use or git status change, fences newSessionId, and rolls back safely', async () => {
     const runGuardCase = async (mode: 'tool_use' | 'git_changed') => {
       const dir = createTempDir(`ug-b1-guard-${mode}-`);
@@ -4111,6 +4365,7 @@ describe('Task R1: Telemetry-verified rotation & safe rollback continuity', () =
           reason: 'verified',
         }),
         claudeProjectsDir,
+        allowUnblockedBootstrapVerification: true,
         listWorkersStrict: async () => ({ ok: true, items: [] }),
         listSessionsStrict: async () => ({
           ok: true,

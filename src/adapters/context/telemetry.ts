@@ -21,6 +21,7 @@ import { createHash } from 'node:crypto';
 import {
   closeSync,
   existsSync,
+  lstatSync,
   openSync,
   readFileSync,
   readSync,
@@ -1812,6 +1813,7 @@ export interface SnapshotHarnessTelemetryFilesParams {
   readonly worktreePath: string | null;
   readonly claudeProjectsDir?: string;
   readonly codexSessionsDir?: string;
+  readonly antigravityOrcaSessionsDir?: string;
 }
 
 export interface BootstrappedSessionMetadataParams {
@@ -1824,6 +1826,7 @@ export interface BootstrappedSessionMetadataParams {
   readonly claudeProjectsDir?: string;
   readonly codexSessionsDir?: string;
   readonly antigravitySessionsDir?: string;
+  readonly antigravityOrcaSessionsDir?: string;
 }
 
 export interface BootstrappedSessionMetadataResult {
@@ -1849,6 +1852,9 @@ const EMPTY_BOOTSTRAPPED_METADATA: BootstrappedSessionMetadataResult = {
 };
 
 const BOOTSTRAP_MTIME_SKEW_MS = 2_000;
+const ANTIGRAVITY_BOOTSTRAP_MTIME_SKEW_MS = 10_000;
+const MAX_ANTIGRAVITY_SESSION_DIRS = 200;
+const MAX_ANTIGRAVITY_BRAIN_DIRS_PER_SESSION = 50;
 const CLAUDE_TOOL_USE_TYPES: ReadonlySet<string> = new Set([
   'tool_use',
   'server_tool_use',
@@ -1859,6 +1865,185 @@ const CODEX_TOOL_CALL_TYPES: ReadonlySet<string> = new Set([
   'function_call',
   'local_shell_call',
 ]);
+const ANTIGRAVITY_TOOL_TYPES: ReadonlySet<string> = new Set([
+  'TOOL_CALL',
+  'TOOL_EXECUTION',
+  'COMMAND_EXECUTION',
+  'tool_use',
+  'function_call',
+  'custom_tool_call',
+]);
+const ANTIGRAVITY_EFFORT_SUFFIXES: readonly string[] = [
+  'persistent',
+  'minimal',
+  'medium',
+  'xhigh',
+  'ultra',
+  'high',
+  'none',
+  'low',
+  'max',
+];
+
+export function getDefaultAntigravityOrcaSessionsDir(): string {
+  return join(homedir(), 'Library', 'Application Support', 'orca', 'agy-sessions');
+}
+
+/**
+ * Splits an explicit Antigravity model+effort string (e.g. "gemini-helium-low",
+ * "gemini-4-neon-high") into separate base model and effort values.
+ * Never guesses effort when no known trailing effort suffix is present.
+ */
+export function splitAntigravityModelAndEffort(rawModel: string): {
+  readonly model: string | null;
+  readonly effort: string | null;
+} {
+  const trimmed = typeof rawModel === 'string' ? rawModel.trim() : '';
+  if (!trimmed) return { model: null, effort: null };
+  const lower = trimmed.toLowerCase();
+  for (const suffix of ANTIGRAVITY_EFFORT_SUFFIXES) {
+    const token = `-${suffix}`;
+    if (lower.endsWith(token) && trimmed.length > token.length) {
+      return {
+        model: trimmed.slice(0, trimmed.length - token.length),
+        effort: suffix,
+      };
+    }
+  }
+  return { model: trimmed, effort: null };
+}
+
+function collectAntigravityTranscriptFiles(
+  orcaSessionsDir: string,
+): readonly { readonly path: string; readonly convId: string }[] {
+  if (!existsSync(orcaSessionsDir)) return [];
+  const results: Array<{ path: string; convId: string }> = [];
+  let sessionDirs: string[];
+  try {
+    sessionDirs = readdirSync(orcaSessionsDir).sort().reverse();
+  } catch {
+    return results;
+  }
+
+  let visitedSessionDirs = 0;
+  for (const sessionName of sessionDirs) {
+    if (visitedSessionDirs >= MAX_ANTIGRAVITY_SESSION_DIRS) break;
+    if (sessionName.startsWith('.')) continue;
+    const sessionPath = join(orcaSessionsDir, sessionName);
+    let sessionStat: ReturnType<typeof lstatSync>;
+    try {
+      sessionStat = lstatSync(sessionPath);
+    } catch {
+      continue;
+    }
+    if (sessionStat.isSymbolicLink() || !sessionStat.isDirectory()) continue;
+    visitedSessionDirs += 1;
+
+    const brainDir = join(sessionPath, 'brain');
+    let brainNames: string[];
+    try {
+      brainNames = readdirSync(brainDir).sort().reverse();
+    } catch {
+      continue;
+    }
+
+    let visitedBrainDirs = 0;
+    for (const convId of brainNames) {
+      if (visitedBrainDirs >= MAX_ANTIGRAVITY_BRAIN_DIRS_PER_SESSION) break;
+      if (convId.startsWith('.')) continue;
+      const convPath = join(brainDir, convId);
+      let convStat: ReturnType<typeof lstatSync>;
+      try {
+        convStat = lstatSync(convPath);
+      } catch {
+        continue;
+      }
+      if (convStat.isSymbolicLink() || !convStat.isDirectory()) continue;
+      visitedBrainDirs += 1;
+
+      const transcriptPath = join(convPath, '.system_generated', 'logs', 'transcript.jsonl');
+      let fileStat: ReturnType<typeof lstatSync>;
+      try {
+        fileStat = lstatSync(transcriptPath);
+      } catch {
+        continue;
+      }
+      if (fileStat.isSymbolicLink() || !fileStat.isFile()) continue;
+      results.push({ path: transcriptPath, convId });
+    }
+  }
+  return results;
+}
+
+function extractUserInputText(content: unknown): string {
+  if (typeof content === 'string') return content;
+  if (Array.isArray(content)) {
+    const parts: string[] = [];
+    for (const block of content) {
+      if (typeof block === 'string') {
+        parts.push(block);
+      } else if (isRecord(block) && typeof block['text'] === 'string') {
+        parts.push(block['text']);
+      }
+    }
+    return parts.join('\n');
+  }
+  return '';
+}
+
+function parseAntigravityTranscriptLines(
+  lines: readonly string[],
+  nonce: string,
+): {
+  readonly nonceMatched: boolean;
+  readonly model: string | null;
+  readonly effort: string | null;
+  readonly hasToolUse: boolean;
+} {
+  let nonceMatched = false;
+  let model: string | null = null;
+  let effort: string | null = null;
+  let hasToolUse = false;
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    let entry: unknown;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!isRecord(entry)) continue;
+
+    const entryType = toNonEmptyStringOrNull(entry['type']);
+    if (entryType === 'USER_INPUT' || entryType === 'user') {
+      const contentText = extractUserInputText(entry['content']);
+      if (contentText.includes(nonce)) {
+        nonceMatched = true;
+      }
+    }
+
+    if (entryType && ANTIGRAVITY_TOOL_TYPES.has(entryType)) {
+      hasToolUse = true;
+    }
+    const toolCalls = entry['tool_calls'];
+    if (Array.isArray(toolCalls) && toolCalls.length > 0) {
+      hasToolUse = true;
+    }
+
+    if (entryType === 'PLANNER_RESPONSE') {
+      const rawModel = toNonEmptyStringOrNull(entry['model']);
+      if (rawModel !== null) {
+        const split = splitAntigravityModelAndEffort(rawModel);
+        if (split.model !== null) model = split.model;
+        if (split.effort !== null) effort = split.effort;
+      }
+    }
+  }
+
+  return { nonceMatched, model, effort, hasToolUse };
+}
 
 function normalizeCwdForMatch(value: string): string {
   const trimmed = value.trim();
@@ -2010,6 +2195,14 @@ export function snapshotHarnessTelemetryFiles(
       visit(codexRoot, 0);
       return files;
     }
+
+    if (harness === 'antigravity') {
+      const orcaRoot = params.antigravityOrcaSessionsDir ?? getDefaultAntigravityOrcaSessionsDir();
+      for (const item of collectAntigravityTranscriptFiles(orcaRoot)) {
+        files.add(item.path);
+      }
+      return files;
+    }
   } catch {
     return files;
   }
@@ -2034,6 +2227,50 @@ export function findBootstrappedSessionMetadata(
   if (!harness) return EMPTY_BOOTSTRAPPED_METADATA;
 
   if (harness === 'antigravity') {
+    if (nonce && !/[\u0000-\u001f\u007f]/.test(nonce)) {
+      try {
+        const orcaRoot = params.antigravityOrcaSessionsDir ?? getDefaultAntigravityOrcaSessionsDir();
+        const minAgyMtimeMs = params.startedAtMs > 0
+          ? params.startedAtMs - ANTIGRAVITY_BOOTSTRAP_MTIME_SKEW_MS
+          : -Infinity;
+        let bestMtimeMs = -Infinity;
+        let bestResult: BootstrappedSessionMetadataResult | null = null;
+
+        for (const candidate of collectAntigravityTranscriptFiles(orcaRoot)) {
+          if (params.preExistingFiles.has(candidate.path)) continue;
+          let st: ReturnType<typeof lstatSync>;
+          try {
+            st = lstatSync(candidate.path);
+          } catch {
+            continue;
+          }
+          if (st.isSymbolicLink() || !st.isFile() || st.mtimeMs < minAgyMtimeMs) continue;
+
+          const lines = readAllBoundedJsonlLines(candidate.path);
+          const parsed = parseAntigravityTranscriptLines(lines, nonce);
+          if (!parsed.nonceMatched) continue;
+
+          const hasAny = parsed.model !== null || parsed.effort !== null || parsed.hasToolUse;
+          if (st.mtimeMs > bestMtimeMs) {
+            bestMtimeMs = st.mtimeMs;
+            bestResult = {
+              found: true,
+              providerSessionId: candidate.convId || params.sessionId,
+              model: parsed.model,
+              effort: parsed.effort,
+              providerHint: 'antigravity',
+              accountFingerprint: null,
+              hasToolUse: parsed.hasToolUse,
+              source: hasAny ? 'runtime_telemetry' : 'none',
+            };
+          }
+        }
+        if (bestResult !== null) return bestResult;
+      } catch {
+        // Fall through to statusline JSON lookup below.
+      }
+    }
+
     const res = readSessionMetadataForSessionId({
       harness,
       worktreePath: params.worktreePath,

@@ -454,6 +454,19 @@ export const COORDINATOR_ROLLBACK_CONTINUE_PROMPT =
   'Usage Guard: 新司令塔の起動または設定照合を完了できなかったため、世代交代を安全にロールバックしました（新セッションは隔離済みです）。現在の Run のまま作業を継続してください。';
 
 /**
+ * Returns whether Orca enforces pre-execution tool blocking during bootstrap verification.
+ * Empirically verified on Orca 1.4.322: `agent.tool.before` `{ deny }` is honored for Claude Code
+ * terminal sessions only; Native Chat (`surface === "chat"`) lacks pre-execution blocking for all
+ * harnesses.
+ */
+export function hasVerifiedBootstrapPreBlock(
+  surface: 'chat' | 'terminal',
+  harness: string,
+): boolean {
+  return surface === 'terminal' && harness.trim().toLowerCase() === 'claude';
+}
+
+/**
  * Single-shot, strictly non-actionable bootstrap prompt used only when a dormant Native Chat
  * launch has not yet produced runtime telemetry. The reply text is NEVER trusted; only the
  * newly created JSONL telemetry file matching `cwd` + `nonce` is verified.
@@ -1681,6 +1694,12 @@ export interface ContextGuardRuntimeDeps {
   readonly snapshotHarnessTelemetryFiles?: typeof snapshotHarnessTelemetryFiles;
   /** Optional post-bootstrap telemetry correlation & tool-use inspection hook. */
   readonly findBootstrappedSessionMetadata?: typeof findBootstrappedSessionMetadata;
+  /**
+   * Test-only escape hatch allowing un-pre-blocked bootstrap verification when Orca does not
+   * enforce pre-execution tool blocking (e.g. Native Chat on Orca 1.4.322).
+   * MUST remain `false` / omitted in production `startWorker`.
+   */
+  readonly allowUnblockedBootstrapVerification?: boolean;
   readonly launchFreshAgent?: (params: {
     readonly agent: string;
     readonly worktreeId: string;
@@ -1725,6 +1744,7 @@ export interface ContextGuardRuntimeDeps {
   readonly onGenerationActivated?: (record: GenerationRotationRecord) => void;
   readonly buildDashboard: (now: number) => DashboardSnapshot;
   readonly antigravitySessionsDir?: string;
+  readonly antigravityOrcaSessionsDir?: string;
   readonly claudeProjectsDir?: string;
   readonly codexSessionsDir?: string;
   readonly nowFn?: () => number;
@@ -3819,10 +3839,25 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         !currentRecordForBootstrap?.bootstrapAttempted;
 
       let bootstrapUnexpectedActivityReason: string | null = null;
+      let bootstrapPreBlockUnavailable = false;
       if (needsBootstrap && launchResult.newSessionId && deps.sendAgentMessage && deps.waitAgentTurn) {
+        const bootHarness = (observedHarness ?? candidate.harness).trim();
+        const preBlockVerified = hasVerifiedBootstrapPreBlock(candidate.surface, bootHarness);
+        if (!preBlockVerified && deps.allowUnblockedBootstrapVerification !== true) {
+          bootstrapPreBlockUnavailable = true;
+          auditRotation(
+            rotationId,
+            [
+              'bootstrap_preblock_unavailable',
+              `harness=${bootHarness || 'unknown'}`,
+              `surface=${candidate.surface}`,
+            ],
+            `Bootstrap verification skipped fail-closed for ${launchResult.newSessionId}: pre-execution tool blocking unavailable (harness=${bootHarness || 'unknown'}, surface=${candidate.surface})`,
+            true,
+          );
+        } else {
         const snapFn = deps.snapshotHarnessTelemetryFiles ?? snapshotHarnessTelemetryFiles;
         const findBootFn = deps.findBootstrappedSessionMetadata ?? findBootstrappedSessionMetadata;
-        const bootHarness = (observedHarness ?? candidate.harness).trim();
         const bootWorktreePath = extractWorkspacePathFromWorktreeId(
           observedWorktreeId ?? candidate.worktreeId,
         );
@@ -3848,6 +3883,9 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           worktreePath: bootWorktreePath,
           ...(deps.claudeProjectsDir ? { claudeProjectsDir: deps.claudeProjectsDir } : {}),
           ...(deps.codexSessionsDir ? { codexSessionsDir: deps.codexSessionsDir } : {}),
+          ...(deps.antigravityOrcaSessionsDir
+            ? { antigravityOrcaSessionsDir: deps.antigravityOrcaSessionsDir }
+            : {}),
         });
         const preGitRoot = bootWorktreePath ? resolve(bootWorktreePath) : null;
         let preGitStatus: string | null = null;
@@ -3985,6 +4023,9 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
               ...(deps.antigravitySessionsDir
                 ? { antigravitySessionsDir: deps.antigravitySessionsDir }
                 : {}),
+              ...(deps.antigravityOrcaSessionsDir
+                ? { antigravityOrcaSessionsDir: deps.antigravityOrcaSessionsDir }
+                : {}),
             });
           } catch {
             bootMeta = null;
@@ -4011,9 +4052,18 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         } else if (gitChanged) {
           bootstrapUnexpectedActivityReason = 'bootstrap_git_status_changed';
         }
+        }
       }
 
-      if (bootstrapUnexpectedActivityReason) {
+      if (bootstrapPreBlockUnavailable) {
+        postLaunchVerification = {
+          ok: false,
+          mismatches: [],
+          missingRequiredFields: ['bootstrap_preblock_unavailable'],
+          verificationLevel: 'unverified',
+          checkedFields: ['bootstrap_safety'],
+        };
+      } else if (bootstrapUnexpectedActivityReason) {
         postLaunchVerification = {
           ok: false,
           mismatches: [`bootstrap_unexpected_activity:${bootstrapUnexpectedActivityReason}`],
