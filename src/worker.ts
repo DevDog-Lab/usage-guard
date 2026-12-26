@@ -151,9 +151,12 @@ import {
 import { createUnknownIdentity, resolveLaunchIdentity } from './core/identity.ts';
 import { pruneExpiredOverrides } from './core/overrides.ts';
 import {
+  buildTemporalConditions,
   DEFAULT_PILOT_METRICS_DIR,
   PilotTelemetryRecorder,
+  sanitizeActiveTaskTitles,
   type CoordinatorAttribution,
+  type PilotTelemetryConditions,
   type PilotTelemetryProviderUsage,
 } from './core/pilot-telemetry.ts';
 import { evaluateTargetPolicy } from './core/policy.ts';
@@ -6073,8 +6076,29 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         };
       };
 
+      let cachedWorkersRes: StrictListResult<OrchestrationWorkerSnapshot> | null = null;
+      let cachedSessionsRes: StrictListResult<{
+        orcaSessionId: string;
+        state: string | null;
+        worktreeId?: string | null;
+        paneKey?: string | null;
+      }> | null = null;
+      const getTickWorkersAndSessionsStrict = async () => {
+        if (!hasStrictLists) return null;
+        if (cachedWorkersRes === null || cachedSessionsRes === null) {
+          const [wRes, sRes] = await Promise.all([
+            deps.listWorkersStrict!(),
+            deps.listSessionsStrict!(),
+          ]);
+          cachedWorkersRes = wRes;
+          cachedSessionsRes = sRes;
+        }
+        return { wRes: cachedWorkersRes, sRes: cachedSessionsRes };
+      };
+
       const recordPilotTelemetrySafe = (params: {
         binding: CoordinatorGenerationBinding;
+        projectMode: 'observe_only' | 'dry_run' | 'active';
         resolution: CoordinatorObservationResolution;
         taskCounts: {
           readonly totalTasks: number | null;
@@ -6084,10 +6108,11 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           readonly pendingCount: number | null;
           readonly activeWorkersCount: number | null;
         };
+        tasksItems?: readonly OrchestrationTaskRecord[];
         advisory: RotationAdvisoryView | null;
       }): void => {
         try {
-          const { binding, resolution, taskCounts, advisory } = params;
+          const { binding, projectMode, resolution, taskCounts, tasksItems, advisory } = params;
           const canonicalRoot =
             resolveCanonicalProjectKey(
               { worktreeId: binding.worktreeId, projectId: binding.projectId },
@@ -6129,15 +6154,63 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
               resetsAt: w.resetsAt,
             })),
           }));
+          const resolvedProvider = obs?.correlation.provider ?? binding.provider;
+          const resolvedModel = obs?.correlation.model ?? binding.model;
+          const resolvedEffort = obs?.correlation.effort ?? binding.effort ?? null;
+          const providerPolicy = resolvedProvider
+            ? (deps.getProviderPolicy?.(resolvedProvider) ?? null)
+            : null;
+          const rateLimited = resolvedProvider
+            ? deps.isProviderRateLimited?.(resolvedProvider) === true
+            : false;
+          const inProgressTitles: string[] = [];
+          const pendingTitles: string[] = [];
+          for (const t of tasksItems ?? []) {
+            if (!t.title) continue;
+            const st = t.status.trim().toLowerCase();
+            if (st === 'in_progress' || st === 'running' || st === 'active' || st === 'working') {
+              inProgressTitles.push(t.title);
+            } else if (st === 'pending' || st === 'todo' || st === 'ready' || st === 'open' || st === 'queued') {
+              pendingTitles.push(t.title);
+            }
+          }
+          const activeTaskTitles = sanitizeActiveTaskTitles([
+            ...inProgressTitles,
+            ...pendingTitles,
+          ]);
+          const temporal = buildTemporalConditions(now);
+          const conditions: PilotTelemetryConditions = {
+            ...temporal,
+            projectMode,
+            migrationStatus: deps.getState().projectMigrations?.[canonicalRoot]?.status ?? null,
+            model: resolvedModel,
+            effort: resolvedEffort,
+            usageLimits: {
+              providerStopped: providerPolicy?.shouldStop === true,
+              quotaLatched: providerPolicy?.quotaLatched === true,
+              scheduleStopped: providerPolicy?.scheduleStopped === true,
+              rateLimited,
+              activeStopReasons: (providerPolicy?.activeStopReasons ?? []).map(
+                (r) => `${r.kind}:${r.code}`,
+              ),
+            },
+            workContext: {
+              workspaceName: canonicalRoot ? basename(canonicalRoot) || null : null,
+              runId: binding.runId,
+              activeTaskTitles,
+              activeWorkersCount: taskCounts.activeWorkersCount,
+            },
+          };
           pilotRecorder?.record({
             timestamp: now,
             projectId: canonicalRoot,
+            phase: 'production',
             attribution: resolution.attribution,
             sessionId: obs?.correlation.sessionId ?? null,
             harness: obs ? inferHarnessFromObservation(obs) ?? binding.harness : binding.harness,
-            provider: obs?.correlation.provider ?? binding.provider,
-            model: obs?.correlation.model ?? binding.model,
-            effort: obs?.correlation.effort ?? binding.effort ?? null,
+            provider: resolvedProvider,
+            model: resolvedModel,
+            effort: resolvedEffort,
             occupancy: {
               currentContextTokens: obs?.currentContextTokens ?? null,
               modelContextWindow: obs?.modelContextWindow ?? null,
@@ -6177,6 +6250,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
               count: otherSessions.length,
               sessions: otherSessions,
             },
+            conditions,
           });
         } catch {
           // Telemetry persistence is strictly fail-soft and must never interrupt guard ticks.
@@ -6239,12 +6313,60 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           projectId: binding.projectId,
           worktreeId: binding.worktreeId,
         });
-        if (!override || override.mode !== 'active') continue;
+        const effectiveMode = override?.mode ?? cgCfg.defaultMode ?? 'observe_only';
+        if (
+          effectiveMode !== 'observe_only' &&
+          effectiveMode !== 'dry_run' &&
+          effectiveMode !== 'active'
+        ) {
+          continue;
+        }
 
         const bindingKey = makeCoordinatorBindingKey(binding.projectId, binding.runId);
 
+        // Passive production telemetry collection for observe_only / dry_run projects:
+        // NEVER runs migrations, writes project files, adds advisories, triggers rotations, or calls AI.
+        if (effectiveMode === 'observe_only' || effectiveMode === 'dry_run') {
+          let workersItems: readonly OrchestrationWorkerSnapshot[] = [];
+          let sessionsItems: readonly {
+            orcaSessionId: string;
+            state: string | null;
+            worktreeId?: string | null;
+            paneKey?: string | null;
+          }[] = [];
+          let tasksItems: readonly OrchestrationTaskRecord[] = [];
+          let allStrictOk = false;
+
+          if (hasStrictLists) {
+            const [wsRes, tRes] = await Promise.all([
+              getTickWorkersAndSessionsStrict(),
+              deps.listRunTasksStrict!(binding.runId),
+            ]);
+            if (wsRes?.wRes.ok) workersItems = wsRes.wRes.items;
+            if (wsRes?.sRes.ok) sessionsItems = wsRes.sRes.items;
+            if (tRes.ok) tasksItems = tRes.items;
+            allStrictOk = Boolean(wsRes?.wRes.ok && wsRes?.sRes.ok && tRes.ok);
+          }
+
+          const resolution = resolveCoordinatorObservation(
+            binding,
+            latestObservations,
+            buildAttributionOptions(binding, workersItems, sessionsItems),
+          );
+          const taskCounts = computeTaskStats(binding.runId, workersItems, tasksItems, allStrictOk);
+          recordPilotTelemetrySafe({
+            binding,
+            projectMode: effectiveMode,
+            resolution,
+            taskCounts,
+            tasksItems,
+            advisory: null,
+          });
+          continue;
+        }
+
         // Read-only advisory evaluation when auto-rotation is disabled (pending upstream hard fence)
-        if (override.allowAutoRotation !== true) {
+        if (override?.allowAutoRotation !== true) {
           let workersItems: readonly OrchestrationWorkerSnapshot[] = [];
           let sessionsItems: readonly {
             orcaSessionId: string;
@@ -6257,17 +6379,16 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           let allStrictOk = false;
 
           if (hasStrictLists) {
-            const [wRes, sRes, tRes, gRes] = await Promise.all([
-              deps.listWorkersStrict!(),
-              deps.listSessionsStrict!(),
+            const [wsRes, tRes, gRes] = await Promise.all([
+              getTickWorkersAndSessionsStrict(),
               deps.listRunTasksStrict!(binding.runId),
               deps.listRunGatesStrict!(binding.runId),
             ]);
-            if (wRes.ok) workersItems = wRes.items;
-            if (sRes.ok) sessionsItems = sRes.items;
+            if (wsRes?.wRes.ok) workersItems = wsRes.wRes.items;
+            if (wsRes?.sRes.ok) sessionsItems = wsRes.sRes.items;
             if (tRes.ok) tasksItems = tRes.items;
             if (gRes.ok) gatesItems = gRes.items;
-            allStrictOk = wRes.ok && sRes.ok && tRes.ok && gRes.ok;
+            allStrictOk = Boolean(wsRes?.wRes.ok && wsRes?.sRes.ok && tRes.ok && gRes.ok);
           }
 
           const resolution = resolveCoordinatorObservation(
@@ -6280,8 +6401,10 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           if (!obs) {
             recordPilotTelemetrySafe({
               binding,
+              projectMode: 'active',
               resolution,
               taskCounts,
+              tasksItems,
               advisory: advisoryRecommendations.get(bindingKey) ?? null,
             });
             continue;
@@ -6385,8 +6508,10 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
 
           recordPilotTelemetrySafe({
             binding,
+            projectMode: 'active',
             resolution,
             taskCounts,
+            tasksItems,
             advisory: advisoryView,
           });
           continue;
@@ -6421,13 +6546,14 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         const hasSwitchPolicy = effectiveSwitchRules.some((r) => r.enabled) || switchOrigin !== null;
         if (!gate.allowed && !hasSwitchPolicy) continue;
 
-        const [wRes, sRes, tRes, gRes] = await Promise.all([
-          deps.listWorkersStrict!(),
-          deps.listSessionsStrict!(),
+        const [wsRes, tRes, gRes] = await Promise.all([
+          getTickWorkersAndSessionsStrict(),
           deps.listRunTasksStrict!(binding.runId),
           deps.listRunGatesStrict!(binding.runId),
         ]);
-        if (!wRes.ok || !sRes.ok || !tRes.ok || !gRes.ok) continue;
+        const wRes = wsRes?.wRes;
+        const sRes = wsRes?.sRes;
+        if (!wRes?.ok || !sRes?.ok || !tRes.ok || !gRes.ok) continue;
 
         const resolution = resolveCoordinatorObservation(
           binding,
@@ -6437,8 +6563,10 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         const obs = resolution.observation;
         recordPilotTelemetrySafe({
           binding,
+          projectMode: 'active',
           resolution,
           taskCounts: computeTaskStats(binding.runId, wRes.items, tRes.items, true),
+          tasksItems: tRes.items,
           advisory: null,
         });
         if (!obs && !hasSwitchPolicy) continue;

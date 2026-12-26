@@ -21,6 +21,7 @@ import {
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
+import { redactSensitiveText } from './audit.ts';
 
 export const PILOT_TELEMETRY_SCHEMA_VERSION = 1 as const;
 export const DEFAULT_PILOT_METRICS_DIR = join(
@@ -40,6 +41,50 @@ export type CoordinatorAttribution =
   | 'unique_workspace'
   | 'ambiguous_multi_session'
   | 'unobserved';
+
+export type LocalTimeBucket = '00-05' | '06-11' | '12-17' | '18-23';
+export type DayOfWeekLabel = 'Sun' | 'Mon' | 'Tue' | 'Wed' | 'Thu' | 'Fri' | 'Sat';
+
+export interface TemporalConditions {
+  readonly localTimezone: string;
+  readonly localDate: string; // YYYY-MM-DD in host local timezone
+  readonly dayOfWeek: DayOfWeekLabel;
+  readonly dayOfWeekIndex: number; // 0..6
+  readonly isWeekend: boolean;
+  readonly localHour: number; // 0..23
+  readonly timeBucket: LocalTimeBucket;
+}
+
+export interface PilotTelemetryConditions extends TemporalConditions {
+  readonly projectMode: 'observe_only' | 'dry_run' | 'active';
+  readonly migrationStatus: string | null;
+  readonly model: string | null;
+  readonly effort: string | null;
+  readonly usageLimits: {
+    readonly providerStopped: boolean;
+    readonly quotaLatched: boolean;
+    readonly scheduleStopped: boolean;
+    readonly rateLimited: boolean;
+    readonly activeStopReasons: readonly string[];
+  };
+  readonly workContext: {
+    readonly workspaceName: string | null;
+    readonly runId: string | null;
+    readonly activeTaskTitles: readonly string[]; // redacted, max 3 items, max 80 chars each
+    readonly activeWorkersCount: number | null;
+  };
+}
+
+export interface PilotTelemetryConditionsBreakdown {
+  readonly byDayOfWeek: Readonly<Record<string, number>>;
+  readonly byTimeBucket: Readonly<Record<string, number>>;
+  readonly byModelEffort: Readonly<Record<string, number>>;
+  readonly byProjectMode: Readonly<Record<string, number>>;
+  readonly quotaLimitedSamples: number;
+  readonly scheduleStoppedSamples: number;
+  readonly rateLimitedSamples: number;
+  readonly distinctConditionBuckets: number;
+}
 
 export interface PilotTelemetryOccupancy {
   readonly currentContextTokens: number | null;
@@ -130,7 +175,7 @@ export interface PilotTelemetrySample {
   readonly timestamp: number;
   readonly isoTime: string;
   readonly projectId: string;
-  readonly phase: 'post_adoption';
+  readonly phase: 'post_adoption' | 'production';
   readonly attribution: CoordinatorAttribution;
   readonly sessionId: string | null;
   readonly harness: string | null;
@@ -145,6 +190,7 @@ export interface PilotTelemetrySample {
   readonly advisory: PilotTelemetryAdvisory | null;
   readonly overhead: PilotTelemetryOverhead;
   readonly otherWorkspaceSessions: PilotTelemetryOtherWorkspaceSessions;
+  readonly conditions?: PilotTelemetryConditions;
 }
 
 export interface PilotTelemetryWatermark {
@@ -183,11 +229,13 @@ export interface PilotTelemetrySummary {
   readonly monitoringAiCalls: number;
   readonly ambiguousAttributionCount: number;
   readonly attributionBreakdown: Readonly<Record<CoordinatorAttribution, number>>;
+  readonly conditionsBreakdown: PilotTelemetryConditionsBreakdown;
 }
 
 export interface RecordPilotTelemetryInput {
   readonly timestamp: number;
   readonly projectId: string;
+  readonly phase?: 'post_adoption' | 'production';
   readonly attribution: CoordinatorAttribution;
   readonly sessionId: string | null;
   readonly harness: string | null;
@@ -215,6 +263,108 @@ export interface RecordPilotTelemetryInput {
     readonly monitoringAiCalls?: 0;
   };
   readonly otherWorkspaceSessions: PilotTelemetryOtherWorkspaceSessions;
+  readonly conditions?: PilotTelemetryConditions;
+}
+
+const DAY_OF_WEEK_LABELS: readonly DayOfWeekLabel[] = [
+  'Sun',
+  'Mon',
+  'Tue',
+  'Wed',
+  'Thu',
+  'Fri',
+  'Sat',
+];
+
+function classifyTimeBucket(localHour: number): LocalTimeBucket {
+  if (localHour < 6) return '00-05';
+  if (localHour < 12) return '06-11';
+  if (localHour < 18) return '12-17';
+  return '18-23';
+}
+
+/**
+ * Derives deterministic local calendar & time-bucket conditions from an epoch timestamp.
+ * Falls back to UTC if the requested or host timezone is unavailable.
+ */
+export function buildTemporalConditions(
+  timestampMs: number,
+  timezone?: string,
+): TemporalConditions {
+  const candidateTz =
+    (typeof timezone === 'string' && timezone.trim()) ||
+    Intl.DateTimeFormat().resolvedOptions().timeZone ||
+    'UTC';
+
+  let resolvedTz = candidateTz;
+  let dtf: Intl.DateTimeFormat;
+  try {
+    dtf = new Intl.DateTimeFormat('en-US', {
+      timeZone: resolvedTz,
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      weekday: 'short',
+      hour: '2-digit',
+      hourCycle: 'h23',
+    });
+  } catch {
+    resolvedTz = 'UTC';
+    dtf = new Intl.DateTimeFormat('en-US', {
+      timeZone: 'UTC',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      weekday: 'short',
+      hour: '2-digit',
+      hourCycle: 'h23',
+    });
+  }
+
+  const parts = dtf.formatToParts(new Date(timestampMs));
+  const partMap = new Map<string, string>();
+  for (const p of parts) {
+    partMap.set(p.type, p.value);
+  }
+
+  const year = partMap.get('year') ?? '1970';
+  const month = partMap.get('month') ?? '01';
+  const day = partMap.get('day') ?? '01';
+  const rawWeekday = partMap.get('weekday') ?? 'Thu';
+  const dowIdx = DAY_OF_WEEK_LABELS.indexOf(rawWeekday as DayOfWeekLabel);
+  const dayOfWeekIndex = dowIdx >= 0 ? dowIdx : 0;
+  const dayOfWeek = DAY_OF_WEEK_LABELS[dayOfWeekIndex]!;
+  const rawHour = Number(partMap.get('hour') ?? '0');
+  const localHour = Number.isFinite(rawHour) ? ((Math.floor(rawHour) % 24) + 24) % 24 : 0;
+
+  return {
+    localTimezone: resolvedTz,
+    localDate: `${year}-${month}-${day}`,
+    dayOfWeek,
+    dayOfWeekIndex,
+    isWeekend: dayOfWeekIndex === 0 || dayOfWeekIndex === 6,
+    localHour,
+    timeBucket: classifyTimeBucket(localHour),
+  };
+}
+
+/**
+ * Redacts secrets/emails, strips control characters, truncates each title to 80 chars,
+ * and caps the returned list to at most 3 items for telemetry hygiene.
+ */
+export function sanitizeActiveTaskTitles(titles: readonly string[]): readonly string[] {
+  const out: string[] = [];
+  for (const raw of titles) {
+    if (out.length >= 3) break;
+    if (typeof raw !== 'string') continue;
+    const cleaned = redactSensitiveText(raw)
+      .replace(/[\u0000-\u001f\u007f]+/g, ' ')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .slice(0, 80);
+    if (cleaned) out.push(cleaned);
+  }
+  return out;
 }
 
 export function sanitizeProjectSlug(rawName: string): string {
@@ -516,9 +666,35 @@ export function summarizePilotTelemetry(
     ambiguous_multi_session: 0,
     unobserved: 0,
   };
+  const byDayOfWeek: Record<string, number> = {};
+  const byTimeBucket: Record<string, number> = {};
+  const byModelEffort: Record<string, number> = {};
+  const byProjectMode: Record<string, number> = {};
+  const distinctBuckets = new Set<string>();
+  let quotaLimitedSamples = 0;
+  let scheduleStoppedSamples = 0;
+  let rateLimitedSamples = 0;
 
   for (const s of samples) {
     attributionBreakdown[s.attribution] = (attributionBreakdown[s.attribution] ?? 0) + 1;
+
+    const c = s.conditions;
+    const dayKey = c?.dayOfWeek ?? 'unknown';
+    const bucketKey = c?.timeBucket ?? 'unknown';
+    const modelKey = c?.model ?? s.model ?? 'unknown';
+    const effortKey = c?.effort ?? s.effort ?? 'null';
+    const modelEffortKey = `${modelKey}/${effortKey}`;
+    const modeKey = c?.projectMode ?? 'unknown';
+
+    byDayOfWeek[dayKey] = (byDayOfWeek[dayKey] ?? 0) + 1;
+    byTimeBucket[bucketKey] = (byTimeBucket[bucketKey] ?? 0) + 1;
+    byModelEffort[modelEffortKey] = (byModelEffort[modelEffortKey] ?? 0) + 1;
+    byProjectMode[modeKey] = (byProjectMode[modeKey] ?? 0) + 1;
+    distinctBuckets.add(`${dayKey}|${bucketKey}|${modelEffortKey}|${modeKey}`);
+
+    if (c?.usageLimits?.quotaLatched) quotaLimitedSamples += 1;
+    if (c?.usageLimits?.scheduleStopped) scheduleStoppedSamples += 1;
+    if (c?.usageLimits?.rateLimited) rateLimitedSamples += 1;
 
     if (isFiniteNonNeg(s.occupancy.currentContextTokens)) {
       occupancyValues.push(s.occupancy.currentContextTokens);
@@ -597,6 +773,16 @@ export function summarizePilotTelemetry(
     monitoringAiCalls: 0,
     ambiguousAttributionCount: attributionBreakdown.ambiguous_multi_session,
     attributionBreakdown,
+    conditionsBreakdown: {
+      byDayOfWeek,
+      byTimeBucket,
+      byModelEffort,
+      byProjectMode,
+      quotaLimitedSamples,
+      scheduleStoppedSamples,
+      rateLimitedSamples,
+      distinctConditionBuckets: distinctBuckets.size,
+    },
   };
 }
 
@@ -727,7 +913,7 @@ export class PilotTelemetryRecorder {
       timestamp: input.timestamp,
       isoTime: new Date(input.timestamp).toISOString(),
       projectId: input.projectId,
-      phase: 'post_adoption',
+      phase: input.phase ?? 'production',
       attribution: input.attribution,
       sessionId: input.sessionId,
       harness: input.harness,
@@ -759,6 +945,7 @@ export class PilotTelemetryRecorder {
         monitoringAiCalls: 0,
       },
       otherWorkspaceSessions: input.otherWorkspaceSessions,
+      ...(input.conditions ? { conditions: input.conditions } : {}),
     };
 
     if (!shouldWrite) {

@@ -32,6 +32,7 @@ const METHODOLOGICAL_CAVEATS = [
   'Pre- and post-adoption windows may differ in sample size, active hours, and task mix; treat small windows as directional only.',
   'mdReadApproxTokens is a Math.ceil(chars / 4) estimate and varies by tokenizer and language (e.g., CJK vs ASCII).',
   'intervalCacheHitRatio measures prefix cache reuse within each window, not absolute billed cost or quota burn.',
+  'Do not draw development policy or feature decisions from naive comparisons across differing measurement conditions (day-of-week, time-of-day, model/effort, quota/schedule/rate limits, or work context).',
 ];
 
 function parseArgs(argv) {
@@ -401,6 +402,14 @@ async function scanLedgerOverlay(ledgerPath, adoptionMs, nowMs) {
     ambiguous_multi_session: 0,
     unobserved: 0,
   };
+  const byDayOfWeek = {};
+  const byTimeBucket = {};
+  const byModelEffort = {};
+  const byProjectMode = {};
+  const distinctBuckets = new Set();
+  let quotaLimitedSamples = 0;
+  let scheduleStoppedSamples = 0;
+  let rateLimitedSamples = 0;
   let latestAdvisory = null;
   let latestProviderUsage = [];
 
@@ -427,6 +436,37 @@ async function scanLedgerOverlay(ledgerPath, adoptionMs, nowMs) {
       attributionBreakdown[attr] += 1;
     }
     if (attr === 'ambiguous_multi_session') ambiguousAttributionCount += 1;
+
+    const c = isRecord(s.conditions) ? s.conditions : null;
+    const dayKey = c && typeof c.dayOfWeek === 'string' && c.dayOfWeek ? c.dayOfWeek : 'unknown';
+    const bucketKey = c && typeof c.timeBucket === 'string' && c.timeBucket ? c.timeBucket : 'unknown';
+    const modelKey =
+      c && typeof c.model === 'string' && c.model
+        ? c.model
+        : typeof s.model === 'string' && s.model
+          ? s.model
+          : 'unknown';
+    const effortKey =
+      c && typeof c.effort === 'string' && c.effort
+        ? c.effort
+        : typeof s.effort === 'string' && s.effort
+          ? s.effort
+          : 'null';
+    const modelEffortKey = `${modelKey}/${effortKey}`;
+    const modeKey =
+      c && typeof c.projectMode === 'string' && c.projectMode ? c.projectMode : 'unknown';
+
+    byDayOfWeek[dayKey] = (byDayOfWeek[dayKey] ?? 0) + 1;
+    byTimeBucket[bucketKey] = (byTimeBucket[bucketKey] ?? 0) + 1;
+    byModelEffort[modelEffortKey] = (byModelEffort[modelEffortKey] ?? 0) + 1;
+    byProjectMode[modeKey] = (byProjectMode[modeKey] ?? 0) + 1;
+    distinctBuckets.add(`${dayKey}|${bucketKey}|${modelEffortKey}|${modeKey}`);
+
+    if (c && isRecord(c.usageLimits)) {
+      if (c.usageLimits.quotaLatched === true) quotaLimitedSamples += 1;
+      if (c.usageLimits.scheduleStopped === true) scheduleStoppedSamples += 1;
+      if (c.usageLimits.rateLimited === true) rateLimitedSamples += 1;
+    }
 
     if (isRecord(s.tasks)) {
       const cd = toNonNegNum(s.tasks.completedDelta);
@@ -465,6 +505,16 @@ async function scanLedgerOverlay(ledgerPath, adoptionMs, nowMs) {
     docOrgAiCalls,
     monitoringAiCalls,
     attributionBreakdown,
+    conditionsBreakdown: {
+      byDayOfWeek,
+      byTimeBucket,
+      byModelEffort,
+      byProjectMode,
+      quotaLimitedSamples,
+      scheduleStoppedSamples,
+      rateLimitedSamples,
+      distinctConditionBuckets: distinctBuckets.size,
+    },
     latestAdvisory,
     latestProviderUsage,
   };
@@ -528,6 +578,21 @@ function renderTextReport(report) {
       `  Doc-org AI calls:             ${fmtNum(l.docOrgAiCalls)}`,
       `  Monitoring AI calls:          ${fmtNum(l.monitoringAiCalls)}`,
     );
+    if (isRecord(l.conditionsBreakdown)) {
+      const cb = l.conditionsBreakdown;
+      lines.push(
+        '',
+        'Conditions Breakdown (do not compare across mismatched buckets)',
+        `  Distinct condition buckets:   ${fmtNum(cb.distinctConditionBuckets)}`,
+        `  By day of week:               ${JSON.stringify(cb.byDayOfWeek)}`,
+        `  By time bucket:               ${JSON.stringify(cb.byTimeBucket)}`,
+        `  By model/effort:              ${JSON.stringify(cb.byModelEffort)}`,
+        `  By project mode:              ${JSON.stringify(cb.byProjectMode)}`,
+        `  Quota-limited samples:        ${fmtNum(cb.quotaLimitedSamples)}`,
+        `  Schedule-stopped samples:     ${fmtNum(cb.scheduleStoppedSamples)}`,
+        `  Rate-limited samples:         ${fmtNum(cb.rateLimitedSamples)}`,
+      );
+    }
   }
 
   lines.push('', 'Methodological Caveats');

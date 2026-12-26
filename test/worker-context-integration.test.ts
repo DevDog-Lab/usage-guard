@@ -7789,9 +7789,10 @@ describe('unified coordinator auto-switching runtime integration', () => {
     assert.equal(none.observation, null);
   });
 
-  it('M1: reconcileRotations records pilot telemetry ONLY for opted-in active projects, fails closed on ambiguity, and resolves paneKey scratch_key', async () => {
+  it('N1: reconcileRotations records production telemetry for active & observe_only (skipping disabled), records conditions, batches strict lists once per tick, and fails closed on ambiguity', async () => {
     const projectActive = createTempDir('ug-m1-active-');
     const projectObs = createTempDir('ug-m1-obs-');
+    const projectDisabled = createTempDir('ug-m1-disabled-');
     const agyDir = createTempDir('ug-m1-agy-');
     const claudeDir = createTempDir('ug-m1-claude-');
     const codexDir = createTempDir('ug-m1-codex-');
@@ -7857,6 +7858,23 @@ describe('unified coordinator auto-switching runtime integration', () => {
       'utf8',
     );
 
+    const encDisabled = projectDisabled.replace(/[^a-zA-Z0-9]/g, '-');
+    mkdirSync(join(claudeDir, encDisabled), { recursive: true });
+    writeFileSync(
+      join(claudeDir, encDisabled, 'prov_disabled.jsonl'),
+      `${JSON.stringify({
+        type: 'assistant',
+        sessionId: 'prov_disabled',
+        timestamp: 1_800_000_000_000,
+        message: {
+          id: 'd_m1',
+          model: 'glm-5.3',
+          usage: { input_tokens: 500, output_tokens: 50, cache_read_input_tokens: 500 },
+        },
+      })}\n`,
+      'utf8',
+    );
+
     const rotationEngine = new GenerationRotationEngine();
     const audit = new AuditLogger({ nowFn: () => 1_800_000_000_000 });
     let state: PersistedGuardState = {
@@ -7864,6 +7882,8 @@ describe('unified coordinator auto-switching runtime integration', () => {
       config: { ...createDefaultPersistedState().config, dryRun: false },
     };
     let paneKeyToReturn: string | null = null;
+    let workersListCalls = 0;
+    let sessionsListCalls = 0;
     const nowMs = Date.now();
 
     const runtime = createContextGuardRuntime({
@@ -7874,7 +7894,7 @@ describe('unified coordinator auto-switching runtime integration', () => {
       persistState: async () => {},
       getAudit: () => audit,
       rotationEngine,
-      getAllowedWorkspaceRoots: () => [projectActive, projectObs],
+      getAllowedWorkspaceRoots: () => [projectActive, projectObs, projectDisabled],
       getSafetyFlagsForProject: () => ({
         manualPaused: false,
         legacyConflictActive: false,
@@ -7883,26 +7903,55 @@ describe('unified coordinator auto-switching runtime integration', () => {
         staleSafetyActive: false,
         dryRun: false,
       }),
-      listWorkersStrict: async () => ({ ok: true, items: [] }),
-      listSessionsStrict: async () => ({
-        ok: true,
-        items: [
-          {
-            orcaSessionId: 'orca_c1',
-            state: 'done',
-            worktreeId: `wt::${projectActive}`,
-            paneKey: paneKeyToReturn,
-          },
-          {
-            orcaSessionId: 'orca_obs',
-            state: 'done',
-            worktreeId: `wt::${projectObs}`,
-          },
-        ],
+      getProviderPolicy: () => ({
+        shouldStop: true,
+        activeStopReasons: [{ kind: 'quota', code: 'zai-glm:5h' }],
+        quotaLatched: true,
+        scheduleStopped: false,
       }),
-      listRunTasksStrict: async () => ({
+      isProviderRateLimited: () => false,
+      listWorkersStrict: async () => {
+        workersListCalls += 1;
+        return { ok: true, items: [] };
+      },
+      listSessionsStrict: async () => {
+        sessionsListCalls += 1;
+        return {
+          ok: true,
+          items: [
+            {
+              orcaSessionId: 'orca_c1',
+              state: 'done',
+              worktreeId: `wt::${projectActive}`,
+              paneKey: paneKeyToReturn,
+            },
+            {
+              orcaSessionId: 'orca_obs',
+              state: 'done',
+              worktreeId: `wt::${projectObs}`,
+            },
+            {
+              orcaSessionId: 'orca_disabled',
+              state: 'done',
+              worktreeId: `wt::${projectDisabled}`,
+            },
+          ],
+        };
+      },
+      listRunTasksStrict: async (runId) => ({
         ok: true,
-        items: [{ id: 't1', status: 'completed', title: 'Done', dependsOn: [] }],
+        items:
+          runId === 'run_active'
+            ? [
+                {
+                  id: 't1',
+                  status: 'in_progress',
+                  title: 'Ship N1 api_key=sk-secret1234567890 user@example.com',
+                  dependsOn: [],
+                },
+                { id: 't2', status: 'completed', title: 'Done', dependsOn: [] },
+              ]
+            : [{ id: 't3', status: 'pending', title: 'Observe task', dependsOn: [] }],
       }),
       listRunGatesStrict: async () => ({ ok: true, items: [] }),
       antigravitySessionsDir: agyDir,
@@ -7961,7 +8010,7 @@ describe('unified coordinator auto-switching runtime integration', () => {
       provider: 'zai-glm',
       accountFingerprint: 'default',
       model: 'glm-5.3',
-      effort: null,
+      effort: 'high',
       surface: 'chat',
       generation: 1,
       status: 'active',
@@ -7972,6 +8021,22 @@ describe('unified coordinator auto-switching runtime integration', () => {
       worktreeId: `wt::${projectObs}`,
       runId: 'run_obs',
       coordinatorSessionId: 'orca_obs',
+      coordinatorHandle: null,
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model: 'glm-5.3',
+      effort: null,
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: nowMs,
+    });
+    rotationEngine.registerCoordinatorBinding({
+      projectId: 'disabled-proj',
+      worktreeId: `wt::${projectDisabled}`,
+      runId: 'run_disabled',
+      coordinatorSessionId: 'orca_disabled',
       coordinatorHandle: null,
       harness: 'claude',
       provider: 'zai-glm',
@@ -7994,10 +8059,15 @@ describe('unified coordinator auto-switching runtime integration', () => {
       mode: 'observe_only',
       allowAutoRotation: false,
     });
+    await runtime.handleSetConfig({
+      projectId: 'disabled-proj',
+      mode: 'paused',
+      allowAutoRotation: false,
+    });
 
     runtime.collectObservations({
-      knownSessionIds: new Set(['orca_c1', 'orca_obs']),
-      knownWorkspacePaths: [projectActive, projectObs],
+      knownSessionIds: new Set(['orca_c1', 'orca_obs', 'orca_disabled']),
+      knownWorkspacePaths: [projectActive, projectObs, projectDisabled],
       claudeRoutedToZai: true,
       now: nowMs,
     });
@@ -8005,45 +8075,109 @@ describe('unified coordinator auto-switching runtime integration', () => {
     // Tick 1: NO paneKey -> ambiguous_multi_session -> fails closed (no bogus advisory from 145k sibling!)
     await runtime.reconcileRotations(nowMs, { tickDurationMs: 11.2 });
     assert.equal(runtime.buildSummary().advisoryRecommendations, undefined);
+    // Strict worker/session lists fetched ONCE per tick even with multiple bindings
+    assert.equal(workersListCalls, 1);
+    assert.equal(sessionsListCalls, 1);
 
     // Tick 2: WITH paneKey matching coordScratchHex -> resolves via scratch_key to prov_coord (9k tokens, 1 mdRead)
     paneKeyToReturn = coordPaneKey;
     await runtime.reconcileRotations(nowMs + 1_000, { tickDurationMs: 9.8 });
+    assert.equal(workersListCalls, 2);
+    assert.equal(sessionsListCalls, 2);
+
+    // Advisory recorded ONLY for active project with autoRotationDisabled: true
+    const advisories = runtime.buildSummary().advisoryRecommendations ?? [];
+    assert.equal(advisories.length, 1);
+    assert.equal(advisories[0]!.projectId, 'active-proj');
+    assert.equal(advisories[0]!.autoRotationDisabled, true);
 
     const index = JSON.parse(readFileSync(join(pilotDir, 'index.json'), 'utf8')) as Record<string, string>;
-    const activeKeys = Object.keys(index);
-    // Only opted-in active project recorded; observe_only project MUST NOT have a ledger
-    assert.equal(activeKeys.length, 1);
-    assert.equal(activeKeys[0], realpathSync(projectActive));
+    const recordedKeys = Object.keys(index).sort();
+    const expectedActiveKey = realpathSync(projectActive);
+    const expectedObsKey = realpathSync(projectObs);
+    const expectedDisabledKey = realpathSync(projectDisabled);
+    // active & observe_only recorded; disabled MUST NOT have a ledger
+    assert.deepEqual(recordedKeys, [expectedActiveKey, expectedObsKey].sort());
+    assert.equal(recordedKeys.includes(expectedDisabledKey), false);
 
-    const ndjsonPath = join(pilotDir, index[activeKeys[0]!]!);
-    const samples = readFileSync(ndjsonPath, 'utf8')
+    type RecordedSample = {
+      phase: string;
+      attribution: string;
+      sessionId: string | null;
+      occupancy: { currentContextTokens: number | null };
+      cumulative: { mdReadCalls: number | null; mdReadChars: number | null };
+      advisory: { autoRotationDisabled: boolean } | null;
+      overhead: { tickDurationMs: number | null; monitoringAiCalls: number };
+      otherWorkspaceSessions: { count: number };
+      conditions: {
+        dayOfWeek: string;
+        timeBucket: string;
+        projectMode: string;
+        model: string | null;
+        effort: string | null;
+        usageLimits: {
+          providerStopped: boolean;
+          quotaLatched: boolean;
+          scheduleStopped: boolean;
+          rateLimited: boolean;
+          activeStopReasons: string[];
+        };
+        workContext: {
+          workspaceName: string | null;
+          runId: string | null;
+          activeTaskTitles: string[];
+          activeWorkersCount: number | null;
+        };
+      };
+    };
+
+    const activeSamples = readFileSync(join(pilotDir, index[expectedActiveKey]!), 'utf8')
       .trim()
       .split('\n')
-      .map((l) => JSON.parse(l) as {
-        attribution: string;
-        sessionId: string | null;
-        occupancy: { currentContextTokens: number | null };
-        cumulative: { mdReadCalls: number | null; mdReadChars: number | null };
-        overhead: { tickDurationMs: number | null; monitoringAiCalls: number };
-        otherWorkspaceSessions: { count: number };
-      });
-    assert.equal(samples.length, 2);
+      .map((l) => JSON.parse(l) as RecordedSample);
+    assert.equal(activeSamples.length, 2);
 
-    assert.equal(samples[0]!.attribution, 'ambiguous_multi_session');
-    assert.equal(samples[0]!.sessionId, null);
-    assert.equal(samples[0]!.occupancy.currentContextTokens, null);
-    assert.equal(samples[0]!.otherWorkspaceSessions.count, 2);
-    assert.equal(samples[0]!.overhead.tickDurationMs, 11.2);
-    assert.equal(samples[0]!.overhead.monitoringAiCalls, 0);
+    assert.equal(activeSamples[0]!.phase, 'production');
+    assert.equal(activeSamples[0]!.attribution, 'ambiguous_multi_session');
+    assert.equal(activeSamples[0]!.sessionId, null);
+    assert.equal(activeSamples[0]!.occupancy.currentContextTokens, null);
+    assert.equal(activeSamples[0]!.otherWorkspaceSessions.count, 2);
+    assert.equal(activeSamples[0]!.overhead.tickDurationMs, 11.2);
+    assert.equal(activeSamples[0]!.overhead.monitoringAiCalls, 0);
+    assert.equal(activeSamples[0]!.conditions.projectMode, 'active');
+    assert.ok(activeSamples[0]!.conditions.dayOfWeek);
+    assert.ok(activeSamples[0]!.conditions.timeBucket);
+    assert.equal(activeSamples[0]!.conditions.effort, 'high');
+    assert.equal(activeSamples[0]!.conditions.usageLimits.quotaLatched, true);
+    assert.equal(activeSamples[0]!.conditions.usageLimits.providerStopped, true);
+    assert.deepEqual(activeSamples[0]!.conditions.usageLimits.activeStopReasons, ['quota:zai-glm:5h']);
+    assert.equal(activeSamples[0]!.conditions.workContext.activeTaskTitles.length, 1);
+    assert.equal(activeSamples[0]!.conditions.workContext.activeTaskTitles[0]!.includes('sk-secret'), false);
+    assert.equal(activeSamples[0]!.conditions.workContext.activeTaskTitles[0]!.includes('user@example.com'), false);
+    assert.equal(activeSamples[0]!.conditions.workContext.activeTaskTitles[0]!.includes('[REDACTED]'), true);
 
-    assert.equal(samples[1]!.attribution, 'scratch_key');
-    assert.equal(samples[1]!.sessionId, 'prov_coord');
-    assert.equal(samples[1]!.occupancy.currentContextTokens, 9_000);
-    assert.equal(samples[1]!.cumulative.mdReadCalls, 1);
-    assert.equal(samples[1]!.cumulative.mdReadChars, 200);
-    assert.equal(samples[1]!.otherWorkspaceSessions.count, 1);
-    assert.equal(samples[1]!.overhead.tickDurationMs, 9.8);
-    assert.equal(samples[1]!.overhead.monitoringAiCalls, 0);
+    assert.equal(activeSamples[1]!.phase, 'production');
+    assert.equal(activeSamples[1]!.attribution, 'scratch_key');
+    assert.equal(activeSamples[1]!.sessionId, 'prov_coord');
+    assert.equal(activeSamples[1]!.occupancy.currentContextTokens, 9_000);
+    assert.equal(activeSamples[1]!.cumulative.mdReadCalls, 1);
+    assert.equal(activeSamples[1]!.cumulative.mdReadChars, 200);
+    assert.equal(activeSamples[1]!.advisory?.autoRotationDisabled, true);
+    assert.equal(activeSamples[1]!.otherWorkspaceSessions.count, 1);
+    assert.equal(activeSamples[1]!.overhead.tickDurationMs, 9.8);
+    assert.equal(activeSamples[1]!.overhead.monitoringAiCalls, 0);
+
+    const obsSamples = readFileSync(join(pilotDir, index[expectedObsKey]!), 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as RecordedSample);
+    assert.equal(obsSamples.length, 2);
+    assert.equal(obsSamples[0]!.phase, 'production');
+    assert.equal(obsSamples[0]!.conditions.projectMode, 'observe_only');
+    assert.equal(obsSamples[0]!.advisory, null);
+    assert.equal(obsSamples[0]!.overhead.monitoringAiCalls, 0);
+    assert.deepEqual(obsSamples[0]!.conditions.workContext.activeTaskTitles, ['Observe task']);
+    // observe_only MUST NOT write any docs into the project directory
+    assert.equal(existsSync(join(projectObs, 'docs')), false);
   });
 });

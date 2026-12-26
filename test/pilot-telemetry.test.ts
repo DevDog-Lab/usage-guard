@@ -21,11 +21,14 @@ import {
 } from '../src/adapters/execution/orchestration-cli.ts';
 import {
   buildPilotLedgerFileName,
+  buildTemporalConditions,
   computeIntervalDelta,
   PilotTelemetryRecorder,
   rehydrateLastWatermarkFromFile,
+  sanitizeActiveTaskTitles,
   sanitizeProjectSlug,
   summarizePilotTelemetry,
+  type PilotTelemetryConditions,
   type PilotTelemetryCumulative,
   type PilotTelemetrySample,
   type PilotTelemetryWatermark,
@@ -657,7 +660,203 @@ describe('Pilot telemetry & multi-session attribution primitives', () => {
       { encoding: 'utf8' },
     );
     assert.match(textOut, /Methodological Caveats/);
+    assert.match(textOut, /differing measurement conditions/);
+    assert.match(textOut, /Conditions Breakdown/);
     assert.match(textOut, /Ambiguous attributions:\s+1/);
     assert.match(textOut, /Monitoring AI calls:\s+0/);
+    assert.equal(report.ledgerOverlay.conditionsBreakdown.distinctConditionBuckets, 1);
+    assert.equal(report.ledgerOverlay.conditionsBreakdown.byProjectMode.unknown, 2);
+  });
+
+  it('buildTemporalConditions derives deterministic local calendar and time buckets', () => {
+    const satMorning = buildTemporalConditions(Date.parse('2026-12-26T08:15:00+09:00'), 'Asia/Tokyo');
+    assert.deepEqual(satMorning, {
+      localTimezone: 'Asia/Tokyo',
+      localDate: '2026-12-26',
+      dayOfWeek: 'Sat',
+      dayOfWeekIndex: 6,
+      isWeekend: true,
+      localHour: 8,
+      timeBucket: '06-11',
+    });
+
+    const sunNight = buildTemporalConditions(Date.parse('2026-12-27T02:00:00+09:00'), 'Asia/Tokyo');
+    assert.equal(sunNight.dayOfWeek, 'Sun');
+    assert.equal(sunNight.dayOfWeekIndex, 0);
+    assert.equal(sunNight.isWeekend, true);
+    assert.equal(sunNight.localHour, 2);
+    assert.equal(sunNight.timeBucket, '00-05');
+
+    const monAfternoon = buildTemporalConditions(Date.parse('2026-12-28T13:30:00+09:00'), 'Asia/Tokyo');
+    assert.equal(monAfternoon.dayOfWeek, 'Mon');
+    assert.equal(monAfternoon.isWeekend, false);
+    assert.equal(monAfternoon.timeBucket, '12-17');
+
+    const monEvening = buildTemporalConditions(Date.parse('2026-12-28T20:00:00+09:00'), 'Asia/Tokyo');
+    assert.equal(monEvening.timeBucket, '18-23');
+
+    const invalidFallback = buildTemporalConditions(Date.parse('2026-12-28T10:00:00Z'), 'Invalid/Zone');
+    assert.equal(invalidFallback.localTimezone, 'UTC');
+    assert.equal(invalidFallback.localHour, 10);
+  });
+
+  it('sanitizeActiveTaskTitles redacts secrets/emails, strips control chars, and caps count & length', () => {
+    const sanitized = sanitizeActiveTaskTitles([
+      'Fix auth api_key=sk-supersecret1234567890\nfor user@example.com',
+      '   ',
+      'B'.repeat(120),
+      'Third task with Bearer abcdefghijklmnop',
+      'Fourth task must be dropped',
+    ]);
+    assert.equal(sanitized.length, 3);
+    assert.equal(sanitized[0]!.includes('sk-supersecret'), false);
+    assert.equal(sanitized[0]!.includes('user@example.com'), false);
+    assert.equal(sanitized[0]!.includes('\n'), false);
+    assert.equal(sanitized[0]!.includes('[REDACTED]'), true);
+    assert.equal(sanitized[1]!.length, 80);
+    assert.equal(sanitized[2]!.includes('abcdefghijklmnop'), false);
+    assert.equal(sanitized[2]!.includes('[REDACTED]'), true);
+  });
+
+  it('supports backward-compatible legacy samples without conditions and aggregates conditionsBreakdown', () => {
+    const dir = createTempDir('ug-legacy-compat-');
+    const file = join(dir, 'legacy.ndjson');
+    const legacySample: PilotTelemetrySample = {
+      schemaVersion: 1,
+      timestamp: 1_800_000_000_000,
+      isoTime: new Date(1_800_000_000_000).toISOString(),
+      projectId: '/repo/legacy',
+      phase: 'post_adoption',
+      attribution: 'scratch_key',
+      sessionId: 'sess_legacy',
+      harness: 'claude',
+      provider: 'zai-glm',
+      model: 'glm-5.3',
+      effort: null,
+      occupancy: { currentContextTokens: 10_000, modelContextWindow: 200_000, occupancyRatio: 0.05 },
+      cumulative: makeCumulative(),
+      interval: {
+        durationMs: null,
+        inputDelta: null,
+        outputDelta: null,
+        cacheReadDelta: null,
+        cacheWriteDelta: null,
+        totalDelta: null,
+        intervalCacheHitRatio: null,
+        compactionDelta: null,
+        mdReadCallsDelta: null,
+        mdReadCharsDelta: null,
+        mdReadApproxTokensDelta: null,
+        counterResetDetected: false,
+      },
+      providerUsage: [],
+      tasks: {
+        runId: 'r1',
+        totalTasks: 1,
+        completedCount: 0,
+        completedDelta: null,
+        failedCount: 0,
+        failedDelta: null,
+        inProgressCount: 1,
+        pendingCount: 0,
+        activeWorkersCount: 1,
+      },
+      advisory: null,
+      overhead: {
+        tickDurationMs: 5,
+        handoffSyncDurationMs: null,
+        zeroChangeSkips: 0,
+        zeroChangeSkipsDelta: null,
+        aiCallsMade: 0,
+        monitoringAiCalls: 0,
+      },
+      otherWorkspaceSessions: { count: 0, sessions: [] },
+    };
+    writeFileSync(file, `${JSON.stringify(legacySample)}\n`, 'utf8');
+    const rehydrated = rehydrateLastWatermarkFromFile(file);
+    assert.equal(rehydrated?.sessionId, 'sess_legacy');
+
+    const condActive: PilotTelemetryConditions = {
+      ...buildTemporalConditions(Date.parse('2026-12-26T19:00:00+09:00'), 'Asia/Tokyo'),
+      projectMode: 'active',
+      migrationStatus: 'migrated',
+      model: 'glm-5.4',
+      effort: 'high',
+      usageLimits: {
+        providerStopped: true,
+        quotaLatched: true,
+        scheduleStopped: false,
+        rateLimited: true,
+        activeStopReasons: ['quota:zai-glm:5h'],
+      },
+      workContext: {
+        workspaceName: 'usage-guard',
+        runId: 'r2',
+        activeTaskTitles: ['Ship N1'],
+        activeWorkersCount: 1,
+      },
+    };
+    const condObserve: PilotTelemetryConditions = {
+      ...buildTemporalConditions(Date.parse('2026-12-28T10:00:00+09:00'), 'Asia/Tokyo'),
+      projectMode: 'observe_only',
+      migrationStatus: null,
+      model: 'glm-5.4',
+      effort: 'medium',
+      usageLimits: {
+        providerStopped: false,
+        quotaLatched: false,
+        scheduleStopped: true,
+        rateLimited: false,
+        activeStopReasons: ['schedule:off_hours'],
+      },
+      workContext: {
+        workspaceName: 'other',
+        runId: 'r3',
+        activeTaskTitles: [],
+        activeWorkersCount: 0,
+      },
+    };
+
+    const prodA: PilotTelemetrySample = {
+      ...legacySample,
+      phase: 'production',
+      model: 'glm-5.4',
+      effort: 'high',
+      conditions: condActive,
+    };
+    const prodB: PilotTelemetrySample = {
+      ...legacySample,
+      phase: 'production',
+      model: 'glm-5.4',
+      effort: 'medium',
+      conditions: condObserve,
+    };
+
+    const summary = summarizePilotTelemetry([legacySample, prodA, prodB]);
+    assert.equal(summary.samplesCount, 3);
+    assert.deepEqual(summary.conditionsBreakdown.byDayOfWeek, {
+      unknown: 1,
+      Sat: 1,
+      Mon: 1,
+    });
+    assert.deepEqual(summary.conditionsBreakdown.byTimeBucket, {
+      unknown: 1,
+      '18-23': 1,
+      '06-11': 1,
+    });
+    assert.deepEqual(summary.conditionsBreakdown.byModelEffort, {
+      'glm-5.3/null': 1,
+      'glm-5.4/high': 1,
+      'glm-5.4/medium': 1,
+    });
+    assert.deepEqual(summary.conditionsBreakdown.byProjectMode, {
+      unknown: 1,
+      active: 1,
+      observe_only: 1,
+    });
+    assert.equal(summary.conditionsBreakdown.quotaLimitedSamples, 1);
+    assert.equal(summary.conditionsBreakdown.scheduleStoppedSamples, 1);
+    assert.equal(summary.conditionsBreakdown.rateLimitedSamples, 1);
+    assert.equal(summary.conditionsBreakdown.distinctConditionBuckets, 3);
   });
 });
