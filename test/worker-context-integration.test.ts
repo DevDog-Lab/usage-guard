@@ -7382,7 +7382,8 @@ describe('unified coordinator auto-switching runtime integration', () => {
     const projClaudeDir = join(claudeDir, encodedWs);
     mkdirSync(projClaudeDir, { recursive: true });
 
-    // Provider UUID differs completely from Orca session UUID (`orca_coord_uuid`)
+    // Provider UUID differs completely from Orca session UUID (`orca_coord_uuid`),
+    // and transient shell cwd drifted into an Orca chat-scratch directory.
     const providerUuid = 'provider-uuid-9999-live';
     writeFileSync(
       join(projClaudeDir, `${providerUuid}.jsonl`),
@@ -7390,7 +7391,7 @@ describe('unified coordinator auto-switching runtime integration', () => {
         JSON.stringify({
           type: 'assistant',
           sessionId: providerUuid,
-          cwd: projectDir,
+          cwd: '/tmp/orca-chat-scratch/9e2e2c8d/orch48',
           timestamp: nowMs - 1_000,
           message: {
             id: 'msg_live_1',

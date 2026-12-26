@@ -3630,7 +3630,9 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       fallbackWsPath: string,
       observedCwd: string | null,
     ): ContextObservation => {
-      const resolvedWs = normalizeObservationPath(observedCwd || fallbackWsPath);
+      // Prefer authoritative workspace root (e.g. ~/.claude/projects/<encoded-ws>) over transient
+      // shell cwd which can drift into Orca chat-scratch or nested subdirectories.
+      const resolvedWs = normalizeObservationPath(fallbackWsPath || observedCwd);
       if (!resolvedWs) return obs;
       const nextWorktreeId =
         obs.correlation.worktreeId && obs.correlation.worktreeId.trim()
