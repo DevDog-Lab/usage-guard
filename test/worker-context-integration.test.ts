@@ -8284,4 +8284,107 @@ describe('unified coordinator auto-switching runtime integration', () => {
     assert.equal(Object.keys(idx).some((k) => k.startsWith('run_')), false);
     assert.deepEqual(Object.keys(idx), [realProjectDir]);
   });
+
+  it('auto-prunes closed Orca workspace bindings and supports manual hideProject / addProject with store v2 persistence', async () => {
+    const nowMs = 1_800_000_000_000;
+    const openProj = realpathSync(createTempDir('ug-open-ws-'));
+    const closedProj = realpathSync(createTempDir('ug-closed-ws-'));
+    const manualProj = realpathSync(createTempDir('ug-manual-ws-'));
+    const pilotDir = createTempDir('ug-hide-add-pilot-');
+
+    const engine = new GenerationRotationEngine();
+    engine.registerCoordinatorBinding({
+      projectId: openProj,
+      projectName: 'open-proj',
+      workspaceName: 'main',
+      worktreeId: `wt::${openProj}`,
+      runId: 'run_open_1',
+      coordinatorSessionId: 'sess_open',
+      coordinatorHandle: null,
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model: 'glm-5.4',
+      effort: 'high',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: nowMs,
+    });
+    engine.registerCoordinatorBinding({
+      projectId: closedProj,
+      projectName: 'closed-proj',
+      workspaceName: 'main',
+      worktreeId: `wt::${closedProj}`,
+      runId: 'run_closed_1',
+      coordinatorSessionId: 'sess_closed_gone',
+      coordinatorHandle: null,
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model: 'glm-5.4',
+      effort: 'high',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: nowMs,
+    });
+
+    // 1. Auto-prune removes closed workspace binding whose session is gone, keeps open workspace
+    const pruned = engine.pruneClosedWorkspaceBindings(
+      new Set([openProj]),
+      new Set(['sess_open']),
+      new Set(),
+    );
+    assert.equal(pruned, 1);
+    assert.deepEqual(
+      engine.listCoordinatorBindings().map((b) => b.projectId),
+      [openProj],
+    );
+
+    // 2. Manual hideProject hides openProj, prunes its binding, stops telemetry, persists in store v2
+    const mem = createMemoryStorage();
+    const store = new PersistentGuardStore(mem.backend);
+    const audit = new AuditLogger({ nowFn: () => nowMs });
+    let state: PersistedGuardState = createDefaultPersistedState();
+    const runtime = createContextGuardRuntime({
+      getState: () => state,
+      setState: (next) => { state = next; },
+      persistState: async () => {
+        state = { ...state, auditEntries: audit.list() };
+        await store.save(state);
+      },
+      getAudit: () => audit,
+      rotationEngine: engine,
+      getAllowedWorkspaceRoots: () => [openProj, manualProj],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      buildDashboard: () => makeTestDashboard(runtime.buildSummary()),
+      pilotMetricsDir: pilotDir,
+      pilotMetricsMinIntervalMs: 0,
+      nowFn: () => nowMs,
+    });
+
+    await runtime.handleHideProject({ projectId: openProj });
+    assert.equal(state.config.contextGuard?.hiddenProjects?.includes(openProj), true);
+    assert.equal(engine.listCoordinatorBindings().length, 0);
+
+    // Store v2 reload preserves hiddenProjects & manualProjects cleanly
+    await runtime.handleAddProject({ projectRoot: manualProj });
+    const reloaded = await store.loadWithStatus();
+    assert.equal(reloaded.healthy, true);
+    assert.equal(reloaded.state.config.contextGuard?.hiddenProjects?.includes(openProj), true);
+    assert.equal(reloaded.state.config.contextGuard?.manualProjects?.includes(manualProj), true);
+
+    // Re-adding a previously hidden project removes it from hiddenProjects and pins it to manualProjects
+    await runtime.handleAddProject({ projectRoot: openProj });
+    assert.equal(state.config.contextGuard?.hiddenProjects?.includes(openProj), false);
+    assert.equal(state.config.contextGuard?.manualProjects?.includes(openProj), true);
+  });
 });

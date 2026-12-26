@@ -83,6 +83,7 @@ const overrideReasonAtom = atom<string>('');
 
 // Context Guard form atoms
 const ctxProjectPathAtom = atom<string>('');
+const ctxAddProjectPickAtom = atom<string>('');
 const ctxBudgetDraftAtom = atom<string>('');
 const ctxScEnabledAtom = atom<boolean | null>(null);
 const ctxScHarnessAtom = atom<string | null>(null);
@@ -358,8 +359,14 @@ const UI_TEXT = {
     ctxArchivedTasks: 'Archived Tasks',
     ctxEstSavings: 'Est. Doc Reduction',
     ctxMigrationCard: 'Projects & Doc Cleanup',
-    ctxMigrationDesc: 'Enable per project: ① Preview (Dry-Run) → ② Apply cleanup → restore anytime.',
-    ctxOtherFolderTitle: 'Preview Another Folder Path',
+    ctxMigrationDesc: 'Closed Orca workspaces disappear automatically. Remove or add projects anytime.',
+    ctxAddProjectTitle: 'Add Project',
+    ctxAddFromOrcaLabel: 'Choose from Orca Projects',
+    ctxAddByPathLabel: 'Or Enter Local Folder Path',
+    ctxAddProjectBtn: 'Add',
+    ctxNoAvailableOrcaProjects: 'All open Orca projects are already listed.',
+    ctxRemoveProjectBtn: 'Remove',
+    ctxRemoveProjectTooltip: 'Remove from this list (backups on disk are preserved; re-add anytime)',
     ctxProjectPathLabel: 'Project Folder Path',
     ctxDryRunBtn: 'Preview (Dry-Run)',
     ctxApplyBtn: 'Apply Cleanup',
@@ -687,8 +694,14 @@ const UI_TEXT = {
     ctxArchivedTasks: 'アーカイブ済みタスク',
     ctxEstSavings: '資料の削減見込み',
     ctxMigrationCard: 'プロジェクト別の資料整理・計測',
-    ctxMigrationDesc: '使うプロジェクトだけ段階的に有効化できます（①事前確認 → ②整理を適用 → いつでも復元可能）。',
-    ctxOtherFolderTitle: '別のフォルダを指定して事前確認',
+    ctxMigrationDesc: 'Orca で閉じたワークスペースは自動で消えます。手動での追加・除外も可能です。',
+    ctxAddProjectTitle: 'プロジェクトを追加',
+    ctxAddFromOrcaLabel: 'Orca のプロジェクトから選ぶ',
+    ctxAddByPathLabel: 'またはフォルダパスを指定して追加',
+    ctxAddProjectBtn: '追加',
+    ctxNoAvailableOrcaProjects: '追加できる未登録の Orca プロジェクトはありません。',
+    ctxRemoveProjectBtn: '一覧から外す',
+    ctxRemoveProjectTooltip: 'この一覧から外します（バックアップは保持され、いつでも再追加できます）',
     ctxProjectPathLabel: 'プロジェクトのフォルダパス',
     ctxDryRunBtn: '事前確認 (Dry-run)',
     ctxApplyBtn: '整理を適用',
@@ -2353,24 +2366,49 @@ export default function UsageGuardPanel() {
                 });
               }
             }
-            const allProjectKeys = Array.from(
-              new Set([
-                ...(cg?.discoveredProjects ?? []).map((p) => p.projectKey),
-                ...Object.keys(cgCfg.projectOverrides),
-                ...(cg?.migrations ?? []).map((m) => m.projectRoot),
-                ...(cg?.coordinatorBindings ?? [])
-                  .filter((b) => b.status !== 'retired')
-                  .map((b) => b.projectId),
-              ]),
-            ).sort((a, b) => {
-              const aActive = cgCfg.projectOverrides[a]?.mode === 'active' ? 0 : 1;
-              const bActive = cgCfg.projectOverrides[b]?.mode === 'active' ? 0 : 1;
-              if (aActive !== bActive) return aActive - bActive;
-              return a.localeCompare(b);
-            });
+            const hiddenSet = new Set(
+              (cgCfg.hiddenProjects ?? []).map((p) => p.trim().replace(/\/+$/, '')),
+            );
+            const manualSet = new Set(
+              (cgCfg.manualProjects ?? []).map((p) => p.trim().replace(/\/+$/, '')),
+            );
+            const availableOrcaProjects = cg?.availableOrcaProjects ?? [];
+            const rawAddPick = read(ctxAddProjectPickAtom);
+            const selectedAddPick =
+              availableOrcaProjects.some((p) => p.projectKey === rawAddPick)
+                ? rawAddPick
+                : (availableOrcaProjects[0]?.projectKey ?? '');
+            const discoveredList = cg?.discoveredProjects;
+            const rawCandidateKeys =
+              discoveredList !== undefined
+                ? [
+                    ...discoveredList.map((p) => p.projectKey),
+                    ...Array.from(manualSet),
+                  ]
+                : [
+                    ...Object.keys(cgCfg.projectOverrides),
+                    ...(cg?.migrations ?? []).map((m) => m.projectRoot),
+                    ...(cg?.coordinatorBindings ?? [])
+                      .filter((b) => b.status !== 'retired')
+                      .map((b) => b.projectId),
+                  ];
+            const allProjectKeys = Array.from(new Set(rawCandidateKeys))
+              .filter((k) => {
+                const norm = k.trim().replace(/\/+$/, '');
+                if (!norm || hiddenSet.has(norm)) return false;
+                if (!norm.startsWith('/') && /^run_[a-f0-9]+$/i.test(norm)) return false;
+                return true;
+              })
+              .sort((a, b) => {
+                const aActive = cgCfg.projectOverrides[a]?.mode === 'active' ? 0 : 1;
+                const bActive = cgCfg.projectOverrides[b]?.mode === 'active' ? 0 : 1;
+                if (aActive !== bActive) return aActive - bActive;
+                return a.localeCompare(b);
+              });
             const primaryProjectKeys = allProjectKeys.filter(
               (pk) =>
                 !isWorkerWorktreePath(pk) ||
+                manualSet.has(pk) ||
                 Boolean(cgCfg.projectOverrides[pk]) ||
                 Boolean(migByRoot.get(pk)),
             );
@@ -2684,6 +2722,21 @@ export default function UsageGuardPanel() {
                           {L.ctxRollbackBtn}
                         </Button>
                       ) : null}
+                      <Button
+                        size="xs"
+                        icon="remove"
+                        variant="ghost"
+                        tone="neutral"
+                        tooltip={L.ctxRemoveProjectTooltip}
+                        disabled={busy}
+                        onPress={() =>
+                          void callWorker('context.hideProject', {
+                            projectId: projKey,
+                          })
+                        }
+                      >
+                        {L.ctxRemoveProjectBtn}
+                      </Button>
                     </Row>
 
                     {applyHint && projMode !== 'observe_only' && projMode !== 'paused' ? (
@@ -2907,30 +2960,74 @@ export default function UsageGuardPanel() {
                       </Collapsible>
                     ) : null}
 
-                    <Collapsible title={L.ctxOtherFolderTitle} defaultOpen={false}>
-                      <Row gap="xs" align="end">
-                        <Box grow>
-                          <Input
-                            label={L.ctxProjectPathLabel}
-                            value={projectPathDraft}
-                            placeholder="/Volumes/Development/..."
-                            disabled={busy}
-                            onChange={(val) => set(ctxProjectPathAtom, val)}
-                          />
-                        </Box>
-                        <Button
-                          size="sm"
-                          variant="outline"
-                          disabled={busy || !projectPathDraft.trim()}
-                          onPress={() =>
-                            void callWorker('context.runMigrationDryRun', {
-                              projectRoot: projectPathDraft.trim(),
-                            })
-                          }
-                        >
-                          {L.ctxDryRunBtn}
-                        </Button>
-                      </Row>
+                    <Collapsible title={L.ctxAddProjectTitle} defaultOpen={false}>
+                      <Stack gap="sm">
+                        {availableOrcaProjects.length > 0 ? (
+                          <Row gap="xs" align="end">
+                            <Box grow>
+                              <Select
+                                label={L.ctxAddFromOrcaLabel}
+                                value={selectedAddPick}
+                                options={availableOrcaProjects.map((p) => ({
+                                  value: p.projectKey,
+                                  label:
+                                    p.workspaceName && p.workspaceName !== 'main' && p.workspaceName !== p.displayName
+                                      ? `${p.displayName} (${p.workspaceName})`
+                                      : p.displayName,
+                                }))}
+                                onChange={(val) => set(ctxAddProjectPickAtom, val)}
+                              />
+                            </Box>
+                            <Button
+                              size="sm"
+                              icon="add"
+                              variant="outline"
+                              tone="accent"
+                              disabled={busy || !selectedAddPick}
+                              onPress={() => {
+                                const target = selectedAddPick;
+                                if (!target) return;
+                                set(ctxAddProjectPickAtom, '');
+                                void callWorker('context.addProject', {
+                                  projectRoot: target,
+                                });
+                              }}
+                            >
+                              {L.ctxAddProjectBtn}
+                            </Button>
+                          </Row>
+                        ) : (
+                          <Text size="xs" muted>{L.ctxNoAvailableOrcaProjects}</Text>
+                        )}
+                        <Separator />
+                        <Row gap="xs" align="end">
+                          <Box grow>
+                            <Input
+                              label={L.ctxAddByPathLabel}
+                              value={projectPathDraft}
+                              placeholder="/Volumes/Development/..."
+                              disabled={busy}
+                              onChange={(val) => set(ctxProjectPathAtom, val)}
+                            />
+                          </Box>
+                          <Button
+                            size="sm"
+                            icon="add"
+                            variant="outline"
+                            disabled={busy || !projectPathDraft.trim()}
+                            onPress={() => {
+                              const target = projectPathDraft.trim();
+                              if (!target) return;
+                              set(ctxProjectPathAtom, '');
+                              void callWorker('context.addProject', {
+                                projectRoot: target,
+                              });
+                            }}
+                          >
+                            {L.ctxAddProjectBtn}
+                          </Button>
+                        </Row>
+                      </Stack>
                     </Collapsible>
                   </Stack>
                 </Card>

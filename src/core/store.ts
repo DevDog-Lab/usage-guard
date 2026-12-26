@@ -52,6 +52,8 @@ export interface ContextGuardConfig {
   readonly projectOverrides: Record<string, ProjectContextGuardOverride>;
   readonly semanticClassifier?: SemanticClassifierConfig;
   readonly switchRules?: readonly CoordinatorSwitchRule[];
+  readonly hiddenProjects?: readonly string[];
+  readonly manualProjects?: readonly string[];
 }
 
 export type ProjectMigrationStatus =
@@ -381,6 +383,19 @@ function hydrateContextGuardConfig(raw: unknown): ContextGuardConfig {
   }
   const globalClassifier = hydrateSemanticClassifierConfig(raw['semanticClassifier']);
   const globalSwitchRules = hydrateSwitchRules(raw['switchRules'], MAX_GLOBAL_SWITCH_RULES);
+  const hydrateProjectKeyList = (value: unknown): readonly string[] | undefined => {
+    if (!Array.isArray(value)) return undefined;
+    const seen = new Set<string>();
+    for (const item of value) {
+      if (typeof item !== 'string') continue;
+      const trimmed = item.trim();
+      if (!trimmed || seen.size >= 200) continue;
+      seen.add(trimmed);
+    }
+    return seen.size > 0 ? [...seen] : [];
+  };
+  const hiddenProjects = hydrateProjectKeyList(raw['hiddenProjects']);
+  const manualProjects = hydrateProjectKeyList(raw['manualProjects']);
   return {
     defaultMode: isContextGuardMode(raw['defaultMode']) ? raw['defaultMode'] : 'observe_only',
     softHandoffTokenBudget:
@@ -392,6 +407,8 @@ function hydrateContextGuardConfig(raw: unknown): ContextGuardConfig {
     projectOverrides,
     ...(globalClassifier !== undefined ? { semanticClassifier: globalClassifier } : {}),
     ...(globalSwitchRules !== undefined ? { switchRules: globalSwitchRules } : {}),
+    ...(hiddenProjects !== undefined ? { hiddenProjects } : {}),
+    ...(manualProjects !== undefined ? { manualProjects } : {}),
   };
 }
 
@@ -595,6 +612,14 @@ function validateV2Shape(raw: Record<string, unknown>): boolean {
         if (!Array.isArray(cg['switchRules'])) return false;
         for (const r of cg['switchRules']) {
           if (validateCoordinatorSwitchRule(r) === null) return false;
+        }
+      }
+      for (const listField of ['hiddenProjects', 'manualProjects'] as const) {
+        if (cg[listField] !== undefined) {
+          if (!Array.isArray(cg[listField]) || cg[listField].length > 200) return false;
+          for (const item of cg[listField]) {
+            if (typeof item !== 'string' || !item.trim()) return false;
+          }
         }
       }
       if (cg['projectOverrides'] !== undefined) {

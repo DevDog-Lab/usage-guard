@@ -1390,6 +1390,79 @@ export class GenerationRotationEngine {
     return binding;
   }
 
+  /**
+   * Prunes stale non-retired bindings whose Orca workspace is no longer open/present,
+   * while strictly preserving active rotations, live session bindings, manually pinned paths,
+   * and permanent `retiredRunIds` / `retiredSessionIds` safety fences.
+   */
+  pruneClosedWorkspaceBindings(
+    openWorkspacePaths: ReadonlySet<string>,
+    activeSessionIds: ReadonlySet<string>,
+    manualPinnedPaths: ReadonlySet<string>,
+  ): number {
+    const extractPath = (raw: string): string => {
+      const trimmed = raw.trim();
+      const idx = trimmed.indexOf('::');
+      const stripped = idx >= 0 ? trimmed.slice(idx + 2) : trimmed;
+      return stripped.replace(/\/+$/, '');
+    };
+    const openRotKeys = new Set<string>();
+    for (const rot of this.rotations.values()) {
+      if (rot.phase !== 'committed' && rot.phase !== 'rolled_back') {
+        openRotKeys.add(makeCoordinatorBindingKey(rot.projectId, rot.oldRunId));
+        if (rot.newRunId) {
+          openRotKeys.add(makeCoordinatorBindingKey(rot.projectId, rot.newRunId));
+        }
+      }
+    }
+    let removed = 0;
+    for (const [key, b] of this.bindings.entries()) {
+      if (b.status === 'retired') continue;
+      if (openRotKeys.has(key)) continue;
+      if (b.coordinatorSessionId && activeSessionIds.has(b.coordinatorSessionId)) continue;
+      const wsPath = extractPath(b.worktreeId) || extractPath(b.projectId);
+      if (!wsPath) continue;
+      if (openWorkspacePaths.has(wsPath) || manualPinnedPaths.has(wsPath)) continue;
+      this.bindings.delete(key);
+      removed += 1;
+    }
+    return removed;
+  }
+
+  /**
+   * Removes non-retired bindings matching a workspace path (used on `workspace.removed`
+   * or manual hide), skipping any binding with an active in-progress rotation.
+   */
+  removeCoordinatorBindingsForWorkspace(targetPaths: ReadonlySet<string>): number {
+    const extractPath = (raw: string): string => {
+      const trimmed = raw.trim();
+      const idx = trimmed.indexOf('::');
+      const stripped = idx >= 0 ? trimmed.slice(idx + 2) : trimmed;
+      return stripped.replace(/\/+$/, '');
+    };
+    const openRotKeys = new Set<string>();
+    for (const rot of this.rotations.values()) {
+      if (rot.phase !== 'committed' && rot.phase !== 'rolled_back') {
+        openRotKeys.add(makeCoordinatorBindingKey(rot.projectId, rot.oldRunId));
+        if (rot.newRunId) {
+          openRotKeys.add(makeCoordinatorBindingKey(rot.projectId, rot.newRunId));
+        }
+      }
+    }
+    let removed = 0;
+    for (const [key, b] of this.bindings.entries()) {
+      if (b.status === 'retired') continue;
+      if (openRotKeys.has(key)) continue;
+      const wsPath = extractPath(b.worktreeId);
+      const projPath = extractPath(b.projectId);
+      if ((wsPath && targetPaths.has(wsPath)) || (projPath && targetPaths.has(projPath))) {
+        this.bindings.delete(key);
+        removed += 1;
+      }
+    }
+    return removed;
+  }
+
   getCoordinatorBinding(projectId: string, runId: string): CoordinatorGenerationBinding | null {
     return this.bindings.get(makeCoordinatorBindingKey(projectId, runId)) ?? null;
   }

@@ -176,6 +176,7 @@ export interface ContextGuardDashboardSummary {
   readonly efficacy: ContextGuardEfficacyView;
   readonly availableModels?: Record<string, readonly AgentModelDescriptor[]>;
   readonly discoveredProjects?: readonly DiscoveredProjectView[];
+  readonly availableOrcaProjects?: readonly DiscoveredProjectView[];
   readonly switchRules?: readonly CoordinatorSwitchRule[];
   readonly switchOrigins?: readonly SwitchOriginRecord[];
   readonly switchHistory?: readonly SwitchHistoryEntry[];

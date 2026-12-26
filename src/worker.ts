@@ -1248,6 +1248,9 @@ export function compactDashboardForPanel(
       ...(cg.advisoryRecommendations
         ? { advisoryRecommendations: cg.advisoryRecommendations.slice(-20) }
         : {}),
+      ...(cg.availableOrcaProjects
+        ? { availableOrcaProjects: cg.availableOrcaProjects.slice(0, 40) }
+        : {}),
     };
     current = {
       ...current,
@@ -1261,6 +1264,7 @@ export function compactDashboardForPanel(
       ...cg,
       ...(cg.switchHistory ? { switchHistory: [] } : {}),
       ...(cg.discoveredProjects ? { discoveredProjects: [] } : {}),
+      ...(cg.availableOrcaProjects ? { availableOrcaProjects: [] } : {}),
       ...(cg.switchRules ? { switchRules: [] } : {}),
       ...(cg.advisoryRecommendations ? { advisoryRecommendations: [] } : {}),
     };
@@ -2229,6 +2233,8 @@ export interface ContextGuardRuntimeDeps {
   readonly getAvailableModels?: () => Record<string, readonly AgentModelDescriptor[]>;
   /** Optional discovered projects catalog for unified panel opt-in rows. */
   readonly getDiscoveredProjects?: () => readonly DiscoveredProjectView[];
+  /** Optional available Orca projects/workspaces catalog for manual add picker. */
+  readonly getAvailableOrcaProjects?: () => readonly DiscoveredProjectView[];
   /** Optional Orca Run objective lookup for deterministic handoff enrichment. */
   readonly getRunObjective?: (runId: string) => Promise<string | null>;
   /**
@@ -2346,6 +2352,8 @@ export interface ContextGuardRuntime {
     options?: { readonly tickDurationMs?: number },
   ) => Promise<void>;
   readonly handleSetConfig: (input: unknown) => Promise<DashboardSnapshot>;
+  readonly handleHideProject: (input: unknown) => Promise<DashboardSnapshot>;
+  readonly handleAddProject: (input: unknown) => Promise<DashboardSnapshot>;
   readonly handleRunMigrationDryRun: (input: unknown) => Promise<{
     readonly dashboard: DashboardSnapshot;
     readonly dryRunPlanSummary: MigrationDryRunSummary;
@@ -3279,6 +3287,31 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     };
   };
 
+  const isProjectHidden = (
+    cgCfg: ContextGuardConfig,
+    candidate: string | null | undefined,
+  ): boolean => {
+    const hidden = cgCfg.hiddenProjects;
+    if (!hidden || hidden.length === 0 || !candidate) return false;
+    const raw = extractWorkspacePathFromWorktreeId(candidate) ?? candidate.trim();
+    if (!raw) return false;
+    const normRaw = normalizeObservationPath(raw) || raw.replace(/\/+$/, '');
+    let canonRaw = normRaw;
+    try {
+      if (isAbsolute(raw)) canonRaw = realpathSync(raw).replace(/\/+$/, '');
+    } catch {
+      // ignore missing path
+    }
+    for (const h of hidden) {
+      const hTrim = h.trim().replace(/\/+$/, '');
+      if (!hTrim) continue;
+      if (hTrim === raw || hTrim === normRaw || hTrim === canonRaw) return true;
+      const hNorm = normalizeObservationPath(hTrim);
+      if (hNorm && (hNorm === normRaw || hNorm === canonRaw)) return true;
+    }
+    return false;
+  };
+
   const reconcileProjectHandoffs = async (now: number): Promise<void> => {
     if (handoffReconcileInFlight) return;
     handoffReconcileInFlight = true;
@@ -3289,9 +3322,11 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       const seenRoots = new Set<string>();
       for (const [overrideKey, override] of Object.entries(cgCfg.projectOverrides)) {
         if (override.mode !== 'active' || override.approvedMigration !== true) continue;
+        if (isProjectHidden(cgCfg, overrideKey)) continue;
         const rawCandidate = extractWorkspacePathFromWorktreeId(overrideKey) ?? overrideKey;
         const check = validateAllowedProjectRoot(rawCandidate, allowedRoots);
         if (!check.ok || !check.realPath) continue;
+        if (isProjectHidden(cgCfg, check.realPath)) continue;
         if (seenRoots.has(check.realPath)) continue;
         seenRoots.add(check.realPath);
         await syncSingleProjectHandoff(check.realPath, now, { allowAutoMigrate: true });
@@ -3299,6 +3334,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       // Also check bindings whose legacy projectId matches an opted-in override
       for (const binding of deps.rotationEngine.listCoordinatorBindings()) {
         if (binding.status === 'retired') continue;
+        if (isProjectHidden(cgCfg, binding.worktreeId || binding.projectId)) continue;
         const ov = resolveProjectOverride(cgCfg, {
           projectId: binding.projectId,
           worktreeId: binding.worktreeId,
@@ -3308,6 +3344,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         if (!rawPath) continue;
         const check = validateAllowedProjectRoot(rawPath, allowedRoots);
         if (!check.ok || !check.realPath || seenRoots.has(check.realPath)) continue;
+        if (isProjectHidden(cgCfg, check.realPath)) continue;
         seenRoots.add(check.realPath);
         await syncSingleProjectHandoff(check.realPath, now, { allowAutoMigrate: true });
       }
@@ -4047,6 +4084,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
 
     const availableModels = deps.getAvailableModels?.();
     const discoveredProjects = deps.getDiscoveredProjects?.();
+    const availableOrcaProjects = deps.getAvailableOrcaProjects?.();
     const switchRules = buildAllConfiguredSwitchRules(cgCfg);
     const switchOrigins = Object.values(exported.switchOrigins ?? {});
     const rawSwitchHistory = exported.switchHistory ?? [];
@@ -4067,6 +4105,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       },
       ...(availableModels && Object.keys(availableModels).length > 0 ? { availableModels } : {}),
       ...(discoveredProjects ? { discoveredProjects } : {}),
+      ...(availableOrcaProjects && availableOrcaProjects.length > 0 ? { availableOrcaProjects } : {}),
       switchRules,
       switchOrigins,
       switchHistory,
@@ -6308,6 +6347,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       for (const binding of allBindings) {
         if (binding.status !== 'active') continue;
         if (deps.rotationEngine.isRunRetired(binding.runId)) continue;
+        if (isProjectHidden(cgCfg, binding.worktreeId || binding.projectId)) continue;
         const hasOpenRotation = activeRotations.some(
           (r) =>
             r.projectId === binding.projectId &&
@@ -7794,6 +7834,131 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     };
   };
 
+  const handleHideProject: ContextGuardRuntime['handleHideProject'] = async (input) => {
+    const now = nowFn();
+    const req = (input && typeof input === 'object' ? input : {}) as { projectId?: unknown };
+    const rawId = typeof req.projectId === 'string' ? req.projectId.trim() : '';
+    if (!rawId) {
+      throw new Error('projectId is required');
+    }
+    const stripped = (extractWorkspacePathFromWorktreeId(rawId) ?? rawId).replace(/\/+$/, '');
+    let canonical = stripped;
+    try {
+      if (isAbsolute(stripped)) canonical = realpathSync(stripped).replace(/\/+$/, '');
+    } catch {
+      // Path may already be deleted from disk — keep normalized raw path
+    }
+    const targetPaths = new Set<string>([rawId, stripped, canonical].filter(Boolean));
+
+    const state = deps.getState();
+    const current = getContextGuardConfig(state);
+    const nextHidden = Array.from(
+      new Set([...(current.hiddenProjects ?? []), canonical]),
+    ).slice(-200);
+    const nextManual = (current.manualProjects ?? []).filter(
+      (p) => !targetPaths.has(p.trim().replace(/\/+$/, '')),
+    );
+    const nextCg: ContextGuardConfig = {
+      ...current,
+      hiddenProjects: nextHidden,
+      manualProjects: nextManual,
+    };
+
+    // Prune stale non-active bindings for this project (never deletes retiredRunIds/retiredSessionIds or backup files)
+    deps.rotationEngine.removeCoordinatorBindingsForWorkspace(targetPaths);
+    for (const key of Array.from(advisoryRecommendations.keys())) {
+      if (key.startsWith(`${canonical}::`) || key.startsWith(`${stripped}::`)) {
+        advisoryRecommendations.delete(key);
+        lastAdvisoryActionByKey.delete(key);
+      }
+    }
+
+    const exported = deps.rotationEngine.exportState();
+    deps.setState({
+      ...state,
+      config: {
+        ...state.config,
+        contextGuard: nextCg,
+      },
+      coordinatorGenerations: exported.coordinatorGenerations,
+      activeRotations: exported.activeRotations,
+      retiredRunIds: [...(exported.retiredRunIds ?? [])],
+      retiredSessionIds: [...(exported.retiredSessionIds ?? [])],
+    });
+    deps.getAudit().record({
+      eventKind: 'reconcile',
+      targetRef: basename(canonical) || canonical,
+      reasonCodes: ['context_project_hidden'],
+      outcome: `Removed project from Context list: ${basename(canonical) || canonical}`,
+      dryRun: state.config.dryRun,
+    });
+    await deps.persistState(now);
+    return deps.buildDashboard(now);
+  };
+
+  const handleAddProject: ContextGuardRuntime['handleAddProject'] = async (input) => {
+    const now = nowFn();
+    const req = (input && typeof input === 'object' ? input : {}) as { projectRoot?: unknown };
+    const rawRoot = typeof req.projectRoot === 'string' ? req.projectRoot.trim() : '';
+    if (!rawRoot) {
+      throw new Error('projectRoot is required');
+    }
+    const stripped = (extractWorkspacePathFromWorktreeId(rawRoot) ?? rawRoot).replace(/\/+$/, '');
+    if (!isAbsolute(stripped)) {
+      throw new Error('Project path must be an absolute local directory path');
+    }
+    let realPath: string;
+    try {
+      const ls = lstatSync(stripped);
+      if (ls.isSymbolicLink()) {
+        throw new Error('Symlink project paths are not allowed');
+      }
+      if (!ls.isDirectory()) {
+        throw new Error('Project path is not a directory');
+      }
+      realPath = realpathSync(stripped).replace(/\/+$/, '');
+    } catch (err) {
+      throw new Error(
+        `Invalid project directory: ${err instanceof Error ? err.message : String(err)}`,
+      );
+    }
+    const baseName = basename(realPath);
+    if (!baseName || isSecretFilename(baseName)) {
+      throw new Error('Refusing secret or invalid directory');
+    }
+
+    const matchSet = new Set<string>([rawRoot, stripped, realPath]);
+    const state = deps.getState();
+    const current = getContextGuardConfig(state);
+    const nextHidden = (current.hiddenProjects ?? []).filter(
+      (p) => !matchSet.has(p.trim().replace(/\/+$/, '')),
+    );
+    const nextManual = Array.from(
+      new Set([...(current.manualProjects ?? []), realPath]),
+    ).slice(-200);
+    const nextCg: ContextGuardConfig = {
+      ...current,
+      hiddenProjects: nextHidden,
+      manualProjects: nextManual,
+    };
+    deps.setState({
+      ...state,
+      config: {
+        ...state.config,
+        contextGuard: nextCg,
+      },
+    });
+    deps.getAudit().record({
+      eventKind: 'reconcile',
+      targetRef: baseName,
+      reasonCodes: ['context_project_added'],
+      outcome: `Added project to Context list: ${baseName}`,
+      dryRun: state.config.dryRun,
+    });
+    await deps.persistState(now);
+    return deps.buildDashboard(now);
+  };
+
   return {
     collectObservations,
     getObservations: () => latestObservations,
@@ -7801,6 +7966,8 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     reconcileProjectHandoffs,
     reconcileRotations,
     handleSetConfig,
+    handleHideProject,
+    handleAddProject,
     handleRunMigrationDryRun,
     handleApplyMigration,
     handleRollbackMigration,
@@ -8204,8 +8371,154 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     });
   }
 
+  interface OrcaWorkspaceRow {
+    readonly id: string;
+    readonly name: string;
+    readonly project: string | null;
+    readonly path: string;
+    readonly hostId: string | null;
+  }
+  interface OrcaProjectRow {
+    readonly id: string;
+    readonly name: string;
+    readonly path: string;
+    readonly hostId: string | null;
+    readonly hidden?: boolean;
+  }
+  let latestOrcaWorkspaces: readonly OrcaWorkspaceRow[] = [];
+  let orcaWorkspaceListComplete = false;
+  let latestOrcaProjects: readonly OrcaProjectRow[] = [];
+
+  function canonicalizeLocalPathSafe(raw: string): string {
+    const trimmed = raw.trim().replace(/\/+$/, '');
+    if (!trimmed) return '';
+    try {
+      if (isAbsolute(trimmed)) return realpathSync(trimmed).replace(/\/+$/, '');
+    } catch {
+      // Path may no longer exist on disk
+    }
+    return trimmed;
+  }
+
+  function buildHiddenPathSet(): ReadonlySet<string> {
+    const hidden = state.config.contextGuard?.hiddenProjects ?? [];
+    const set = new Set<string>();
+    for (const h of hidden) {
+      const trimmed = h.trim().replace(/\/+$/, '');
+      if (!trimmed) continue;
+      set.add(trimmed);
+      set.add(canonicalizeLocalPathSafe(trimmed));
+    }
+    return set;
+  }
+
+  function buildManualPinnedPathSet(): ReadonlySet<string> {
+    const manual = state.config.contextGuard?.manualProjects ?? [];
+    const hiddenSet = buildHiddenPathSet();
+    const set = new Set<string>();
+    for (const m of manual) {
+      const trimmed = m.trim().replace(/\/+$/, '');
+      if (!trimmed || !isAbsolute(trimmed)) continue;
+      try {
+        const ls = lstatSync(trimmed);
+        if (ls.isSymbolicLink() || !ls.isDirectory()) continue;
+        const real = realpathSync(trimmed).replace(/\/+$/, '');
+        if (hiddenSet.has(trimmed) || hiddenSet.has(real)) continue;
+        set.add(trimmed);
+        set.add(real);
+      } catch {
+        // Directory deleted from disk — do not treat as pinned
+      }
+    }
+    return set;
+  }
+
+  function buildOpenLocalWorkspacePathSet(): ReadonlySet<string> {
+    const set = new Set<string>();
+    for (const ws of latestOrcaWorkspaces) {
+      if (ws.hostId && ws.hostId !== 'local') continue;
+      const trimmed = ws.path.trim().replace(/\/+$/, '');
+      if (!trimmed || !isAbsolute(trimmed)) continue;
+      if (!existsSync(trimmed)) continue;
+      set.add(trimmed);
+      set.add(canonicalizeLocalPathSafe(trimmed));
+    }
+    return set;
+  }
+
+  async function refreshOrcaWorkspacesAndProjects(): Promise<void> {
+    try {
+      const wsRes = (await orca.host.call('workspace.list', { includeStatus: false })) as {
+        workspaces?: Array<{
+          id?: unknown;
+          name?: unknown;
+          project?: unknown;
+          path?: unknown;
+          hostId?: unknown;
+        }>;
+        truncated?: unknown;
+      } | null;
+      if (wsRes && Array.isArray(wsRes.workspaces)) {
+        const parsed: OrcaWorkspaceRow[] = [];
+        for (const row of wsRes.workspaces) {
+          if (typeof row?.path !== 'string' || !row.path.trim()) continue;
+          parsed.push({
+            id: typeof row.id === 'string' ? row.id : row.path,
+            name: typeof row.name === 'string' ? row.name : basename(row.path),
+            project: typeof row.project === 'string' ? row.project : null,
+            path: row.path.trim().replace(/\/+$/, ''),
+            hostId: typeof row.hostId === 'string' ? row.hostId : null,
+          });
+        }
+        latestOrcaWorkspaces = parsed;
+        orcaWorkspaceListComplete = wsRes.truncated !== true;
+      }
+    } catch {
+      // Fail-soft: preserve previous list and do not mark complete if unavailable
+    }
+
+    try {
+      const projRes = (await orca.host.call('project.list')) as {
+        projects?: Array<{
+          id?: unknown;
+          name?: unknown;
+          path?: unknown;
+          hostId?: unknown;
+          hidden?: unknown;
+        }>;
+      } | null;
+      if (projRes && Array.isArray(projRes.projects)) {
+        const parsed: OrcaProjectRow[] = [];
+        for (const row of projRes.projects) {
+          if (typeof row?.path !== 'string' || !row.path.trim()) continue;
+          parsed.push({
+            id: typeof row.id === 'string' ? row.id : row.path,
+            name: typeof row.name === 'string' ? row.name : basename(row.path),
+            path: row.path.trim().replace(/\/+$/, ''),
+            hostId: typeof row.hostId === 'string' ? row.hostId : null,
+            hidden: row.hidden === true,
+          });
+        }
+        latestOrcaProjects = parsed;
+      }
+    } catch {
+      // Fail-soft
+    }
+  }
+
   function getKnownWorkspaceRoots(): readonly string[] {
     const roots = new Set<string>();
+    for (const ws of latestOrcaWorkspaces) {
+      if (ws.hostId && ws.hostId !== 'local') continue;
+      if (ws.path) roots.add(ws.path);
+    }
+    for (const proj of latestOrcaProjects) {
+      if (proj.hostId && proj.hostId !== 'local') continue;
+      if (proj.path) roots.add(proj.path);
+    }
+    for (const p of buildManualPinnedPathSet()) {
+      roots.add(p);
+    }
     for (const c of latestCoordinators) {
       const p = extractWorkspacePathFromWorktreeId(c.worktreeId);
       if (p) roots.add(p);
@@ -8230,11 +8543,17 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
   function buildDiscoveredProjects(): readonly DiscoveredProjectView[] {
     const byKey = new Map<string, DiscoveredProjectView>();
     const allowedRoots = getKnownWorkspaceRoots();
+    const hiddenSet = buildHiddenPathSet();
+    const openWsSet = orcaWorkspaceListComplete ? buildOpenLocalWorkspacePathSet() : null;
+    const manualSet = buildManualPinnedPathSet();
+
     const upsert = (input: {
       worktreeId: string | null;
       projectName: string | null;
       workspaceName: string | null;
       fallbackId: string | null;
+      isManual?: boolean;
+      hasLiveSession?: boolean;
     }): void => {
       const key = resolveCanonicalProjectKey(
         { worktreeId: input.worktreeId, projectId: input.fallbackId ?? input.projectName },
@@ -8243,6 +8562,19 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       if (!key) return;
       // Never surface bare Orca run IDs (e.g. run_91e2a188f49e) as projects in the UI
       if (!isAbsolute(key) && /^run_[a-f0-9]+$/i.test(key.trim())) return;
+      const canonKey = canonicalizeLocalPathSafe(key);
+      if (hiddenSet.has(key) || hiddenSet.has(canonKey)) return;
+      if (
+        !input.isManual &&
+        !input.hasLiveSession &&
+        openWsSet !== null &&
+        !openWsSet.has(key) &&
+        !openWsSet.has(canonKey) &&
+        !manualSet.has(key) &&
+        !manualSet.has(canonKey)
+      ) {
+        return;
+      }
       const existing = byKey.get(key);
       const displayName =
         input.projectName?.trim() ||
@@ -8258,12 +8590,30 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       });
     };
 
+    for (const m of state.config.contextGuard?.manualProjects ?? []) {
+      const trimmed = m.trim().replace(/\/+$/, '');
+      if (!trimmed || !isAbsolute(trimmed) || !existsSync(trimmed)) continue;
+      const wsMatch = latestOrcaWorkspaces.find(
+        (w) => canonicalizeLocalPathSafe(w.path) === canonicalizeLocalPathSafe(trimmed),
+      );
+      const projMatch = latestOrcaProjects.find(
+        (p) => canonicalizeLocalPathSafe(p.path) === canonicalizeLocalPathSafe(trimmed),
+      );
+      upsert({
+        worktreeId: wsMatch?.id ?? null,
+        projectName: wsMatch?.project ?? projMatch?.name ?? basename(trimmed),
+        workspaceName: wsMatch?.name ?? null,
+        fallbackId: trimmed,
+        isManual: true,
+      });
+    }
     for (const c of latestCoordinators) {
       upsert({
         worktreeId: c.worktreeId,
         projectName: c.projectName,
         workspaceName: c.workspaceName,
         fallbackId: null,
+        hasLiveSession: c.state === 'working' || c.activeWorkerCount > 0,
       });
     }
     for (const s of latestStandaloneChats) {
@@ -8272,6 +8622,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         projectName: s.projectName,
         workspaceName: s.workspaceName,
         fallbackId: null,
+        hasLiveSession: s.state === 'working' || s.trackedByGuard,
       });
     }
     for (const b of rotationEngine.listCoordinatorBindings()) {
@@ -8290,9 +8641,57 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         projectName: w.projectName ?? null,
         workspaceName: w.workspaceName ?? null,
         fallbackId: null,
+        hasLiveSession: w.liveness === 'live' || w.outcome === 'in_progress',
       });
     }
     return Array.from(byKey.values()).sort((a, b) => a.projectKey.localeCompare(b.projectKey));
+  }
+
+  function buildAvailableOrcaProjects(): readonly DiscoveredProjectView[] {
+    const shownKeys = new Set(
+      buildDiscoveredProjects().map((p) => canonicalizeLocalPathSafe(p.projectKey)),
+    );
+    const byCanon = new Map<string, DiscoveredProjectView>();
+    const addCandidate = (
+      rawPath: string,
+      displayName: string | null,
+      workspaceName: string | null,
+      worktreeId: string | null,
+    ): void => {
+      const trimmed = rawPath.trim().replace(/\/+$/, '');
+      if (!trimmed || !isAbsolute(trimmed) || !existsSync(trimmed)) return;
+      const canon = canonicalizeLocalPathSafe(trimmed);
+      if (shownKeys.has(canon) || byCanon.has(canon)) return;
+      byCanon.set(canon, {
+        projectKey: canon,
+        displayName: displayName?.trim() || basename(canon),
+        workspaceName: workspaceName?.trim() || null,
+        worktreeId,
+      });
+    };
+
+    for (const proj of latestOrcaProjects) {
+      if (proj.hostId && proj.hostId !== 'local') continue;
+      if (proj.hidden) continue;
+      addCandidate(proj.path, proj.name, 'main', null);
+    }
+    for (const ws of latestOrcaWorkspaces) {
+      if (ws.hostId && ws.hostId !== 'local') continue;
+      addCandidate(ws.path, ws.project ?? basename(ws.path), ws.name, ws.id);
+    }
+    // Also surface any hidden local projects that still exist on disk so the user can re-add them in 1 click
+    for (const h of state.config.contextGuard?.hiddenProjects ?? []) {
+      addCandidate(h, basename(h), null, null);
+    }
+
+    return Array.from(byCanon.values())
+      .sort((a, b) => {
+        const aWt = a.projectKey.includes('/worktree/') ? 1 : 0;
+        const bWt = b.projectKey.includes('/worktree/') ? 1 : 0;
+        if (aWt !== bWt) return aWt - bWt;
+        return a.displayName.localeCompare(b.displayName);
+      })
+      .slice(0, 60);
   }
 
   function getSafetyFlagsForProject(projectId: string | null, runId: string | null) {
@@ -8462,6 +8861,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     },
     getAvailableModels: () => ({ ...availableModelsCache }),
     getDiscoveredProjects: () => buildDiscoveredProjects(),
+    getAvailableOrcaProjects: () => buildAvailableOrcaProjects(),
     getRunObjective: (runId) => orchBridge.getRunObjective(runId),
     // Option B runtime hooks (real Orca CLI bridge). A thrown error is definitive ONLY when Orca
     // answered with a JSON error; timeouts / transport errors stay ambiguous and are never retried.
@@ -9224,6 +9624,19 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
                 updatedAt: nowWall,
               };
               rotationEngine.registerCoordinatorBinding(binding);
+            }
+
+            // Refresh open Orca workspaces/projects and auto-prune bindings for closed/deleted workspaces
+            await refreshOrcaWorkspacesAndProjects();
+            if (orcaWorkspaceListComplete) {
+              const openWsSet = buildOpenLocalWorkspacePathSet();
+              const manualPinnedSet = buildManualPinnedPathSet();
+              const activeSessionIds = new Set<string>(sessions.keys());
+              rotationEngine.pruneClosedWorkspaceBindings(
+                openWsSet,
+                activeSessionIds,
+                manualPinnedSet,
+              );
             }
 
             // Preserve persistent non-retired bindings even when activeWorkerCount === 0 (Gap #1)
@@ -10479,6 +10892,12 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       orca.panels.handle('context.setConfig', (input) =>
         contextGuardRuntime.handleSetConfig(input),
       ),
+      orca.panels.handle('context.hideProject', (input) =>
+        contextGuardRuntime.handleHideProject(input),
+      ),
+      orca.panels.handle('context.addProject', (input) =>
+        contextGuardRuntime.handleAddProject(input),
+      ),
       orca.panels.handle('context.runMigrationDryRun', (input) =>
         contextGuardRuntime.handleRunMigrationDryRun(input),
       ),
@@ -10508,6 +10927,49 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       ),
     );
   }
+
+  // React immediately when a workspace is closed/deleted or created in Orca
+  disposables.push(
+    orca.events.on('workspace.removed', (ev) => {
+      const removedPath = typeof ev?.['path'] === 'string' ? ev['path'].trim().replace(/\/+$/, '') : '';
+      if (!removedPath) return;
+      const canonRemoved = canonicalizeLocalPathSafe(removedPath);
+      const removedSet = new Set<string>([removedPath, canonRemoved].filter(Boolean));
+      latestOrcaWorkspaces = latestOrcaWorkspaces.filter((w) => {
+        const wc = canonicalizeLocalPathSafe(w.path);
+        return !removedSet.has(w.path) && !removedSet.has(wc);
+      });
+      const pruned = rotationEngine.removeCoordinatorBindingsForWorkspace(removedSet);
+      latestCoordinators = latestCoordinators.filter((c) => {
+        const p = extractWorkspacePathFromWorktreeId(c.worktreeId);
+        if (!p) return true;
+        return !removedSet.has(p) && !removedSet.has(canonicalizeLocalPathSafe(p));
+      });
+      if (pruned > 0) {
+        const exported = rotationEngine.exportState();
+        state = {
+          ...state,
+          coordinatorGenerations: exported.coordinatorGenerations,
+          activeRotations: exported.activeRotations,
+          retiredRunIds: [...(exported.retiredRunIds ?? [])],
+          retiredSessionIds: [...(exported.retiredSessionIds ?? [])],
+        };
+        void persistState(Date.now()).catch(() => {});
+      }
+      if (orca.panels) {
+        orca.panels.post('dashboard.updated', buildDashboard(Date.now()));
+      }
+    }),
+    orca.events.on('workspace.created', () => {
+      void refreshOrcaWorkspacesAndProjects()
+        .then(() => {
+          if (orca.panels) {
+            orca.panels.post('dashboard.updated', buildDashboard(Date.now()));
+          }
+        })
+        .catch(() => {});
+    }),
+  );
 
   // Kick off the initial tick asynchronously so `activate()` always becomes ready
   // well within Orca's 10s worker startup readiness timeout even when CLI/network calls are slow.
