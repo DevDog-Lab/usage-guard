@@ -873,6 +873,74 @@ function inferAccountFingerprintFromUsage(
   return matched?.accountFingerprint?.trim() || null;
 }
 
+export const PANEL_DASHBOARD_MAX_AUDIT_ENTRIES = 100;
+export const PANEL_DASHBOARD_SOFT_MAX_BYTES = 200 * 1024; // comfortably under Orca's 256 KiB panels.post limit
+
+/**
+ * Ensures any DashboardSnapshot posted or returned to an Orca panel stays comfortably below
+ * Orca's 256 KiB `panels.post` payload ceiling while preserving active controls and configured overrides.
+ */
+export function compactDashboardForPanel(
+  snapshot: DashboardSnapshot,
+  maxBytes = PANEL_DASHBOARD_SOFT_MAX_BYTES,
+): DashboardSnapshot {
+  let current: DashboardSnapshot =
+    snapshot.auditEntries.length > PANEL_DASHBOARD_MAX_AUDIT_ENTRIES
+      ? {
+          ...snapshot,
+          auditEntries: snapshot.auditEntries.slice(-PANEL_DASHBOARD_MAX_AUDIT_ENTRIES),
+        }
+      : snapshot;
+
+  const byteLen = (v: DashboardSnapshot): number => Buffer.byteLength(JSON.stringify(v), 'utf8');
+  if (byteLen(current) <= maxBytes) return current;
+
+  for (const limit of [30, 10]) {
+    if (current.auditEntries.length > limit) {
+      current = { ...current, auditEntries: current.auditEntries.slice(-limit) };
+      if (byteLen(current) <= maxBytes) return current;
+    }
+  }
+
+  const discovered = current.contextGuard?.discoveredProjects;
+  if (current.contextGuard && discovered && discovered.length > 30) {
+    const keepKeys = new Set<string>([
+      ...Object.keys(current.contextGuard.config.projectOverrides),
+      ...current.contextGuard.coordinatorBindings
+        .filter((b) => b.status !== 'retired')
+        .map((b) => b.projectId),
+    ]);
+    const prioritized = [
+      ...discovered.filter((p) => keepKeys.has(p.projectKey)),
+      ...discovered
+        .filter((p) => !keepKeys.has(p.projectKey))
+        .slice(0, 30),
+    ];
+    current = {
+      ...current,
+      contextGuard: {
+        ...current.contextGuard,
+        discoveredProjects: prioritized,
+      },
+    };
+    if (byteLen(current) <= maxBytes) return current;
+  }
+
+  if (current.contextGuard) {
+    current = {
+      ...current,
+      auditEntries: current.auditEntries.slice(-5),
+      contextGuard: {
+        ...current.contextGuard,
+        rotations: current.contextGuard.rotations.slice(-10),
+        migrations: current.contextGuard.migrations.slice(-10),
+        observations: current.contextGuard.observations.slice(-20),
+      },
+    };
+  }
+  return current;
+}
+
 export function validateAllowedProjectRoot(
   projectRoot: string,
   allowedRoots: readonly string[],
@@ -5432,6 +5500,14 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     });
   }
 
+  function isRelevantWorker(w: OrchestrationWorkerSnapshot): boolean {
+    return (
+      w.liveness === 'live' ||
+      w.outcome === 'in_progress' ||
+      state.trackedOrchestration[w.dispatchId] !== undefined
+    );
+  }
+
   function buildDashboard(now: number): DashboardSnapshot {
     const usageWithFreshness: UsageWithFreshness[] = latestSnapshots.map((snapshot) => ({
       snapshot,
@@ -5439,12 +5515,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     }));
 
     // Show active/live workers and any worker tracked by Usage Guard (avoid flooding UI with hundreds of historical exited rows)
-    const relevantWorkers = latestWorkers.filter(
-      (w) =>
-        w.liveness === 'live' ||
-        w.outcome === 'in_progress' ||
-        state.trackedOrchestration[w.dispatchId] !== undefined,
-    );
+    const relevantWorkers = latestWorkers.filter(isRelevantWorker);
 
     const workerViews: PanelWorkerView[] = relevantWorkers.map((w) => {
       const tracked = state.trackedOrchestration[w.dispatchId];
@@ -5553,7 +5624,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       scheduledResetChecks,
     };
 
-    return {
+    return compactDashboardForPanel({
       generatedAt: now,
       statusKind,
       health,
@@ -5576,10 +5647,10 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       manualPausedTargets: state.manualPausedTargets,
       nextTransitionAt,
       supportMatrix: AGENT_CAPABILITY_MATRIX,
-      auditEntries: audit.list(),
+      auditEntries: audit.list().slice(-PANEL_DASHBOARD_MAX_AUDIT_ENTRIES),
       lastError: effectiveError,
       contextGuard: contextGuardRuntime.buildSummary(),
-    };
+    });
   }
 
   function getKnownWorkspaceRoots(): readonly string[] {
@@ -5588,11 +5659,16 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       const p = extractWorkspacePathFromWorktreeId(c.worktreeId);
       if (p) roots.add(p);
     }
+    for (const s of latestStandaloneChats) {
+      const p = extractWorkspacePathFromWorktreeId(s.worktreeId);
+      if (p) roots.add(p);
+    }
     for (const b of rotationEngine.listCoordinatorBindings()) {
       const p = extractWorkspacePathFromWorktreeId(b.worktreeId);
       if (p) roots.add(p);
     }
     for (const w of latestWorkers) {
+      if (!isRelevantWorker(w)) continue;
       const p = extractWorkspacePathFromWorktreeId(w.worktreeId);
       if (p) roots.add(p);
     }
@@ -5637,6 +5713,14 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         fallbackId: c.runId,
       });
     }
+    for (const s of latestStandaloneChats) {
+      upsert({
+        worktreeId: s.worktreeId,
+        projectName: s.projectName,
+        workspaceName: s.workspaceName,
+        fallbackId: null,
+      });
+    }
     for (const b of rotationEngine.listCoordinatorBindings()) {
       if (b.status === 'retired') continue;
       upsert({
@@ -5647,6 +5731,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       });
     }
     for (const w of latestWorkers) {
+      if (!isRelevantWorker(w)) continue;
       upsert({
         worktreeId: w.worktreeId,
         projectName: w.projectName ?? null,

@@ -38,10 +38,13 @@ import { MAX_ORCA_TOOLTIP_LENGTH } from '../src/ui/status-bar.ts';
 import {
   buildVerificationBootstrapPrompt,
   collectFencedOrRetiredSessionIds,
+  compactDashboardForPanel,
   COORDINATOR_ROLLBACK_CONTINUE_PROMPT,
   createContextGuardRuntime,
   evaluateEfficacyComparison,
   extractWorkspacePathFromWorktreeId,
+  PANEL_DASHBOARD_MAX_AUDIT_ENTRIES,
+  PANEL_DASHBOARD_SOFT_MAX_BYTES,
   resolveCanonicalProjectKey,
   resolveEffortSupportForModel,
   resolveProjectOverride,
@@ -4333,5 +4336,106 @@ describe('Task R1: Telemetry-verified rotation & safe rollback continuity', () =
     assert.equal(tripped.reason, 'rotation_circuit_breaker_same_reason');
     assert.equal(tripped.failureCount, 2);
     assert.equal(tripped.lastFailureReason, 'post_launch_settings_unverified');
+  });
+
+  it('compactDashboardForPanel keeps oversized dashboard payloads safely under Orca 256 KiB panels.post limit while preserving overrides', () => {
+    const baseConfig = createDefaultPersistedState().config;
+    const hugeAudit = Array.from({ length: 500 }, (_, i) => ({
+      timestamp: 1_800_000_000_000 + i * 1000,
+      eventKind: 'reconcile' as const,
+      targetRef: `worker_${i}`,
+      dryRun: false,
+      reasonCodes: ['sample_reason_code'],
+      outcome: `Long audit detail message #${i} `.repeat(8),
+    }));
+    const hugeProjects = Array.from({ length: 700 }, (_, i) => ({
+      projectKey: `/Volumes/Development/DevDog-Lab/worktree/project-a/wt-${i}`,
+      displayName: 'project-a',
+      workspaceName: `wt-${i}`,
+      worktreeId: `repo-uuid::/Volumes/Development/DevDog-Lab/worktree/project-a/wt-${i}`,
+    }));
+    const pinnedOverrideKey = hugeProjects[650]!.projectKey;
+    const oversized: DashboardSnapshot = {
+      generatedAt: 1_800_000_000_000,
+      statusKind: 'normal',
+      health: {
+        healthy: true,
+        storageHealthy: true,
+        startedAt: 1_800_000_000_000,
+        lastTickAt: 1_800_000_000_000,
+        lastUsageReadAt: 1_800_000_000_000,
+        lastResetCheckAt: null,
+        lastResetCheckStatus: null,
+        lastResetCheckSummary: null,
+        nextResetCheckAt: null,
+        nextResetCheckProvider: null,
+        scheduledResetChecks: [],
+      },
+      config: {
+        ...baseConfig,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            [pinnedOverrideKey]: { mode: 'active', approvedMigration: true, allowAutoRotation: false },
+          },
+        },
+      },
+      legacyConflict: {
+        active: false,
+        legacyStopActive: false,
+        legacyResumeActive: false,
+        launchAgentLoaded: false,
+        heartbeatAgeMs: null,
+        pendingLegacyHolds: [],
+        reason: 'inactive',
+      },
+      usage: [],
+      latches: [],
+      workers: [],
+      coordinators: [],
+      overrides: [],
+      manualPausedTargets: [],
+      nextTransitionAt: null,
+      supportMatrix: AGENT_CAPABILITY_MATRIX,
+      auditEntries: hugeAudit,
+      lastError: null,
+      contextGuard: {
+        config: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            [pinnedOverrideKey]: { mode: 'active', approvedMigration: true, allowAutoRotation: false },
+          },
+        },
+        coordinatorBindings: [],
+        observations: [],
+        rotations: [],
+        migrations: [],
+        efficacy: {
+          zeroChangeSkips: 0,
+          archivedTasksCount: 0,
+          estimatedMigrationSavingsTokens: 0,
+          monitoringAiCalls: 0,
+        },
+        availableModels: {},
+        discoveredProjects: hugeProjects,
+      },
+    };
+    const rawBytes = Buffer.byteLength(JSON.stringify(oversized), 'utf8');
+    assert.ok(rawBytes > 256 * 1024, `expected raw payload > 256 KiB, got ${rawBytes}`);
+
+    const compacted = compactDashboardForPanel(oversized);
+    const compactedBytes = Buffer.byteLength(JSON.stringify(compacted), 'utf8');
+    assert.ok(
+      compactedBytes <= PANEL_DASHBOARD_SOFT_MAX_BYTES,
+      `expected compacted payload <= ${PANEL_DASHBOARD_SOFT_MAX_BYTES}, got ${compactedBytes}`,
+    );
+    assert.ok(compacted.auditEntries.length <= PANEL_DASHBOARD_MAX_AUDIT_ENTRIES);
+    assert.equal(
+      compacted.contextGuard?.discoveredProjects?.some((p) => p.projectKey === pinnedOverrideKey),
+      true,
+      'must preserve configured projectOverride entry during compaction',
+    );
   });
 });
