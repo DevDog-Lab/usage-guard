@@ -39,6 +39,7 @@ import type { DashboardSnapshot } from '../src/protocol.ts';
 import { MAX_ORCA_TOOLTIP_LENGTH } from '../src/ui/status-bar.ts';
 import {
   buildVerificationBootstrapPrompt,
+  checkLaunchAccountAndProviderSupport,
   collectFencedOrRetiredSessionIds,
   compactDashboardForPanel,
   COORDINATOR_ROLLBACK_CONTINUE_PROMPT,
@@ -1164,6 +1165,7 @@ function makeOptionBHarness(opts: {
     listSessionsStrict: async () => sessionListResult,
     listRunTasksStrict: async () => ({ ok: true, items: [] }),
     listRunGatesStrict: async () => ({ ok: true, items: [] }),
+    isClaudeRoutedToZai: () => true,
     sendAgentMessage: async (sessionId, text, options) => {
       events.push(`sendAgentMessage:${sessionId}:now=${options?.now === true}`);
       sentMessages.push({ sessionId, text, ...(options !== undefined ? { options } : {}) });
@@ -2076,6 +2078,7 @@ describe('F2 Runtime Wiring Integration (Findings 1-2, 1-3, 1-4, 1-5)', () => {
       listSessionsStrict: async () => ({ ok: true, items: [{ orcaSessionId: 'sess_auto_1', state: sessionState }] }),
       listRunTasksStrict: async () => ({ ok: true, items: taskItems }),
       listRunGatesStrict: async () => ({ ok: true, items: gatesList }),
+      isClaudeRoutedToZai: () => true,
       sendAgentMessage: async () => ({ ok: true }),
       createRun: async () => ({ ok: true, runId: 'run_auto_2' }),
       launchFreshAgent: async (params) => {
@@ -2288,6 +2291,7 @@ describe('F2 Runtime Wiring Integration (Findings 1-2, 1-3, 1-4, 1-5)', () => {
       listSessionsStrict: async () => ({ ok: true, items: [{ orcaSessionId: 'sess_g1', state: 'done' }] }),
       listRunTasksStrict: async () => ({ ok: true, items: [] }),
       listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      isClaudeRoutedToZai: () => true,
       sendAgentMessage: async () => ({ ok: true }),
       launchFreshAgent: async () => ({ ok: true, sessionId: 'sess_g2', kind: 'launched' }),
       buildDashboard: (ts) => ({
@@ -2506,6 +2510,7 @@ describe('G2 Operational Audit Integration (Items 1-4)', () => {
       }),
       listRunTasksStrict: async () => ({ ok: true, items: [] }),
       listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      isClaudeRoutedToZai: () => true,
       sendAgentMessage: async () => ({ ok: true }),
       launchFreshAgent: async (params) => ({
         ok: true,
@@ -2666,6 +2671,17 @@ describe('G2 Operational Audit Integration (Items 1-4)', () => {
         }),
         listRunTasksStrict: async () => ({ ok: true, items: [] }),
         listRunGatesStrict: async () => ({ ok: true, items: [] }),
+        isClaudeRoutedToZai: () => true,
+        listManagedAccounts: async () => ({
+          ok: true,
+          byAgent: {
+            claude: {
+              agent: 'claude',
+              activeAccountId: 'acct_1',
+              accounts: [{ id: 'acct_1', label: 'Acct 1', active: true, plan: null, authMode: null }],
+            },
+          },
+        }),
         ...(opts.modelsCatalog
           ? { listAgentModels: async () => ({ ok: true, items: opts.modelsCatalog! }) }
           : {}),
@@ -2858,6 +2874,17 @@ describe('G2 Operational Audit Integration (Items 1-4)', () => {
       }),
       listRunTasksStrict: async () => ({ ok: true, items: [] }),
       listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      isClaudeRoutedToZai: () => true,
+      listManagedAccounts: async () => ({
+        ok: true,
+        byAgent: {
+          claude: {
+            agent: 'claude',
+            activeAccountId: 'acct_1',
+            accounts: [{ id: 'acct_1', label: 'Acct 1', active: true, plan: null, authMode: null }],
+          },
+        },
+      }),
       showAgentSession: async () => ({
         ok: true,
         session: {
@@ -3735,6 +3762,7 @@ describe('Task R1: Telemetry-verified rotation & safe rollback continuity', () =
       showState: 'idle',
       showModel: null,
       showEffort: null,
+      showProvider: 'zai-glm',
       showAccount: 'default',
     });
     h.setOldSessionState('done');
@@ -3742,7 +3770,7 @@ describe('Task R1: Telemetry-verified rotation & safe rollback continuity', () =
     assert.equal(res.ok, true);
     assert.equal(res.rotation?.phase, 'committed');
     assert.equal(res.rotation?.postLaunchVerification?.ok, true);
-    assert.equal(res.rotation?.postLaunchVerification?.verificationLevel, 'verified');
+    assert.equal(res.rotation?.postLaunchVerification?.verificationLevel, 'admitted_only');
     assert.equal(h.rotationEngine.isRunRetired('run_old'), true);
     assert.equal(h.rotationEngine.isSessionRetired('sess_old'), true);
     assert.deepEqual(h.launchPrompts, ['']);
@@ -3885,8 +3913,10 @@ describe('Task R1: Telemetry-verified rotation & safe rollback continuity', () =
             title: null,
             model: null,
             effort: null,
-            provider: null,
-            accountFingerprint: null,
+            provider: 'zai-glm',
+            providerSource: 'runtime',
+            accountFingerprint: 'default',
+            accountSource: 'runtime',
           },
         };
       },
@@ -4133,7 +4163,9 @@ describe('Task R1: Telemetry-verified rotation & safe rollback continuity', () =
                 model: null,
                 effort: null,
                 provider: 'antigravity',
+                providerSource: 'runtime',
                 accountFingerprint: 'default',
+                accountSource: 'runtime',
               },
             };
           }
@@ -4150,7 +4182,9 @@ describe('Task R1: Telemetry-verified rotation & safe rollback continuity', () =
               model: null,
               effort: null,
               provider: 'antigravity',
+              providerSource: 'runtime',
               accountFingerprint: 'default',
+              accountSource: 'runtime',
             },
           };
         },
@@ -4977,7 +5011,9 @@ describe('unified coordinator auto-switching runtime integration', () => {
             model: null,
             effort: null,
             provider: 'codex',
+            providerSource: 'runtime',
             accountFingerprint: 'default',
+            accountSource: 'runtime',
           },
         };
       },
@@ -6422,6 +6458,916 @@ describe('unified coordinator auto-switching runtime integration', () => {
     assert.ok(
       compactedSize <= PANEL_DASHBOARD_SOFT_MAX_BYTES,
       `expected compacted <= ${PANEL_DASHBOARD_SOFT_MAX_BYTES}, got ${compactedSize}`,
+    );
+  });
+
+  it('Task A1: checkLaunchAccountAndProviderSupport blocks route mismatches, multi-account ambiguity, unavailable and non-active accounts', () => {
+    // Claude / Z.ai vs Anthropic billing route mismatches
+    assert.deepEqual(
+      checkLaunchAccountAndProviderSupport({
+        harness: 'claude',
+        provider: 'zai-glm',
+        accountFingerprint: 'default',
+        claudeRoutedToZai: false,
+        managedAccounts: null,
+      }),
+      { ok: false, reason: 'provider_route_mismatch:claude_not_routed_to_zai' },
+    );
+    assert.deepEqual(
+      checkLaunchAccountAndProviderSupport({
+        harness: 'claude',
+        provider: 'anthropic',
+        accountFingerprint: 'default',
+        claudeRoutedToZai: true,
+        managedAccounts: null,
+      }),
+      { ok: false, reason: 'provider_route_mismatch:claude_routed_to_zai' },
+    );
+
+    // Ambiguous multi-account host with default/empty account
+    assert.deepEqual(
+      checkLaunchAccountAndProviderSupport({
+        harness: 'codex',
+        provider: 'codex',
+        accountFingerprint: '',
+        claudeRoutedToZai: false,
+        managedAccounts: {
+          ok: true,
+          byAgent: {
+            codex: {
+              agent: 'codex',
+              activeAccountId: null,
+              accounts: [
+                { id: 'acct_a', label: 'A', active: false, plan: null, authMode: null },
+                { id: 'acct_b', label: 'B', active: false, plan: null, authMode: null },
+              ],
+            },
+          },
+        },
+      }),
+      { ok: false, reason: 'ambiguous_multi_account_host' },
+    );
+
+    // Unavailable requested account
+    assert.deepEqual(
+      checkLaunchAccountAndProviderSupport({
+        harness: 'codex',
+        provider: 'codex',
+        accountFingerprint: 'acct_missing',
+        claudeRoutedToZai: false,
+        managedAccounts: {
+          ok: true,
+          byAgent: {
+            codex: {
+              agent: 'codex',
+              activeAccountId: 'acct_a',
+              accounts: [{ id: 'acct_a', label: 'A', active: true, plan: null, authMode: null }],
+            },
+          },
+        },
+      }),
+      { ok: false, reason: 'requested_account_unavailable' },
+    );
+
+    // Non-active managed account -> fail-closed (never silently fall back!)
+    assert.deepEqual(
+      checkLaunchAccountAndProviderSupport({
+        harness: 'codex',
+        provider: 'codex',
+        accountFingerprint: 'acct_b',
+        claudeRoutedToZai: false,
+        managedAccounts: {
+          ok: true,
+          byAgent: {
+            codex: {
+              agent: 'codex',
+              activeAccountId: 'acct_a',
+              accounts: [
+                { id: 'acct_a', label: 'A', active: true, plan: null, authMode: null },
+                { id: 'acct_b', label: 'B', active: false, plan: null, authMode: null },
+              ],
+            },
+          },
+        },
+      }),
+      { ok: false, reason: 'per_launch_account_selection_unsupported' },
+    );
+  });
+
+  it('Task A1: single-account Usage inference fails closed (inferred_only) and pre-launch gate blocks non-active account with 0 launches', async () => {
+    const inferred = resolveObservedLaunchIdentity({
+      observedHarness: 'codex',
+      observedModel: 'gpt-6.2-sol',
+      observedProvider: 'codex',
+      observedProviderProvenance: 'observed_runtime',
+      observedAccountFingerprint: null,
+      newSessionId: 'sess_inf',
+      newHandle: null,
+      observedIdentities: {},
+      latestUsage: [
+        {
+          provider: 'codex',
+          accountFingerprint: 'acct_only',
+          status: 'ok',
+          readAt: 1_800_000_000_000,
+          sourceUpdatedAt: 1_800_000_000_000,
+          serverTimestampAvailable: true,
+          source: 'orca-cli',
+          windows: [],
+        },
+      ],
+      expectedAccountFingerprint: 'acct_only',
+      claudeRoutedToZai: false,
+    });
+    assert.equal(inferred.accountFingerprint, 'acct_only');
+    assert.equal(inferred.accountProvenance, 'inferred_usage');
+
+    // End-to-end pre-launch gate: non-active explicit account blocks BEFORE launch (0 launches).
+    const dirPre = realpathSync(createTempDir('ug-a1-prelaunch-'));
+    const wtPre = `wt::${dirPre}`;
+    writeTestHandoffFile(dirPre);
+    const enginePre = new GenerationRotationEngine();
+    enginePre.registerCoordinatorBinding({
+      projectId: 'proj-a1-pre',
+      worktreeId: wtPre,
+      runId: 'run_old',
+      coordinatorSessionId: 'sess_old',
+      coordinatorHandle: null,
+      harness: 'codex',
+      provider: 'codex',
+      accountFingerprint: 'acct_b',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      effortSupport: 'supported',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: 1_800_000_000_000,
+    });
+    const memPre = createMemoryStorage();
+    const storePre = new PersistentGuardStore(memPre.backend);
+    const auditPre = new AuditLogger({ nowFn: () => 1_800_000_000_000 });
+    let statePre: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            'proj-a1-pre': { mode: 'active', approvedMigration: true, allowAutoRotation: true },
+          },
+        },
+      },
+    };
+    let launchCallsPre = 0;
+    const rtPre = createContextGuardRuntime({
+      getState: () => statePre,
+      setState: (n) => { statePre = n; },
+      persistState: async () => { await storePre.save(statePre); },
+      getAudit: () => auditPre,
+      rotationEngine: enginePre,
+      getAllowedWorkspaceRoots: () => [dirPre],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      listWorkersStrict: async () => ({ ok: true, items: [] }),
+      listSessionsStrict: async () => ({ ok: true, items: [{ orcaSessionId: 'sess_old', state: 'done', worktreeId: wtPre }] }),
+      listRunTasksStrict: async () => ({ ok: true, items: [] }),
+      listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      sendAgentMessage: async () => ({ ok: true }),
+      listManagedAccounts: async () => ({
+        ok: true,
+        byAgent: {
+          codex: {
+            agent: 'codex',
+            activeAccountId: 'acct_a',
+            accounts: [
+              { id: 'acct_a', label: 'A', active: true, plan: null, authMode: null },
+              { id: 'acct_b', label: 'B', active: false, plan: null, authMode: null },
+            ],
+          },
+        },
+      }),
+      launchFreshAgent: async () => {
+        launchCallsPre += 1;
+        return { ok: true, sessionId: 'sess_should_not_launch', kind: 'launched' };
+      },
+      buildDashboard: () => makeTestDashboard(rtPre.buildSummary()),
+      nowFn: () => 1_800_000_000_000,
+    });
+    const resPre = await rtPre.handleRequestRotation({ projectId: 'proj-a1-pre', runId: 'run_old' });
+    assert.equal(resPre.ok, false);
+    assert.equal(resPre.reason, 'per_launch_account_selection_unsupported');
+    assert.equal(launchCallsPre, 0);
+    assert.equal(
+      auditPre.list().some((e) => e.reasonCodes.includes('per_launch_account_selection_unsupported')),
+      true,
+    );
+
+    // End-to-end post-launch verification: single-account Usage fallback fails closed as inferred_only.
+    const dirInf = realpathSync(createTempDir('ug-a1-inf-'));
+    const wtInf = `wt::${dirInf}`;
+    writeTestHandoffFile(dirInf);
+    const engineInf = new GenerationRotationEngine();
+    engineInf.registerCoordinatorBinding({
+      projectId: 'proj-a1-inf',
+      worktreeId: wtInf,
+      runId: 'run_old',
+      coordinatorSessionId: 'sess_old',
+      coordinatorHandle: null,
+      harness: 'codex',
+      provider: 'codex',
+      accountFingerprint: 'acct_only',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      effortSupport: 'supported',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: 1_800_000_000_000,
+    });
+    const memInf = createMemoryStorage();
+    const storeInf = new PersistentGuardStore(memInf.backend);
+    const auditInf = new AuditLogger({ nowFn: () => 1_800_000_000_000 });
+    let stateInf: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            'proj-a1-inf': { mode: 'active', approvedMigration: true, allowAutoRotation: true },
+          },
+        },
+      },
+    };
+    const sentInf: string[] = [];
+    const rtInf = createContextGuardRuntime({
+      getState: () => stateInf,
+      setState: (n) => { stateInf = n; },
+      persistState: async () => { await storeInf.save(stateInf); },
+      getAudit: () => auditInf,
+      rotationEngine: engineInf,
+      getAllowedWorkspaceRoots: () => [dirInf],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      listWorkersStrict: async () => ({ ok: true, items: [] }),
+      listSessionsStrict: async () => ({ ok: true, items: [{ orcaSessionId: 'sess_old', state: 'done', worktreeId: wtInf }] }),
+      listRunTasksStrict: async () => ({ ok: true, items: [] }),
+      listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      listManagedAccounts: async () => ({
+        ok: true,
+        byAgent: {
+          codex: {
+            agent: 'codex',
+            activeAccountId: 'acct_only',
+            accounts: [{ id: 'acct_only', label: 'Only', active: true, plan: null, authMode: null }],
+          },
+        },
+      }),
+      getLatestUsageSnapshots: () => [
+        {
+          provider: 'codex',
+          accountFingerprint: 'acct_only',
+          status: 'ok',
+          readAt: 1_800_000_000_000,
+          sourceUpdatedAt: 1_800_000_000_000,
+          serverTimestampAvailable: true,
+          source: 'orca-cli',
+          windows: [],
+        },
+      ],
+      showAgentSession: async (sid) => ({
+        ok: true,
+        session: {
+          orcaSessionId: sid,
+          agent: 'codex',
+          state: 'idle',
+          worktreeId: wtInf,
+          repo: 'repo',
+          workspace: 'main',
+          title: null,
+          model: 'gpt-6.2-sol',
+          modelSource: 'runtime',
+          effort: 'high',
+          effortSource: 'runtime',
+          provider: 'codex',
+          providerSource: 'runtime',
+          accountFingerprint: null,
+          accountSource: 'none',
+        },
+      }),
+      launchFreshAgent: async (params) => ({
+        ok: true,
+        sessionId: 'sess_inf_new',
+        kind: 'launched',
+        worktreeId: params.worktreeId,
+        agent: params.agent,
+        model: params.model,
+        modelSource: 'runtime',
+        effort: params.effort,
+        effortSource: 'runtime',
+        provider: 'codex',
+        providerSource: 'runtime',
+        accountFingerprint: null,
+        accountSource: 'none',
+      }),
+      sendAgentMessage: async (sid) => {
+        sentInf.push(sid);
+        return { ok: true };
+      },
+      buildDashboard: () => makeTestDashboard(rtInf.buildSummary()),
+      nowFn: () => 1_800_000_000_000,
+    });
+    const resInf = await rtInf.handleRequestRotation({ projectId: 'proj-a1-inf', runId: 'run_old' });
+    assert.equal(resInf.ok, false);
+    assert.equal(resInf.reason, 'post_launch_settings_unverified');
+    assert.equal(resInf.rotation?.postLaunchVerification?.ok, false);
+    assert.equal(resInf.rotation?.postLaunchVerification?.verificationLevel, 'inferred_only');
+    assert.deepEqual(resInf.rotation?.postLaunchVerification?.inferredOnlyFields, [
+      'inferred_account_fingerprint',
+    ]);
+    assert.equal(sentInf.length, 0);
+  });
+
+  it('Task A4: [P1-1]/[P1-2] checkLaunchAccountAndProviderSupport blocks failed listing on default, duplicate labels, and unapproved PAYG accounts', () => {
+    // [P1-1] Account listing failure blocks even "" and "default".
+    for (const acct of ['', 'default']) {
+      assert.deepEqual(
+        checkLaunchAccountAndProviderSupport({
+          harness: 'codex',
+          provider: 'codex',
+          accountFingerprint: acct,
+          claudeRoutedToZai: false,
+          managedAccounts: { ok: false, error: 'malformed_managed_accounts_payload' },
+        }),
+        { ok: false, reason: 'account_listing_unavailable' },
+      );
+    }
+
+    // [P1-1] Duplicate label fails closed with ambiguous_account_label; exact id match still wins.
+    const dupLabelAccounts = {
+      ok: true as const,
+      byAgent: {
+        codex: {
+          agent: 'codex',
+          activeAccountId: 'acct_1',
+          accounts: [
+            { id: 'acct_1', label: 'Shared', active: true, plan: 'pro', authMode: 'oauth' },
+            { id: 'acct_2', label: 'Shared', active: false, plan: 'pro', authMode: 'oauth' },
+          ],
+        },
+      },
+    };
+    assert.deepEqual(
+      checkLaunchAccountAndProviderSupport({
+        harness: 'codex',
+        provider: 'codex',
+        accountFingerprint: 'Shared',
+        claudeRoutedToZai: false,
+        managedAccounts: dupLabelAccounts,
+      }),
+      { ok: false, reason: 'ambiguous_account_label' },
+    );
+    assert.deepEqual(
+      checkLaunchAccountAndProviderSupport({
+        harness: 'codex',
+        provider: 'codex',
+        accountFingerprint: 'acct_1',
+        claudeRoutedToZai: false,
+        managedAccounts: dupLabelAccounts,
+      }),
+      { ok: true, reason: null },
+    );
+
+    // [P1-2] Active PAYG/API-key account blocked unless allowPayAsYouGo === true.
+    for (const paygAcct of [
+      { id: 'a1', label: 'Key', active: true, plan: 'api_key', authMode: null },
+      { id: 'a1', label: 'Key', active: true, plan: 'payg', authMode: null },
+      { id: 'a1', label: 'Key', active: true, plan: 'pay-as-you-go', authMode: null },
+      { id: 'a1', label: 'Key', active: true, plan: 'usage_based', authMode: null },
+      { id: 'a1', label: 'Key', active: true, plan: 'byok', authMode: null },
+      { id: 'a1', label: 'Key', active: true, plan: 'standard', authMode: 'api-key' },
+    ]) {
+      const accounts = {
+        ok: true as const,
+        byAgent: {
+          codex: {
+            agent: 'codex',
+            activeAccountId: 'a1',
+            accounts: [paygAcct],
+          },
+        },
+      };
+      assert.deepEqual(
+        checkLaunchAccountAndProviderSupport({
+          harness: 'codex',
+          provider: 'codex',
+          accountFingerprint: 'default',
+          claudeRoutedToZai: false,
+          managedAccounts: accounts,
+          allowPayAsYouGo: false,
+        }),
+        { ok: false, reason: 'active_account_payg_unapproved' },
+      );
+      assert.deepEqual(
+        checkLaunchAccountAndProviderSupport({
+          harness: 'codex',
+          provider: 'codex',
+          accountFingerprint: 'default',
+          claudeRoutedToZai: false,
+          managedAccounts: accounts,
+          allowPayAsYouGo: true,
+        }),
+        { ok: true, reason: null },
+      );
+    }
+  });
+
+  it('Task A4: [P1-2]/[P2-2] catches post-createRun host account switch and safely sends rollback continue prompt (or holds when old provider stopped)', async () => {
+    const dir = realpathSync(createTempDir('ug-a4-race-'));
+    const wt = `wt::${dir}`;
+    writeTestHandoffFile(dir);
+    const runScenario = async (opts: { readonly oldProviderStopped: boolean }) => {
+      const engine = new GenerationRotationEngine();
+      engine.registerCoordinatorBinding({
+        projectId: 'proj-a4-race',
+        worktreeId: wt,
+        runId: 'run_old',
+        coordinatorSessionId: 'sess_old',
+        coordinatorHandle: null,
+        harness: 'codex',
+        provider: 'codex',
+        accountFingerprint: 'acct_a',
+        model: 'gpt-6.2-sol',
+        effort: 'medium',
+        effortSupport: 'supported',
+        surface: 'chat',
+        generation: 1,
+        status: 'active',
+        updatedAt: 1_800_000_000_000,
+      });
+      const mem = createMemoryStorage();
+      const store = new PersistentGuardStore(mem.backend);
+      const audit = new AuditLogger({ nowFn: () => 1_800_000_000_000 });
+      let state: PersistedGuardState = {
+        ...createDefaultPersistedState(),
+        config: {
+          ...createDefaultPersistedState().config,
+          dryRun: false,
+          contextGuard: {
+            defaultMode: 'observe_only',
+            softHandoffTokenBudget: 8_000,
+            projectOverrides: {
+              'proj-a4-race': { mode: 'active', approvedMigration: true, allowAutoRotation: true },
+            },
+          },
+        },
+      };
+      let oldState: string = 'working';
+      let oldProviderStoppedNow = false;
+      let accountCalls = 0;
+      let launchCalls = 0;
+      const sent: Array<{ sid: string; text: string }> = [];
+      const notifications: string[] = [];
+      const txRegistry = new ControlTransactionRegistry();
+      let txRegisteredForContinue = false;
+
+      const rt = createContextGuardRuntime({
+        getState: () => state,
+        setState: (n) => { state = n; },
+        persistState: async () => { await store.save(state); },
+        getAudit: () => audit,
+        rotationEngine: engine,
+        getAllowedWorkspaceRoots: () => [dir],
+        getSafetyFlagsForProject: () => ({
+          manualPaused: false,
+          legacyConflictActive: false,
+          quotaLatched: false,
+          scheduleStopped: false,
+          staleSafetyActive: false,
+          dryRun: false,
+        }),
+        getProviderPolicy: () =>
+          oldProviderStoppedNow
+            ? {
+                shouldStop: true,
+                activeStopReasons: [{ kind: 'quota', code: 'quota_hit' }],
+                quotaLatched: true,
+                scheduleStopped: false,
+              }
+            : null,
+        listWorkersStrict: async () => ({ ok: true, items: [] }),
+        listSessionsStrict: async () => ({
+          ok: true,
+          items: [{ orcaSessionId: 'sess_old', state: oldState, worktreeId: wt }],
+        }),
+        listRunTasksStrict: async () => ({ ok: true, items: [] }),
+        listRunGatesStrict: async () => ({ ok: true, items: [] }),
+        listManagedAccounts: async () => {
+          accountCalls += 1;
+          // 1st call (pre-launch): acct_a active. 2nd call (post-createRun): host flipped to PAYG acct_b!
+          const isSecond = accountCalls >= 2;
+          return {
+            ok: true,
+            byAgent: {
+              codex: {
+                agent: 'codex',
+                activeAccountId: isSecond ? 'acct_b' : 'acct_a',
+                accounts: [
+                  { id: 'acct_a', label: 'Sub', active: !isSecond, plan: 'pro', authMode: 'oauth' },
+                  { id: 'acct_b', label: 'Payg', active: isSecond, plan: 'api_key', authMode: 'api-key' },
+                ],
+              },
+            },
+          };
+        },
+        listAgentModels: async () => ({
+          ok: true,
+          items: [
+            {
+              id: 'gpt-6.2-sol',
+              resolvedModel: 'gpt-6.2-sol',
+              label: 'GPT 6.2 Sol',
+              isDefault: false,
+              efforts: ['low', 'medium', 'high'],
+              effortsKnown: true,
+            },
+          ],
+        }),
+        getUsageWithFreshness: () => [
+          {
+            snapshot: {
+              provider: 'codex',
+              accountFingerprint: 'acct_a',
+              status: 'ok',
+              readAt: 1_800_000_000_000,
+              sourceUpdatedAt: 1_800_000_000_000,
+              serverTimestampAvailable: true,
+              source: 'orca-cli',
+              windows: [
+                {
+                  quotaKey: 'session_5h',
+                  windowKind: 'session',
+                  label: '5h',
+                  usedPercent: 10,
+                  windowMinutes: 300,
+                  resetsAt: 1_800_018_000_000,
+                  resetText: null,
+                  estimatedOnly: false,
+                },
+              ],
+            },
+            freshness: {
+              state: 'fresh',
+              ageMs: 0,
+              dataAgeMs: 0,
+              allowAutoResume: true,
+              triggerStaleSafetyStop: false,
+              reason: 'within_ttl',
+            },
+          },
+        ],
+        createRun: async () => {
+          if (opts.oldProviderStopped) {
+            oldProviderStoppedNow = true;
+          }
+          return { ok: true, runId: 'run_new' };
+        },
+        registerControlTransaction: (input) => {
+          if (input.kind === 'continue' && input.expectedPayload === COORDINATOR_ROLLBACK_CONTINUE_PROMPT) {
+            txRegisteredForContinue = true;
+          }
+          const id = txRegistry.register(input);
+          return () => txRegistry.release(id);
+        },
+        sendAgentMessage: async (sid, text) => {
+          sent.push({ sid, text });
+          if (text.includes('RETIRED')) oldState = 'done';
+          return { ok: true };
+        },
+        launchFreshAgent: async () => {
+          launchCalls += 1;
+          return { ok: true, sessionId: 'sess_bad', kind: 'launched' };
+        },
+        notifyOperator: async (title) => {
+          notifications.push(title);
+        },
+        buildDashboard: () => makeTestDashboard(rt.buildSummary()),
+        nowFn: () => 1_800_000_000_000,
+      });
+
+      // Tick 1: starts switch while old session is working -> sends cooperative retirement stop.
+      const first = await rt.handleRequestSwitch({
+        projectId: 'proj-a4-race',
+        runId: 'run_old',
+        target: {
+          harness: 'codex',
+          provider: 'codex',
+          accountFingerprint: 'acct_a',
+          model: 'gpt-6.2-sol',
+          effort: 'high',
+          minAvailableHeadroomPercent: 10,
+          allowPayAsYouGo: false,
+        },
+      });
+      assert.equal(first.rotation !== null, true, `Switch should start rotation (got reason=${first.reason})`);
+      let res: {
+        readonly ok: boolean;
+        readonly reason: string;
+        readonly rotation: ReturnType<GenerationRotationEngine['listRotations']>[number] | null;
+      } = first;
+      if (accountCalls === 0) {
+        // Tick 2: old session is now 'done' -> fences old -> pre-launch gate passes -> createRun -> post-createRun catches account flip!
+        await rt.reconcileRotations(1_800_000_000_000);
+        const rot = engine.listRotations()[0] ?? null;
+        res = {
+          ok: rot?.phase === 'committed',
+          reason: rot?.blockReason ?? rot?.rollbackReason ?? rot?.holdReason ?? 'unknown',
+          rotation: rot,
+        };
+      }
+      return { res, engine, accountCalls, launchCalls, sent, notifications, txRegisteredForContinue };
+    };
+
+    const safe = await runScenario({ oldProviderStopped: false });
+    assert.equal(safe.accountCalls, 2);
+    assert.equal(safe.launchCalls, 0);
+    assert.equal(safe.res.ok, false);
+    assert.equal(safe.res.rotation?.phase, 'rolled_back');
+    assert.match(
+      safe.engine.listSwitchHistory()[0]?.reason ?? '',
+      /per_launch_account_selection_unsupported/,
+    );
+    assert.equal(safe.engine.getCoordinatorBinding('proj-a4-race', 'run_old')?.status, 'active');
+    assert.equal(safe.txRegisteredForContinue, true);
+    assert.equal(safe.sent.some((m) => m.text === COORDINATOR_ROLLBACK_CONTINUE_PROMPT), true);
+
+    const stopped = await runScenario({ oldProviderStopped: true });
+    assert.equal(stopped.accountCalls, 2);
+    assert.equal(stopped.launchCalls, 0);
+    assert.equal(stopped.res.ok, false);
+    assert.equal(stopped.engine.getCoordinatorBinding('proj-a4-race', 'run_old')?.status, 'fenced');
+    assert.equal(stopped.sent.some((m) => m.text === COORDINATOR_ROLLBACK_CONTINUE_PROMPT), false);
+    assert.equal(stopped.notifications.length > 0, true);
+    assert.equal(stopped.engine.listSwitchHistory()[0]?.outcome, 'held');
+  });
+
+  it('Task A4: [P1-3]/[P1-4] receipt-only identity stays admitted_launch and configured_only provider blocks boot prompt', async () => {
+    // [P1-3] Receipt-only launch (showAgentSession fails, no runtime telemetry) -> admitted_launch (never verified)
+    const dirRec = realpathSync(createTempDir('ug-a4-rec-'));
+    writeTestHandoffFile(dirRec);
+    const wtRec = `wt::${dirRec}`;
+    const engRec = new GenerationRotationEngine();
+    engRec.registerCoordinatorBinding({
+      projectId: 'proj-a4-rec',
+      worktreeId: wtRec,
+      runId: 'run_old',
+      coordinatorSessionId: 'sess_old',
+      coordinatorHandle: null,
+      harness: 'codex',
+      provider: 'codex',
+      accountFingerprint: 'acct_a',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      effortSupport: 'supported',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: 1_800_000_000_000,
+    });
+    const memRec = createMemoryStorage();
+    const storeRec = new PersistentGuardStore(memRec.backend);
+    const auditRec = new AuditLogger({ nowFn: () => 1_800_000_000_000 });
+    let stateRec: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            'proj-a4-rec': { mode: 'active', approvedMigration: true, allowAutoRotation: true },
+          },
+        },
+      },
+    };
+    const rtRec: ReturnType<typeof createContextGuardRuntime> = createContextGuardRuntime({
+      getState: () => stateRec,
+      setState: (n) => { stateRec = n; },
+      persistState: async () => { await storeRec.save(stateRec); },
+      getAudit: () => auditRec,
+      rotationEngine: engRec,
+      getAllowedWorkspaceRoots: () => [dirRec],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      listWorkersStrict: async () => ({ ok: true, items: [] }),
+      listSessionsStrict: async () => ({
+        ok: true,
+        items: [{ orcaSessionId: 'sess_old', state: 'done', worktreeId: wtRec }],
+      }),
+      listRunTasksStrict: async () => ({ ok: true, items: [] }),
+      listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      listManagedAccounts: async () => ({
+        ok: true,
+        byAgent: {
+          codex: {
+            agent: 'codex',
+            activeAccountId: 'acct_a',
+            accounts: [{ id: 'acct_a', label: 'A', active: true, plan: 'pro', authMode: 'oauth' }],
+          },
+        },
+      }),
+      showAgentSession: async () => ({ ok: false, error: 'unavailable' }),
+      launchFreshAgent: async (params) => ({
+        ok: true,
+        sessionId: 'sess_rec_only',
+        kind: 'launched',
+        worktreeId: params.worktreeId,
+        agent: params.agent,
+        provider: 'codex',
+        providerSource: 'runtime',
+        accountFingerprint: 'acct_a',
+        accountSource: 'runtime',
+        model: params.model,
+        modelSource: 'runtime',
+        effort: params.effort,
+        effortSource: 'runtime',
+      }),
+      sendAgentMessage: async () => ({ ok: true }),
+      buildDashboard: () => makeTestDashboard(rtRec.buildSummary()),
+      nowFn: () => 1_800_000_000_000,
+    });
+    const rRec = await rtRec.handleRequestRotation({ projectId: 'proj-a4-rec', runId: 'run_old' });
+    assert.equal(rRec.ok, true);
+    assert.equal(rRec.rotation?.postLaunchVerification?.verificationLevel, 'admitted_only');
+    for (const f of ['sessionId', 'worktreeId', 'harness'] as const) {
+      const detail: { readonly field: string; readonly provenance: string } | undefined =
+        rRec.rotation?.postLaunchVerification?.fieldVerifications.find(
+          (d: { readonly field: string; readonly provenance: string }) => d.field === f,
+        );
+      assert.equal(detail?.provenance, 'admitted_launch', `Expected ${f} to be admitted_launch`);
+    }
+
+    // [P1-4] customEndpoint-only provider (configured_intent) fails closed and blocks boot prompt.
+    const dirCfg = realpathSync(createTempDir('ug-a4-cfg-'));
+    const handoffCfg = writeTestHandoffFile(dirCfg);
+    const claudeProjectsDir = join(dirCfg, '.claude-projects');
+    const encoded = dirCfg.replace(/[^a-zA-Z0-9]/g, '-');
+    const sessionDir = join(claudeProjectsDir, encoded);
+    mkdirSync(sessionDir, { recursive: true });
+    writeFileSync(
+      join(sessionDir, 'sess_cfg_new.jsonl'),
+      [
+        JSON.stringify({
+          type: 'api-request-route',
+          sessionId: 'sess_cfg_new',
+          cwd: dirCfg,
+          provider: 'customEndpoint',
+        }),
+        JSON.stringify({
+          type: 'assistant',
+          sessionId: 'sess_cfg_new',
+          cwd: dirCfg,
+          effort: 'high',
+          message: { id: 'msg_1', model: 'glm-5.3-flash', usage: { input_tokens: 200 } },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+    const wtCfg = `wt::${dirCfg}`;
+    const engCfg = new GenerationRotationEngine();
+    engCfg.registerCoordinatorBinding({
+      projectId: 'proj-a4-cfg',
+      worktreeId: wtCfg,
+      runId: 'run_old',
+      coordinatorSessionId: 'sess_old',
+      coordinatorHandle: null,
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model: 'glm-5.3-flash',
+      effort: 'high',
+      effortSupport: 'supported',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: 1_800_000_000_000,
+    });
+    const memCfg = createMemoryStorage();
+    const storeCfg = new PersistentGuardStore(memCfg.backend);
+    const auditCfg = new AuditLogger({ nowFn: () => 1_800_000_000_000 });
+    let stateCfg: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            'proj-a4-cfg': { mode: 'active', approvedMigration: true, allowAutoRotation: true },
+          },
+        },
+      },
+    };
+    const sentCfg: string[] = [];
+    const rtCfg: ReturnType<typeof createContextGuardRuntime> = createContextGuardRuntime({
+      getState: () => stateCfg,
+      setState: (n) => { stateCfg = n; },
+      persistState: async () => { await storeCfg.save(stateCfg); },
+      getAudit: () => auditCfg,
+      rotationEngine: engCfg,
+      getAllowedWorkspaceRoots: () => [dirCfg],
+      isClaudeRoutedToZai: () => true,
+      claudeProjectsDir,
+      verifyRotationCheckpoint: async () => ({
+        ok: true,
+        handoffPath: handoffCfg.absPath,
+        handoffHash: handoffCfg.sha256,
+        uncommittedStateVerified: true,
+        hasUncommittedConflicts: false,
+        reason: 'verified',
+      }),
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      listWorkersStrict: async () => ({ ok: true, items: [] }),
+      listSessionsStrict: async () => ({
+        ok: true,
+        items: [{ orcaSessionId: 'sess_old', state: 'done', worktreeId: wtCfg }],
+      }),
+      listRunTasksStrict: async () => ({ ok: true, items: [] }),
+      listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      showAgentSession: async (sid) => ({
+        ok: true,
+        session: {
+          orcaSessionId: sid,
+          agent: 'claude',
+          state: 'idle',
+          worktreeId: wtCfg,
+          repo: 'repo',
+          workspace: 'main',
+          title: null,
+          model: null,
+          effort: null,
+          provider: null,
+          accountFingerprint: 'default',
+        },
+      }),
+      launchFreshAgent: async (params) => ({
+        ok: true,
+        sessionId: 'sess_cfg_new',
+        kind: 'launched',
+        worktreeId: params.worktreeId,
+        agent: params.agent,
+      }),
+      sendAgentMessage: async (sid) => {
+        sentCfg.push(sid);
+        return { ok: true };
+      },
+      buildDashboard: () => makeTestDashboard(rtCfg.buildSummary()),
+      nowFn: () => 1_800_000_000_000,
+    });
+    const rCfg = await rtCfg.handleRequestRotation({ projectId: 'proj-a4-cfg', runId: 'run_old' });
+    assert.equal(rCfg.ok, false);
+    assert.equal(rCfg.reason, 'post_launch_settings_unverified');
+    assert.equal(rCfg.rotation?.postLaunchVerification?.ok, false);
+    assert.equal(rCfg.rotation?.postLaunchVerification?.verificationLevel, 'configured_only');
+    assert.deepEqual(rCfg.rotation?.postLaunchVerification?.configuredOnlyFields, [
+      'configured_only_provider',
+    ]);
+    assert.equal(sentCfg.length, 0);
+    assert.equal(
+      auditCfg.list().some((e) => e.reasonCodes.includes('configured_only_provider')),
+      true,
     );
   });
 });

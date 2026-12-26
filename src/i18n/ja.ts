@@ -60,9 +60,11 @@ export const JA_MESSAGES: I18nCatalog = {
   contextSemanticAiCustomModel: 'カスタムモデルID',
 
   // Coordinator Auto-Switching
-  contextSwitchUpstreamTitle: 'Orca 側の事前ブロック制約 (Orca 1.4.322)',
+  contextSwitchUpstreamTitle: 'Orca 側の事前ブロック・アカウント制約 (Orca 1.4.322)',
   contextSwitchUpstreamBody:
-    'Claude Code・Codex・Antigravity のテレメトリ照合は隔離テストで実証済みですが、Orca 1.4.322 には Native Chat の事前ツール実行ブロック (bootstrap_preblock_unavailable) がありません。Orca 側が受動的起動メタデータまたは Native Chat 事前ブロックに対応するまで、本番の自動切替は fail-closed で保留されます。',
+    'Claude Code・Codex・Antigravity のテレメトリ照合は隔離テストで実証済みですが、Orca 1.4.322 には Native Chat の事前ツール実行ブロック (bootstrap_preblock_unavailable)・起動単位の --account / --provider フラグ・ランタイムアカウント照合がありません。明示的なアカウント切替と本番自動切替はフォールバックせず fail-closed で保留されます。',
+  contextSwitchAccountConstraintHint:
+    'Orca 1.4.322 は起動単位の --account / --provider フラグとランタイムアカウント照合に非対応です。非アクティブな明示アカウント指定はフォールバックせず fail-closed で保留されます。',
   contextSwitchStatusReady: '利用可能',
   contextSwitchStatusBlockedUpstream: '上流制約で保留',
   contextSwitchRulesTitle: '司令塔の自動切替ルール',
@@ -103,4 +105,6 @@ export const JA_MESSAGES: I18nCatalog = {
   contextSwitchOutcomeRolledBack: '巻戻し',
   contextSwitchOutcomeHeld: '保留',
   contextSwitchOutcomeFailed: '失敗',
+  contextSwitchVerifyConfiguredOnly: '設定意図のみ',
+  contextSwitchVerifyInferredOnly: '推論のみ',
 };

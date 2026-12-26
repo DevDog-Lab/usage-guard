@@ -29,6 +29,37 @@ export type EffortSupportKind = 'supported' | 'unsupported_fixed' | 'unknown';
 
 export type EffortVerificationStatus = 'verified' | 'admitted_only' | 'unverified';
 
+export type FieldVerificationProvenance =
+  | 'observed_runtime'
+  | 'admitted_launch'
+  | 'configured_intent'
+  | 'inferred_usage'
+  | 'unavailable';
+
+export type PostLaunchVerificationField =
+  | 'sessionId'
+  | 'worktreeId'
+  | 'harness'
+  | 'provider'
+  | 'accountFingerprint'
+  | 'model'
+  | 'effort';
+
+export interface FieldVerificationDetail {
+  readonly field: PostLaunchVerificationField;
+  readonly expected: string | null;
+  readonly observed: string | null;
+  readonly matched: boolean;
+  readonly provenance: FieldVerificationProvenance;
+}
+
+export type PostLaunchVerificationLevel =
+  | 'verified'
+  | 'admitted_only'
+  | 'configured_only'
+  | 'inferred_only'
+  | 'unverified';
+
 export interface PostLaunchSettingsCheckInput {
   readonly sessionId: string | null;
   readonly worktreeId: string | null;
@@ -38,13 +69,19 @@ export interface PostLaunchSettingsCheckInput {
   readonly model: string | null;
   readonly effort: string | null;
   readonly effortVerificationStatus?: EffortVerificationStatus;
+  readonly fieldProvenance?: Partial<
+    Record<PostLaunchVerificationField, FieldVerificationProvenance>
+  >;
 }
 
 export interface PostLaunchSettingsCheckResult {
   readonly ok: boolean;
   readonly mismatches: readonly string[];
   readonly missingRequiredFields: readonly string[];
-  readonly verificationLevel: EffortVerificationStatus;
+  readonly inferredOnlyFields: readonly string[];
+  readonly configuredOnlyFields: readonly string[];
+  readonly fieldVerifications: readonly FieldVerificationDetail[];
+  readonly verificationLevel: PostLaunchVerificationLevel;
   readonly checkedFields: readonly string[];
 }
 
@@ -813,9 +850,40 @@ export function validateCandidateIntegrity(candidate: RotationCandidateSpec): st
   return null;
 }
 
+const INFERRED_FIELD_REASON: Record<PostLaunchVerificationField, string> = {
+  sessionId: 'inferred_session_id',
+  worktreeId: 'inferred_worktree_id',
+  harness: 'inferred_harness',
+  provider: 'inferred_provider',
+  accountFingerprint: 'inferred_account_fingerprint',
+  model: 'inferred_model',
+  effort: 'inferred_effort',
+};
+
+const CONFIGURED_ONLY_FIELD_REASON: Record<PostLaunchVerificationField, string> = {
+  sessionId: 'configured_only_session_id',
+  worktreeId: 'configured_only_worktree_id',
+  harness: 'configured_only_harness',
+  provider: 'configured_only_provider',
+  accountFingerprint: 'configured_only_account_fingerprint',
+  model: 'configured_only_model',
+  effort: 'configured_only_effort',
+};
+
+const UNAVAILABLE_FIELD_REASON: Record<PostLaunchVerificationField, string> = {
+  sessionId: 'missing_session_id',
+  worktreeId: 'missing_worktree_id',
+  harness: 'missing_harness',
+  provider: 'missing_or_unknown_provider',
+  accountFingerprint: 'missing_account_fingerprint',
+  model: 'missing_model',
+  effort: 'effort_unverified',
+};
+
 /**
  * Verifies observed launched session settings against the prepared candidate spec.
- * Strictly fail-closed: missing or unverified required fields NEVER pass as OK.
+ * Strictly fail-closed: missing, unverified, or usage-inferred required fields NEVER pass as OK,
+ * and aggregate verificationLevel equals the weakest provenance across all required fields.
  */
 export function verifyLaunchedSessionSettings(
   candidate: RotationCandidateSpec,
@@ -824,6 +892,8 @@ export function verifyLaunchedSessionSettings(
   const mismatches: string[] = [];
   const missingRequiredFields: string[] = [];
   const checkedFields: string[] = ['sessionId'];
+  const fieldVerifications: FieldVerificationDetail[] = [];
+  const fp = observed.fieldProvenance;
 
   const observedSessionId =
     typeof observed.sessionId === 'string' ? observed.sessionId.trim() : '';
@@ -831,90 +901,144 @@ export function verifyLaunchedSessionSettings(
     missingRequiredFields.push('missing_session_id');
     mismatches.push('missing_session_id');
   }
+  fieldVerifications.push({
+    field: 'sessionId',
+    expected: null,
+    observed: observedSessionId || null,
+    matched: Boolean(observedSessionId),
+    provenance: !observedSessionId ? 'unavailable' : (fp?.sessionId ?? 'observed_runtime'),
+  });
 
   checkedFields.push('worktreeId');
   const observedWorktreeId =
     typeof observed.worktreeId === 'string' ? observed.worktreeId.trim() : '';
   const expectedWorktreeId = candidate.worktreeId.trim();
+  const worktreeMatched = Boolean(observedWorktreeId && observedWorktreeId === expectedWorktreeId);
   if (!observedWorktreeId) {
     missingRequiredFields.push('missing_worktree_id');
-  } else if (observedWorktreeId !== expectedWorktreeId) {
+  } else if (!worktreeMatched) {
     mismatches.push(
       `worktree_mismatch:expected=${expectedWorktreeId},observed=${observedWorktreeId}`,
     );
   }
+  fieldVerifications.push({
+    field: 'worktreeId',
+    expected: expectedWorktreeId,
+    observed: observedWorktreeId || null,
+    matched: worktreeMatched,
+    provenance: !observedWorktreeId ? 'unavailable' : (fp?.worktreeId ?? 'observed_runtime'),
+  });
 
   checkedFields.push('harness');
   const observedHarness =
     typeof observed.harness === 'string' ? observed.harness.trim() : '';
   const expectedHarness = candidate.harness.trim();
+  const harnessMatched = Boolean(
+    observedHarness && observedHarness.toLowerCase() === expectedHarness.toLowerCase(),
+  );
   if (!observedHarness) {
     missingRequiredFields.push('missing_harness');
-  } else if (observedHarness.toLowerCase() !== expectedHarness.toLowerCase()) {
+  } else if (!harnessMatched) {
     mismatches.push(
       `harness_mismatch:expected=${expectedHarness},observed=${observedHarness}`,
     );
   }
+  fieldVerifications.push({
+    field: 'harness',
+    expected: expectedHarness,
+    observed: observedHarness || null,
+    matched: harnessMatched,
+    provenance: !observedHarness ? 'unavailable' : (fp?.harness ?? 'observed_runtime'),
+  });
 
   checkedFields.push('provider');
   const observedProvider =
     typeof observed.provider === 'string' ? observed.provider.trim() : '';
   const expectedProvider = candidate.provider.trim();
-  if (!observedProvider || observedProvider.toLowerCase() === 'unknown') {
+  const providerPresent = Boolean(observedProvider && observedProvider.toLowerCase() !== 'unknown');
+  const providerMatched = Boolean(
+    providerPresent && observedProvider.toLowerCase() === expectedProvider.toLowerCase(),
+  );
+  if (!providerPresent) {
     missingRequiredFields.push('missing_or_unknown_provider');
-  } else if (observedProvider.toLowerCase() !== expectedProvider.toLowerCase()) {
+  } else if (!providerMatched) {
     mismatches.push(
       `provider_mismatch:expected=${expectedProvider},observed=${observedProvider}`,
     );
   }
+  fieldVerifications.push({
+    field: 'provider',
+    expected: expectedProvider,
+    observed: providerPresent ? observedProvider : null,
+    matched: providerMatched,
+    provenance: !providerPresent ? 'unavailable' : (fp?.provider ?? 'observed_runtime'),
+  });
 
+  // [P2-1] Always require and verify accountFingerprint, even when candidate.accountFingerprint is empty.
+  checkedFields.push('accountFingerprint');
   const expectedAccount =
     typeof candidate.accountFingerprint === 'string' ? candidate.accountFingerprint.trim() : '';
   const observedAccount =
     typeof observed.accountFingerprint === 'string' ? observed.accountFingerprint.trim() : '';
-  if (expectedAccount) {
-    checkedFields.push('accountFingerprint');
-    if (!observedAccount) {
-      missingRequiredFields.push('missing_account_fingerprint');
-    } else if (observedAccount !== expectedAccount) {
-      mismatches.push(
-        `account_mismatch:expected=${expectedAccount},observed=${observedAccount}`,
-      );
-    }
-  } else if (observedAccount) {
-    checkedFields.push('accountFingerprint');
+  const accountMatched = Boolean(
+    observedAccount && (!expectedAccount || observedAccount === expectedAccount),
+  );
+  if (!observedAccount) {
+    missingRequiredFields.push('missing_account_fingerprint');
+  } else if (expectedAccount && observedAccount !== expectedAccount) {
+    mismatches.push(
+      `account_mismatch:expected=${expectedAccount},observed=${observedAccount}`,
+    );
   }
+  fieldVerifications.push({
+    field: 'accountFingerprint',
+    expected: expectedAccount || null,
+    observed: observedAccount || null,
+    matched: accountMatched,
+    provenance: !observedAccount ? 'unavailable' : (fp?.accountFingerprint ?? 'observed_runtime'),
+  });
 
   checkedFields.push('model');
   const observedModel = typeof observed.model === 'string' ? observed.model.trim() : '';
   const expectedModel = (candidate.model ?? '').trim();
+  const modelMatched = Boolean(observedModel && observedModel === expectedModel);
   if (!observedModel) {
     missingRequiredFields.push('missing_model');
-  } else if (observedModel !== expectedModel) {
+  } else if (!modelMatched) {
     mismatches.push(
       `model_mismatch:expected=${expectedModel || 'none'},observed=${observedModel}`,
     );
   }
+  fieldVerifications.push({
+    field: 'model',
+    expected: expectedModel || null,
+    observed: observedModel || null,
+    matched: modelMatched,
+    provenance: !observedModel ? 'unavailable' : (fp?.model ?? 'observed_runtime'),
+  });
 
   const effortSupport: EffortSupportKind = candidate.effortSupport ?? 'unknown';
   const observedEffort =
     typeof observed.effort === 'string' ? observed.effort.trim() : '';
   checkedFields.push('effort');
-  let verificationLevel: EffortVerificationStatus;
+  let effortExpected: string | null = null;
+  let effortMatched = false;
+  let effortProvenance: FieldVerificationProvenance;
   if (effortSupport === 'unsupported_fixed') {
+    effortMatched = !observedEffort;
     if (observedEffort) {
       mismatches.push(`unexpected_effort_for_fixed_model:observed=${observedEffort}`);
     }
-    if (observed.effortVerificationStatus === 'unverified') {
-      verificationLevel = 'unverified';
-    } else if (observed.effortVerificationStatus === 'admitted_only') {
-      verificationLevel = 'admitted_only';
-    } else {
-      verificationLevel = 'verified';
-    }
+    const derivedFixed: FieldVerificationProvenance =
+      observed.effortVerificationStatus === 'unverified'
+        ? 'unavailable'
+        : observed.effortVerificationStatus === 'admitted_only'
+          ? 'admitted_launch'
+          : 'observed_runtime';
+    effortProvenance = fp?.effort ?? derivedFixed;
   } else {
     const expectedEffort = (candidate.effort ?? '').trim();
-    let effortMatches = false;
+    effortExpected = expectedEffort || null;
     if (!observedEffort) {
       missingRequiredFields.push('missing_effort_or_unverified');
     } else if (observedEffort.toLowerCase() !== expectedEffort.toLowerCase()) {
@@ -922,25 +1046,73 @@ export function verifyLaunchedSessionSettings(
         `effort_mismatch:expected=${expectedEffort || 'none'},observed=${observedEffort}`,
       );
     } else {
-      effortMatches = true;
+      effortMatched = true;
     }
 
-    if (observed.effortVerificationStatus === 'unverified') {
+    const derivedEffort: FieldVerificationProvenance = !observedEffort
+      ? 'unavailable'
+      : observed.effortVerificationStatus === 'verified'
+        ? 'observed_runtime'
+        : observed.effortVerificationStatus === 'admitted_only'
+          ? 'admitted_launch'
+          : 'unavailable';
+    effortProvenance = fp?.effort ?? derivedEffort;
+    if (effortProvenance === 'unavailable') {
       missingRequiredFields.push('effort_unverified');
-      verificationLevel = 'unverified';
-    } else if (observed.effortVerificationStatus === 'admitted_only') {
-      verificationLevel = effortMatches ? 'admitted_only' : 'unverified';
-    } else if (effortMatches && observed.effortVerificationStatus === 'verified') {
-      verificationLevel = 'verified';
-    } else {
-      verificationLevel = 'unverified';
+    }
+  }
+  fieldVerifications.push({
+    field: 'effort',
+    expected: effortExpected,
+    observed: observedEffort || null,
+    matched: effortMatched,
+    provenance: effortProvenance,
+  });
+
+  // [P1-4] & [P2-1] Collect usage-inferred, configured-only, and unavailable fields across ALL required checks.
+  const requiredDetails = fieldVerifications;
+  const inferredOnlyFields: string[] = [];
+  const configuredOnlyFields: string[] = [];
+  for (const detail of requiredDetails) {
+    if (detail.provenance === 'inferred_usage') {
+      inferredOnlyFields.push(INFERRED_FIELD_REASON[detail.field]);
+    } else if (detail.provenance === 'configured_intent') {
+      configuredOnlyFields.push(CONFIGURED_ONLY_FIELD_REASON[detail.field]);
+    } else if (
+      detail.provenance === 'unavailable' &&
+      detail.field !== 'effort' &&
+      !missingRequiredFields.includes(UNAVAILABLE_FIELD_REASON[detail.field])
+    ) {
+      missingRequiredFields.push(UNAVAILABLE_FIELD_REASON[detail.field]);
     }
   }
 
+  let verificationLevel: PostLaunchVerificationLevel;
+  if (mismatches.length > 0 || missingRequiredFields.length > 0) {
+    verificationLevel = 'unverified';
+  } else if (inferredOnlyFields.length > 0) {
+    verificationLevel = 'inferred_only';
+  } else if (configuredOnlyFields.length > 0) {
+    verificationLevel = 'configured_only';
+  } else if (requiredDetails.some((d) => d.provenance === 'admitted_launch')) {
+    verificationLevel = 'admitted_only';
+  } else if (requiredDetails.every((d) => d.provenance === 'observed_runtime')) {
+    verificationLevel = 'verified';
+  } else {
+    verificationLevel = 'unverified';
+  }
+
   return {
-    ok: mismatches.length === 0 && missingRequiredFields.length === 0,
+    ok:
+      mismatches.length === 0 &&
+      missingRequiredFields.length === 0 &&
+      inferredOnlyFields.length === 0 &&
+      configuredOnlyFields.length === 0,
     mismatches,
     missingRequiredFields,
+    inferredOnlyFields,
+    configuredOnlyFields,
+    fieldVerifications,
     verificationLevel,
     checkedFields,
   };
@@ -2079,6 +2251,45 @@ export class GenerationRotationEngine {
     return { ok: true, record: blocked, reason: gate.detail };
   }
 
+  /**
+   * Clears a pre-invoke `markLaunchPending` journal when a pre-launch or post-createRun gate
+   * blocks strictly BEFORE `launchFreshAgent` is invoked (so no uncertain launch lingers and
+   * safe rollback can proceed cleanly).
+   */
+  abortPendingLaunchBeforeInvoke(input: {
+    readonly rotationId: string;
+    readonly generation: number;
+    readonly reason: string;
+    readonly now: number;
+  }): RotationTransitionResult {
+    const fresh = this.checkFreshness(input.rotationId, input.generation);
+    if (!fresh.ok) {
+      return { ok: false, record: fresh.record, reason: fresh.reason };
+    }
+    const record = fresh.record;
+    if (record.phase !== 'old_fenced' || record.launchState !== 'pending') {
+      return { ok: false, record, reason: 'launch_abort_not_allowed' };
+    }
+    const updated: GenerationRotationRecord = {
+      ...record,
+      launchAttempted: false,
+      launchOutcomeUncertain: false,
+      launchState: 'none',
+      blockReason: input.reason,
+      holdReason: input.reason,
+      events: appendEvent(
+        record,
+        record.phase,
+        'launch_aborted_before_invoke',
+        `Aborted pending launch before invoke: ${input.reason}`,
+        input.now,
+      ),
+      updatedAt: input.now,
+    };
+    this.rotations.set(updated.rotationId, updated);
+    return { ok: true, record: updated, reason: 'pending_launch_aborted_before_invoke' };
+  }
+
   confirmOldGenerationFenced(input: {
     readonly rotationId: string;
     readonly generation: number;
@@ -2417,15 +2628,21 @@ export class GenerationRotationEngine {
       );
       const hasMismatches = input.postLaunchVerification.mismatches.length > 0;
       const hasMissing = input.postLaunchVerification.missingRequiredFields.length > 0;
+      const inferredOnlyFields = input.postLaunchVerification.inferredOnlyFields ?? [];
+      const configuredOnlyFields = input.postLaunchVerification.configuredOnlyFields ?? [];
+      const hasInferredOnly = inferredOnlyFields.length > 0;
+      const hasConfiguredOnly = configuredOnlyFields.length > 0;
       const blockReason = hasUnexpectedBootstrap
         ? 'bootstrap_unexpected_activity'
-        : hasMissing && !hasMismatches
+        : (hasMissing || hasInferredOnly || hasConfiguredOnly) && !hasMismatches
           ? 'post_launch_settings_unverified'
           : 'post_launch_settings_mismatch';
       const issueSummary =
         [
           ...input.postLaunchVerification.mismatches,
           ...input.postLaunchVerification.missingRequiredFields,
+          ...inferredOnlyFields,
+          ...configuredOnlyFields,
         ].join('; ') || blockReason;
       if (input.launchResult.newSessionId?.trim()) {
         this.fencedMismatchedSessionIds.add(input.launchResult.newSessionId.trim());

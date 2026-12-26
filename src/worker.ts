@@ -54,6 +54,9 @@ import {
   type AgentModelDescriptor,
   type AgentSessionMetadata,
   type AgentSessionShowInfo,
+  type LaunchFieldSource,
+  type ManagedAccountInfo,
+  type ManagedAccountsListResult,
   type OrchestrationGateRecord,
   type OrchestrationTaskRecord,
 } from './adapters/execution/orchestration-cli.ts';
@@ -116,7 +119,9 @@ import {
   type CoordinatorGenerationBinding,
   type EffortSupportKind,
   type EffortVerificationStatus,
+  type FieldVerificationProvenance,
   type GenerationRotationRecord,
+  type PostLaunchVerificationField,
   type ProjectContextGuardMode,
   type RotationTransitionResult,
   type SharedSafetyGateInput,
@@ -842,11 +847,204 @@ function validateSemanticClassifierConfigInput(
   };
 }
 
+const PAYG_OR_API_KEY_ACCOUNT_RE =
+  /api[_-]?key|payg|pay[_-]?as[_-]?you[_-]?go|usage[_-]?based|byok/i;
+
+function isManagedAccountPaygOrApiKey(
+  acct: Pick<ManagedAccountInfo, 'plan' | 'authMode'>,
+): boolean {
+  if (acct.plan && PAYG_OR_API_KEY_ACCOUNT_RE.test(acct.plan)) return true;
+  if (acct.authMode && PAYG_OR_API_KEY_ACCOUNT_RE.test(acct.authMode)) return true;
+  return false;
+}
+
+/**
+ * Pure pre-launch gate verifying that the host/CLI can faithfully honor the requested billing
+ * provider route and managed account without silent fallback or mutating host-global selection.
+ */
+export function checkLaunchAccountAndProviderSupport(params: {
+  readonly harness: string;
+  readonly provider: string;
+  readonly accountFingerprint: string;
+  readonly claudeRoutedToZai: boolean;
+  readonly managedAccounts: ManagedAccountsListResult | null;
+  readonly supportsLaunchProviderFlag?: boolean;
+  readonly supportsLaunchAccountFlag?: boolean;
+  readonly allowPayAsYouGo?: boolean;
+}): { readonly ok: boolean; readonly reason: string | null } {
+  const harness = params.harness.trim().toLowerCase();
+  const provider = params.provider.trim().toLowerCase();
+  const reqAccount = params.accountFingerprint.trim();
+
+  if (params.supportsLaunchProviderFlag !== true) {
+    if (harness === 'claude') {
+      if (provider === 'zai-glm' && !params.claudeRoutedToZai) {
+        return { ok: false, reason: 'provider_route_mismatch:claude_not_routed_to_zai' };
+      }
+      if (provider === 'anthropic' && params.claudeRoutedToZai) {
+        return { ok: false, reason: 'provider_route_mismatch:claude_routed_to_zai' };
+      }
+      if (provider !== 'zai-glm' && provider !== 'anthropic') {
+        return { ok: false, reason: 'provider_launch_selection_unsupported' };
+      }
+    } else if (harness === 'codex' && provider !== 'codex') {
+      return { ok: false, reason: 'provider_launch_selection_unsupported' };
+    } else if (harness === 'antigravity' && provider !== 'antigravity') {
+      return { ok: false, reason: 'provider_launch_selection_unsupported' };
+    }
+  }
+
+  let matchedOrActiveAccount: ManagedAccountInfo | undefined;
+  const isExplicitNonDefault = reqAccount !== '' && reqAccount.toLowerCase() !== 'default';
+
+  if (params.supportsLaunchAccountFlag !== true) {
+    // [P1-1] Always fail closed on failed/malformed account listing, even for "" / "default".
+    if (params.managedAccounts !== null && !params.managedAccounts.ok) {
+      return { ok: false, reason: 'account_listing_unavailable' };
+    }
+    if (isExplicitNonDefault) {
+      if (!params.managedAccounts || !params.managedAccounts.ok) {
+        return { ok: false, reason: 'account_listing_unavailable' };
+      }
+      const agentEntry = params.managedAccounts.byAgent[harness];
+      if (!agentEntry) {
+        return { ok: false, reason: 'requested_account_unavailable' };
+      }
+      const idMatches = agentEntry.accounts.filter((acct) => acct.id === reqAccount);
+      let matchedAccount: ManagedAccountInfo | undefined;
+      if (idMatches.length === 1) {
+        matchedAccount = idMatches[0];
+      } else if (idMatches.length > 1) {
+        return { ok: false, reason: 'ambiguous_account_label' };
+      } else {
+        const labelMatches = agentEntry.accounts.filter(
+          (acct) => acct.label !== null && acct.label === reqAccount,
+        );
+        if (labelMatches.length > 1) {
+          return { ok: false, reason: 'ambiguous_account_label' };
+        }
+        matchedAccount = labelMatches[0];
+      }
+      if (!matchedAccount) {
+        return { ok: false, reason: 'requested_account_unavailable' };
+      }
+      if (agentEntry.activeAccountId !== matchedAccount.id) {
+        return { ok: false, reason: 'per_launch_account_selection_unsupported' };
+      }
+      matchedOrActiveAccount = matchedAccount;
+    } else if (params.managedAccounts?.ok) {
+      const agentEntry = params.managedAccounts.byAgent[harness];
+      if (agentEntry && agentEntry.accounts.length > 1 && !agentEntry.activeAccountId) {
+        return { ok: false, reason: 'ambiguous_multi_account_host' };
+      }
+      if (agentEntry) {
+        if (agentEntry.activeAccountId) {
+          matchedOrActiveAccount = agentEntry.accounts.find(
+            (acct) => acct.id === agentEntry.activeAccountId,
+          );
+        } else {
+          const activeList = agentEntry.accounts.filter((acct) => acct.active);
+          if (activeList.length === 1) {
+            matchedOrActiveAccount = activeList[0];
+          }
+        }
+      }
+    }
+  } else if (params.managedAccounts?.ok) {
+    const agentEntry = params.managedAccounts.byAgent[harness];
+    if (agentEntry) {
+      if (isExplicitNonDefault) {
+        const idMatches = agentEntry.accounts.filter((acct) => acct.id === reqAccount);
+        if (idMatches.length === 1) {
+          matchedOrActiveAccount = idMatches[0];
+        } else if (idMatches.length > 1) {
+          return { ok: false, reason: 'ambiguous_account_label' };
+        } else {
+          const labelMatches = agentEntry.accounts.filter(
+            (acct) => acct.label !== null && acct.label === reqAccount,
+          );
+          if (labelMatches.length > 1) {
+            return { ok: false, reason: 'ambiguous_account_label' };
+          }
+          matchedOrActiveAccount = labelMatches[0];
+        }
+      } else if (agentEntry.activeAccountId) {
+        matchedOrActiveAccount = agentEntry.accounts.find(
+          (acct) => acct.id === agentEntry.activeAccountId,
+        );
+      } else {
+        const activeList = agentEntry.accounts.filter((acct) => acct.active);
+        if (activeList.length === 1) {
+          matchedOrActiveAccount = activeList[0];
+        }
+      }
+    }
+  }
+
+  // [P1-2] Block unapproved PAYG / API-key active/matched managed account.
+  if (
+    matchedOrActiveAccount &&
+    params.allowPayAsYouGo !== true &&
+    isManagedAccountPaygOrApiKey(matchedOrActiveAccount)
+  ) {
+    return { ok: false, reason: 'active_account_payg_unapproved' };
+  }
+
+  return { ok: true, reason: null };
+}
+
+function mapLaunchFieldSourceToProvenance(
+  source: LaunchFieldSource | undefined,
+): FieldVerificationProvenance {
+  if (source === 'runtime') return 'observed_runtime';
+  if (source === 'receipt_admitted') return 'admitted_launch';
+  if (source === 'configured') return 'configured_intent';
+  if (source === 'none') return 'unavailable';
+  return 'admitted_launch';
+}
+
+function provenanceRank(p: FieldVerificationProvenance): number {
+  switch (p) {
+    case 'observed_runtime':
+      return 4;
+    case 'admitted_launch':
+      return 3;
+    case 'configured_intent':
+      return 2;
+    case 'inferred_usage':
+      return 1;
+    case 'unavailable':
+      return 0;
+  }
+}
+
+function pickBestProvenancedValue(
+  candidates: ReadonlyArray<{
+    readonly value: string | null | undefined;
+    readonly provenance: FieldVerificationProvenance;
+  }>,
+): { readonly value: string | null; readonly provenance: FieldVerificationProvenance } {
+  let best: { readonly value: string | null; readonly provenance: FieldVerificationProvenance } = {
+    value: null,
+    provenance: 'unavailable',
+  };
+  for (const cand of candidates) {
+    const trimmed = typeof cand.value === 'string' ? cand.value.trim() : '';
+    if (!trimmed) continue;
+    if (provenanceRank(cand.provenance) > provenanceRank(best.provenance)) {
+      best = { value: trimmed, provenance: cand.provenance };
+    }
+  }
+  return best;
+}
+
 export function resolveObservedLaunchIdentity(params: {
   readonly observedHarness: string | null;
   readonly observedModel: string | null;
   readonly observedProvider: string | null;
+  readonly observedProviderProvenance?: FieldVerificationProvenance;
   readonly observedAccountFingerprint: string | null;
+  readonly observedAccountProvenance?: FieldVerificationProvenance;
   readonly newSessionId: string | null;
   readonly newHandle: string | null;
   readonly observedIdentities: Record<string, SessionIdentity>;
@@ -856,7 +1054,9 @@ export function resolveObservedLaunchIdentity(params: {
   readonly claudeRoutedToZai: boolean;
 }): {
   readonly provider: string | null;
+  readonly providerProvenance: FieldVerificationProvenance;
   readonly accountFingerprint: string | null;
+  readonly accountProvenance: FieldVerificationProvenance;
 } {
   const rawProvider =
     typeof params.observedProvider === 'string' ? params.observedProvider.trim() : '';
@@ -869,28 +1069,38 @@ export function resolveObservedLaunchIdentity(params: {
     (params.newHandle ? params.observedIdentities[params.newHandle] : undefined) ??
     null;
 
-  let provider: string | null =
-    rawProvider && rawProvider.toLowerCase() !== 'unknown' ? rawProvider : null;
-  if (!provider && observedId?.provider && observedId.provider.toLowerCase() !== 'unknown') {
+  let provider: string | null = null;
+  let providerProvenance: FieldVerificationProvenance = 'unavailable';
+  if (rawProvider && rawProvider.toLowerCase() !== 'unknown') {
+    provider = rawProvider;
+    providerProvenance = params.observedProviderProvenance ?? 'observed_runtime';
+  } else if (observedId?.provider && observedId.provider.toLowerCase() !== 'unknown') {
     provider = observedId.provider;
-  }
-  const normHarness = (params.observedHarness ?? '').trim();
-  if (!provider && normHarness && normHarness.toLowerCase() !== 'unknown') {
-    const inferred = inferOrchestrationWorkerIdentity(
-      normHarness,
-      params.observedModel,
-      params.claudeRoutedToZai,
-    );
-    if (inferred.provider && inferred.provider.toLowerCase() !== 'unknown') {
-      provider = inferred.provider;
+    providerProvenance = 'configured_intent';
+  } else {
+    const normHarness = (params.observedHarness ?? '').trim();
+    if (normHarness && normHarness.toLowerCase() !== 'unknown') {
+      const inferred = inferOrchestrationWorkerIdentity(
+        normHarness,
+        params.observedModel,
+        params.claudeRoutedToZai,
+      );
+      if (inferred.provider && inferred.provider.toLowerCase() !== 'unknown') {
+        provider = inferred.provider;
+        providerProvenance = 'inferred_usage';
+      }
     }
   }
 
-  let accountFingerprint: string | null = rawAccount || null;
-  if (!accountFingerprint && observedId?.accountFingerprint?.trim()) {
+  let accountFingerprint: string | null = null;
+  let accountProvenance: FieldVerificationProvenance = 'unavailable';
+  if (rawAccount) {
+    accountFingerprint = rawAccount;
+    accountProvenance = params.observedAccountProvenance ?? 'observed_runtime';
+  } else if (observedId?.accountFingerprint?.trim()) {
     accountFingerprint = observedId.accountFingerprint.trim();
-  }
-  if (!accountFingerprint && provider && provider.toLowerCase() !== 'unknown') {
+    accountProvenance = 'configured_intent';
+  } else if (provider && provider.toLowerCase() !== 'unknown') {
     const inferred = inferAccountFingerprintFromUsage(provider, params.latestUsage);
     const expected = params.expectedAccountFingerprint?.trim() || '';
     const isExplicitNonDefault = expected !== '' && expected.toLowerCase() !== 'default';
@@ -912,14 +1122,18 @@ export function resolveObservedLaunchIdentity(params: {
           })();
         if (inferred === expected && freshnessOk) {
           accountFingerprint = inferred;
+          // Usage-based inference is NEVER proof of actual runtime account!
+          accountProvenance = 'inferred_usage';
         }
       } else {
         accountFingerprint = inferred;
+        // Usage-based inference is NEVER proof of actual runtime account!
+        accountProvenance = 'inferred_usage';
       }
     }
   }
 
-  return { provider, accountFingerprint };
+  return { provider, providerProvenance, accountFingerprint, accountProvenance };
 }
 
 function inferAccountFingerprintFromUsage(
@@ -1829,6 +2043,8 @@ export interface ContextGuardRuntimeDeps {
   readonly listRunGatesStrict?: (runId: string) => Promise<StrictListResult<OrchestrationGateRecord>>;
   /** Optional dynamic model discovery hook (`orca agent models`). */
   readonly listAgentModels?: (agent: string) => Promise<StrictListResult<AgentModelDescriptor>>;
+  /** Optional managed account discovery hook (`orca account list [--agent <id>] --json`). */
+  readonly listManagedAccounts?: (agent?: string) => Promise<ManagedAccountsListResult>;
   /** Optional single-session metadata hook (`orca agent show`). */
   readonly showAgentSession?: (sessionId: string) => Promise<
     | { readonly ok: true; readonly session: AgentSessionShowInfo }
@@ -1873,6 +2089,8 @@ export interface ContextGuardRuntimeDeps {
     readonly agent: string;
     readonly worktreeId: string;
     readonly surface: 'chat' | 'terminal';
+    readonly provider?: string | null;
+    readonly account?: string | null;
     readonly model: string | null;
     readonly effort: string | null;
     readonly prompt: string;
@@ -1885,12 +2103,15 @@ export interface ContextGuardRuntimeDeps {
     readonly error?: string;
     readonly terminalHandle?: string | null;
     readonly model?: string | null;
+    readonly modelSource?: LaunchFieldSource;
     readonly effort?: string | null;
-    readonly effortSource?: 'runtime' | 'receipt_admitted' | 'none';
+    readonly effortSource?: LaunchFieldSource;
     readonly worktreeId?: string | null;
     readonly agent?: string | null;
     readonly provider?: string | null;
+    readonly providerSource?: LaunchFieldSource;
     readonly accountFingerprint?: string | null;
+    readonly accountSource?: LaunchFieldSource;
   }>;
   /** Optional authoritative Claude→Z.ai routing state for post-launch provider verification. */
   readonly isClaudeRoutedToZai?: () => boolean;
@@ -3119,6 +3340,8 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       harness,
       isolatedTelemetryVerified: true,
       nativeChatPreBlockAvailable: hasVerifiedBootstrapPreBlock('chat', harness),
+      launchAccountFlagSupported: false,
+      runtimeAccountObservable: false,
       productionAutoSwitchStatus: 'blocked_upstream',
       reason: 'bootstrap_preblock_unavailable',
     }));
@@ -4136,6 +4359,212 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       return null;
     }
 
+    /**
+     * [P2-2] Shared safe rollback helper for pre-launch, post-createRun, and post-launch failures.
+     * Holds both generations when the old coordinator cannot safely resume; otherwise restores
+     * old binding to `active` and sends `COORDINATOR_ROLLBACK_CONTINUE_PROMPT` if a retirement stop
+     * had already been sent.
+     */
+    const executeSafeRollbackToOldCoordinator = async (params: {
+      readonly failureReason: string;
+      readonly newSessionConfirmedInactive: boolean;
+      readonly launchOutcomeUncertain: boolean;
+      readonly fallbackRecord: GenerationRotationRecord;
+      readonly verificationLevel?: SwitchHistoryEntry['verificationLevel'];
+      readonly historyOutcomeOnRollback: 'blocked' | 'rolled_back';
+      readonly returnReasonOnHold?: string;
+    }): Promise<RotationTransitionResult | null> => {
+      const { failureReason, newSessionConfirmedInactive, launchOutcomeUncertain, fallbackRecord } = params;
+      if (launchOutcomeUncertain || !newSessionConfirmedInactive) {
+        recordSwitchOutcome(
+          fallbackRecord,
+          'held',
+          `rollback_unsafe:${launchOutcomeUncertain ? 'launch_outcome_uncertain' : 'new_session_not_inactive'}:${failureReason}`,
+          params.verificationLevel,
+        );
+        syncEngineToState();
+        await deps.persistState(nowFn());
+        if (deps.notifyOperator) {
+          await deps
+            .notifyOperator(
+              'Usage Guard: 司令塔切替を安全保留しました',
+              `新セッションの非稼働を確認できないため旧司令塔 (${record.oldRunId}) を自動再開せず安全保留しました (${failureReason})。`,
+            )
+            .catch(() => {});
+        }
+        return null;
+      }
+
+      const oldBinding = deps.rotationEngine.getCoordinatorBinding(record.projectId, record.oldRunId);
+      const oldProviderPolicy = oldBinding
+        ? (deps.getProviderPolicy?.(oldBinding.provider) ?? null)
+        : null;
+      const gateAfterRollback = evaluateSharedSafetyGate(
+        buildSafetyGateForProject('rotation', record.projectId, record.oldRunId, true),
+      );
+      const oldProviderStopped = oldProviderPolicy?.shouldStop === true;
+      const unsafeToResumeOld = !gateAfterRollback.allowed || oldProviderStopped;
+      if (unsafeToResumeOld) {
+        const stopDetail = oldProviderStopped
+          ? `old_provider_stopped:${oldBinding?.provider ?? 'unknown'}`
+          : (gateAfterRollback.blockingReason ?? 'safety_gate_blocked');
+        const heldRec = deps.rotationEngine.holdRotationBothGenerations({
+          rotationId,
+          generation: record.fromGeneration,
+          reason: `${failureReason}:rollback_continue_held_unsafe`,
+          detail: stopDetail,
+          now: nowFn(),
+        });
+        recordSwitchOutcome(
+          heldRec.record ?? fallbackRecord,
+          'held',
+          `${failureReason}:rollback_continue_held_unsafe`,
+          params.verificationLevel,
+        );
+        syncEngineToState();
+        await deps.persistState(nowFn());
+        auditRotation(
+          rotationId,
+          ['rollback_continue_held_unsafe', failureReason, stopDetail],
+          `Held both generations safely after switch failure because old coordinator ${record.oldRunId} is not safely resumable (${stopDetail}; ${failureReason})`,
+          true,
+        );
+        if (deps.notifyOperator) {
+          await deps
+            .notifyOperator(
+              'Usage Guard: 司令塔切替を安全保留しました',
+              `旧司令塔 (${record.oldRunId}) を安全に再開できないため両世代を隔離保留しました (${stopDetail}; ${failureReason})。`,
+            )
+            .catch(() => {});
+        }
+        return heldRec.record
+          ? {
+              ...heldRec,
+              ok: false,
+              reason: params.returnReasonOnHold ?? `${failureReason}:rollback_continue_held_unsafe`,
+            }
+          : null;
+      }
+
+      const rolled = deps.rotationEngine.rollbackFailedLaunchToOldCoordinator({
+        rotationId,
+        generation: record.fromGeneration,
+        reason: failureReason,
+        newSessionConfirmedInactive: true,
+        now: nowFn(),
+      });
+      if (!rolled.ok || !rolled.record) {
+        return null;
+      }
+
+      let continueOutcome = 'no_stop_sent';
+      const hadRetirementStop = (record.retirementStopAttempts ?? 0) > 0;
+      const oldSessionId = record.oldSessionId?.trim() ?? '';
+      if (hadRetirementStop && oldSessionId && deps.sendAgentMessage) {
+        const releaseContExemptions: Array<() => void> = [];
+        try {
+          if (deps.registerControlTransaction) {
+            releaseContExemptions.push(
+              deps.registerControlTransaction({
+                kind: 'continue',
+                terminalId: oldSessionId,
+                expectedPayload: COORDINATOR_ROLLBACK_CONTINUE_PROMPT,
+                ttlMs: SELF_EXEMPTION_TTL_MS,
+              }),
+            );
+          }
+          const contRes = await deps.sendAgentMessage(
+            oldSessionId,
+            COORDINATOR_ROLLBACK_CONTINUE_PROMPT,
+            { now: false },
+          );
+          continueOutcome = contRes.ok
+            ? `continue_sent:${oldSessionId}`
+            : `continue_failed:${safeErrorText(contRes.error, 'agent_send_failed')}`;
+        } catch (err) {
+          continueOutcome = `continue_failed:${safeErrorText(err, 'agent_send_failed')}`;
+        } finally {
+          for (const release of releaseContExemptions) release();
+        }
+        recordSwitchOutcome(
+          rolled.record,
+          params.historyOutcomeOnRollback,
+          `${failureReason}:${continueOutcome}`,
+          params.verificationLevel,
+        );
+      } else {
+        recordSwitchOutcome(
+          rolled.record,
+          params.historyOutcomeOnRollback,
+          failureReason,
+          params.verificationLevel,
+        );
+      }
+      syncEngineToState();
+      await deps.persistState(nowFn());
+      auditRotation(
+        rotationId,
+        ['rotation_rolled_back_to_old_coordinator', failureReason, continueOutcome],
+        `Safely rolled back rotation to old coordinator ${record.oldRunId} (${failureReason}; ${continueOutcome})`,
+        true,
+      );
+      return { ...rolled, ok: false, reason: failureReason };
+    };
+
+    const runAccountAndProviderGate = async (): Promise<
+      { readonly ok: true; readonly claudeRoutedToZaiNow: boolean } | { readonly ok: false; readonly reason: string }
+    > => {
+      const claudeRoutedToZaiNow = deps.isClaudeRoutedToZai?.() ?? false;
+      let managedAccounts: ManagedAccountsListResult | null = null;
+      if (deps.listManagedAccounts) {
+        try {
+          managedAccounts = await deps.listManagedAccounts(candidate.harness);
+        } catch (err) {
+          managedAccounts = {
+            ok: false,
+            error: safeErrorText(err, 'account_list_failed'),
+          };
+        }
+      }
+      const support = checkLaunchAccountAndProviderSupport({
+        harness: candidate.harness,
+        provider: candidate.provider,
+        accountFingerprint: candidate.accountFingerprint ?? '',
+        claudeRoutedToZai: claudeRoutedToZaiNow,
+        managedAccounts,
+        allowPayAsYouGo: record.requestedTarget?.allowPayAsYouGo === true,
+      });
+      if (!support.ok) {
+        return {
+          ok: false,
+          reason: support.reason ?? 'pre_launch_account_or_provider_unsupported',
+        };
+      }
+      return { ok: true, claudeRoutedToZaiNow };
+    };
+
+    // 0) Pre-launch explicit provider route & managed account gate BEFORE journaling/launch.
+    const preLaunchGate = await runAccountAndProviderGate();
+    if (!preLaunchGate.ok) {
+      const blockReason = preLaunchGate.reason;
+      auditRotation(
+        rotationId,
+        ['pre_launch_gate_blocked', blockReason],
+        `Pre-launch provider/account check blocked successor launch (${blockReason}); no session launched`,
+        true,
+      );
+      const rolled = await executeSafeRollbackToOldCoordinator({
+        failureReason: blockReason,
+        newSessionConfirmedInactive: true,
+        launchOutcomeUncertain: false,
+        fallbackRecord: record,
+        historyOutcomeOnRollback: 'blocked',
+        returnReasonOnHold: blockReason,
+      });
+      return rolled ?? { ok: false, record, reason: blockReason };
+    }
+    let claudeRoutedToZaiNow = preLaunchGate.claudeRoutedToZaiNow;
+
     // 1) Durable pre-launch journal BEFORE any external launch side effect.
     const journaled = deps.rotationEngine.markLaunchPending(rotationId, launchOpId, nowFn());
     if (!journaled.ok) return journaled;
@@ -4177,9 +4606,39 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     }
     if (!newRunId) newRunId = `${record.oldRunId}_gen${record.toGeneration}`;
 
-    // 4) Safety re-check AFTER the createRun await, right before the launch invoke.
+    // 4) Safety & host account re-check AFTER the createRun await, immediately before launch invoke.
     const heldAfterCreateRun = await abortHeldLaunch(record);
     if (heldAfterCreateRun) return heldAfterCreateRun;
+
+    // [P1-2] Catch any host account or routing change that happened during createRun.
+    const postCreateRunGate = await runAccountAndProviderGate();
+    if (!postCreateRunGate.ok) {
+      const blockReason = postCreateRunGate.reason;
+      deps.rotationEngine.abortPendingLaunchBeforeInvoke({
+        rotationId,
+        generation: record.fromGeneration,
+        reason: blockReason,
+        now: nowFn(),
+      });
+      syncEngineToState();
+      await deps.persistState(nowFn());
+      auditRotation(
+        rotationId,
+        ['pre_launch_gate_blocked', 'post_create_run_recheck', blockReason],
+        `Post-createRun provider/account check blocked successor launch (${blockReason}); no session launched`,
+        true,
+      );
+      const rolled = await executeSafeRollbackToOldCoordinator({
+        failureReason: blockReason,
+        newSessionConfirmedInactive: true,
+        launchOutcomeUncertain: false,
+        fallbackRecord: deps.rotationEngine.getRotation(rotationId) ?? record,
+        historyOutcomeOnRollback: 'blocked',
+        returnReasonOnHold: blockReason,
+      });
+      return rolled ?? { ok: false, record: deps.rotationEngine.getRotation(rotationId) ?? record, reason: blockReason };
+    }
+    claudeRoutedToZaiNow = postCreateRunGate.claudeRoutedToZaiNow;
 
     // 5) Phase A: Launch dormant successor WITHOUT work prompt so unverified/mismatched sessions
     //    cannot begin real work before post-launch verification passes.
@@ -4204,6 +4663,8 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         agent: candidate.harness,
         worktreeId: candidate.worktreeId,
         surface: 'chat',
+        provider: candidate.provider,
+        account: candidate.accountFingerprint,
         model: candidate.model,
         effort:
           candidate.model && candidate.effortSupport !== 'unsupported_fixed'
@@ -4237,28 +4698,42 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     let shownOk = false;
     let bootstrapAttemptedInLaunch = false;
     if (launchResult.kind === 'launched') {
+      const rawModel = raw.model?.trim() ? raw.model.trim() : null;
+      const rawModelSource = raw.modelSource;
       const rawEffort = raw.effort?.trim() ? raw.effort.trim() : null;
       const rawEffortSource = raw.effortSource;
+      const rawProvider = raw.provider?.trim() ? raw.provider.trim() : null;
+      const rawProviderSource = raw.providerSource;
+      const rawAccount = raw.accountFingerprint?.trim() ? raw.accountFingerprint.trim() : null;
+      const rawAccountSource = raw.accountSource;
       let shownModel: string | null = null;
+      let shownModelSource: LaunchFieldSource | undefined;
       let shownEffort: string | null = null;
-      let shownEffortSource: 'runtime' | 'receipt_admitted' | 'none' | undefined;
+      let shownEffortSource: LaunchFieldSource | undefined;
+      let shownSessionId: string | null = null;
       let shownWorktreeId: string | null = null;
       let shownHarness: string | null = null;
       let shownProvider: string | null = null;
+      let shownProviderSource: LaunchFieldSource | undefined;
       let shownAccountFingerprint: string | null = null;
+      let shownAccountSource: LaunchFieldSource | undefined;
       if (launchResult.newSessionId && deps.showAgentSession) {
         try {
           const shown = await deps.showAgentSession(launchResult.newSessionId);
           if (shown.ok) {
             shownOk = true;
             shownState = shown.session.state ?? null;
+            shownSessionId = shown.session.orcaSessionId?.trim() || null;
             shownModel = shown.session.model ?? null;
+            shownModelSource = shown.session.modelSource;
             shownEffort = shown.session.effort?.trim() ? shown.session.effort.trim() : null;
             shownEffortSource = shown.session.effortSource;
             shownWorktreeId = shown.session.worktreeId ?? null;
             shownHarness = shown.session.agent ?? null;
             shownProvider = shown.session.provider ?? null;
+            shownProviderSource = shown.session.providerSource;
             shownAccountFingerprint = shown.session.accountFingerprint ?? null;
+            shownAccountSource = shown.session.accountSource;
           }
         } catch {
           // Proceed strictly with receipt-only / telemetry fields; missing required fields fail closed below.
@@ -4267,6 +4742,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
 
       let observedWorktreeId = shownWorktreeId ?? raw.worktreeId ?? null;
       let observedHarness = shownHarness ?? raw.agent ?? null;
+      let telemetryFound = false;
       let telemetryModel: string | null = null;
       let telemetryEffort: string | null = null;
       let telemetryProviderHint: string | null = null;
@@ -4284,6 +4760,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
               : {}),
           });
           if (meta.found && meta.source === 'runtime_telemetry') {
+            telemetryFound = true;
             telemetryModel = meta.model?.trim() ? meta.model.trim() : null;
             telemetryEffort = meta.effort?.trim() ? meta.effort.trim() : null;
             telemetryProviderHint = meta.providerHint?.trim() ? meta.providerHint.trim() : null;
@@ -4460,16 +4937,25 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
             if (shownAfter.ok) {
               shownOk = true;
               shownState = shownAfter.session.state ?? null;
-              shownModel = shownAfter.session.model ?? shownModel;
+              shownSessionId = shownAfter.session.orcaSessionId?.trim() || shownSessionId;
+              if (shownAfter.session.model?.trim()) {
+                shownModel = shownAfter.session.model.trim();
+                shownModelSource = shownAfter.session.modelSource;
+              }
               if (shownAfter.session.effort?.trim()) {
                 shownEffort = shownAfter.session.effort.trim();
                 shownEffortSource = shownAfter.session.effortSource;
               }
               shownWorktreeId = shownAfter.session.worktreeId ?? shownWorktreeId;
               shownHarness = shownAfter.session.agent ?? shownHarness;
-              shownProvider = shownAfter.session.provider ?? shownProvider;
-              shownAccountFingerprint =
-                shownAfter.session.accountFingerprint ?? shownAccountFingerprint;
+              if (shownAfter.session.provider?.trim()) {
+                shownProvider = shownAfter.session.provider.trim();
+                shownProviderSource = shownAfter.session.providerSource;
+              }
+              if (shownAfter.session.accountFingerprint?.trim()) {
+                shownAccountFingerprint = shownAfter.session.accountFingerprint.trim();
+                shownAccountSource = shownAfter.session.accountSource;
+              }
             }
           } catch {
             // Keep prior shown values.
@@ -4518,6 +5004,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           } else if (gitChanged) {
             bootstrapUnexpectedActivityReason = 'bootstrap_git_status_changed';
           } else if (waitOk && bootMeta?.found && bootMeta.source === 'runtime_telemetry') {
+            telemetryFound = true;
             if (bootMeta.model?.trim()) telemetryModel = bootMeta.model.trim();
             if (bootMeta.effort?.trim()) telemetryEffort = bootMeta.effort.trim();
             if (bootMeta.providerHint?.trim()) telemetryProviderHint = bootMeta.providerHint.trim();
@@ -4542,6 +5029,9 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           ok: false,
           mismatches: [],
           missingRequiredFields: ['bootstrap_preblock_unavailable'],
+          inferredOnlyFields: [],
+          configuredOnlyFields: [],
+          fieldVerifications: [],
           verificationLevel: 'unverified',
           checkedFields: ['bootstrap_safety'],
         };
@@ -4550,18 +5040,38 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           ok: false,
           mismatches: [`bootstrap_unexpected_activity:${bootstrapUnexpectedActivityReason}`],
           missingRequiredFields: [],
+          inferredOnlyFields: [],
+          configuredOnlyFields: [],
+          fieldVerifications: [],
           verificationLevel: 'unverified',
           checkedFields: ['bootstrap_safety'],
         };
       } else {
-        const observedModel = telemetryModel ?? shownModel ?? raw.model ?? null;
-        const observedEffort =
-          telemetryEffort ??
-          (shownEffort && shownEffortSource === 'runtime'
-            ? shownEffort
-            : rawEffort && rawEffortSource === 'runtime'
-              ? rawEffort
-              : shownEffort ?? rawEffort);
+        const modelPick = pickBestProvenancedValue([
+          { value: telemetryModel, provenance: 'observed_runtime' },
+          {
+            value: shownModel,
+            provenance: mapLaunchFieldSourceToProvenance(shownModelSource),
+          },
+          {
+            value: rawModel,
+            provenance: mapLaunchFieldSourceToProvenance(rawModelSource),
+          },
+        ]);
+        const observedModel = modelPick.value;
+
+        const effortPick = pickBestProvenancedValue([
+          { value: telemetryEffort, provenance: 'observed_runtime' },
+          {
+            value: shownEffort,
+            provenance: mapLaunchFieldSourceToProvenance(shownEffortSource),
+          },
+          {
+            value: rawEffort,
+            provenance: mapLaunchFieldSourceToProvenance(rawEffortSource),
+          },
+        ]);
+        const observedEffort = effortPick.value;
 
         const normObservedHarness = (observedHarness ?? '').trim().toLowerCase();
         const usableTelemetryProviderHint =
@@ -4572,13 +5082,45 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           !(normObservedHarness === 'codex' && telemetryProviderHint.toLowerCase() === 'openai')
             ? telemetryProviderHint
             : null;
+        const claudeCustomEndpointConfiguredProvider =
+          telemetryProviderHint === 'customEndpoint' &&
+          normObservedHarness === 'claude' &&
+          claudeRoutedToZaiNow
+            ? 'zai-glm'
+            : null;
+
+        const providerPick = pickBestProvenancedValue([
+          { value: usableTelemetryProviderHint, provenance: 'observed_runtime' },
+          {
+            value: shownProvider,
+            provenance: mapLaunchFieldSourceToProvenance(shownProviderSource),
+          },
+          {
+            value: rawProvider,
+            provenance: mapLaunchFieldSourceToProvenance(rawProviderSource),
+          },
+          { value: claudeCustomEndpointConfiguredProvider, provenance: 'configured_intent' },
+        ]);
+
+        const accountPick = pickBestProvenancedValue([
+          { value: telemetryAccountFingerprint, provenance: 'observed_runtime' },
+          {
+            value: shownAccountFingerprint,
+            provenance: mapLaunchFieldSourceToProvenance(shownAccountSource),
+          },
+          {
+            value: rawAccount,
+            provenance: mapLaunchFieldSourceToProvenance(rawAccountSource),
+          },
+        ]);
 
         const resolvedIdentity = resolveObservedLaunchIdentity({
           observedHarness,
           observedModel,
-          observedProvider: shownProvider ?? raw.provider ?? usableTelemetryProviderHint,
-          observedAccountFingerprint:
-            telemetryAccountFingerprint ?? shownAccountFingerprint ?? raw.accountFingerprint ?? null,
+          observedProvider: providerPick.value,
+          ...(providerPick.value ? { observedProviderProvenance: providerPick.provenance } : {}),
+          observedAccountFingerprint: accountPick.value,
+          ...(accountPick.value ? { observedAccountProvenance: accountPick.provenance } : {}),
           newSessionId: launchResult.newSessionId,
           newHandle: launchResult.newHandle,
           observedIdentities: deps.getState().observedIdentities,
@@ -4587,29 +5129,53 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
             ? { latestUsageWithFreshness: deps.getUsageWithFreshness() }
             : {}),
           expectedAccountFingerprint: candidate.accountFingerprint,
-          claudeRoutedToZai: deps.isClaudeRoutedToZai?.() ?? false,
+          claudeRoutedToZai: claudeRoutedToZaiNow,
         });
 
-        let effortVerificationStatus: EffortVerificationStatus;
-        if (candidate.effortSupport === 'unsupported_fixed') {
-          effortVerificationStatus = 'verified';
-        } else if (
-          telemetryEffort ||
-          (shownEffort && shownEffortSource === 'runtime') ||
-          (rawEffort && rawEffortSource === 'runtime')
-        ) {
-          effortVerificationStatus = 'verified';
-        } else if (
-          (shownEffort && (shownEffortSource === 'receipt_admitted' || shownEffortSource === undefined)) ||
-          (rawEffort && (rawEffortSource === 'receipt_admitted' || rawEffortSource === undefined))
-        ) {
-          effortVerificationStatus = 'admitted_only';
-        } else {
-          effortVerificationStatus = 'unverified';
-        }
+        const effortProvenance: FieldVerificationProvenance =
+          candidate.effortSupport === 'unsupported_fixed' && !observedEffort
+            ? 'observed_runtime'
+            : effortPick.provenance;
+        const effortVerificationStatus: EffortVerificationStatus =
+          effortProvenance === 'observed_runtime'
+            ? 'verified'
+            : effortProvenance === 'admitted_launch'
+              ? 'admitted_only'
+              : 'unverified';
+
+        const resolvedSessionId = launchResult.newSessionId ?? launchResult.newHandle;
+        // [P1-3] Classify sessionId/worktreeId/harness as observed_runtime ONLY when confirmed by
+        // post-launch showAgentSession or runtime harness telemetry; receipt-only stays admitted_launch.
+        const sessionConfirmedByShow =
+          shownOk && Boolean(shownSessionId && resolvedSessionId && shownSessionId === resolvedSessionId);
+        const worktreeConfirmedByShow = shownOk && Boolean(shownWorktreeId?.trim());
+        const harnessConfirmedByShow = shownOk && Boolean(shownHarness?.trim());
+        const fieldProvenance: Partial<
+          Record<PostLaunchVerificationField, FieldVerificationProvenance>
+        > = {
+          sessionId: !resolvedSessionId
+            ? 'unavailable'
+            : sessionConfirmedByShow || telemetryFound
+              ? 'observed_runtime'
+              : 'admitted_launch',
+          worktreeId: !observedWorktreeId
+            ? 'unavailable'
+            : worktreeConfirmedByShow || telemetryFound
+              ? 'observed_runtime'
+              : 'admitted_launch',
+          harness: !observedHarness
+            ? 'unavailable'
+            : harnessConfirmedByShow || telemetryFound
+              ? 'observed_runtime'
+              : 'admitted_launch',
+          provider: resolvedIdentity.providerProvenance,
+          accountFingerprint: resolvedIdentity.accountProvenance,
+          model: modelPick.provenance,
+          effort: effortProvenance,
+        };
 
         postLaunchVerification = verifyLaunchedSessionSettings(candidate, {
-          sessionId: launchResult.newSessionId ?? launchResult.newHandle,
+          sessionId: resolvedSessionId,
           worktreeId: observedWorktreeId,
           harness: observedHarness,
           provider: resolvedIdentity.provider,
@@ -4617,6 +5183,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           model: observedModel,
           effort: observedEffort,
           effortVerificationStatus,
+          fieldProvenance,
         });
       }
     }
@@ -4639,153 +5206,36 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     const maybeRollbackToOldCoordinator = async (
       failureReason: string,
       newSessionConfirmedInactive: boolean,
-    ): Promise<RotationTransitionResult | null> => {
-      if (activated.record?.launchOutcomeUncertain === true || !newSessionConfirmedInactive) {
-        if (activated.record) {
-          recordSwitchOutcome(
-            activated.record,
-            'held',
-            `rollback_unsafe:${activated.record.launchOutcomeUncertain === true ? 'launch_outcome_uncertain' : 'new_session_not_inactive'}:${failureReason}`,
-            postLaunchVerification?.verificationLevel,
-          );
-          syncEngineToState();
-          await deps.persistState(nowFn());
-          if (deps.notifyOperator) {
-            await deps
-              .notifyOperator(
-                'Usage Guard: 司令塔切替を安全保留しました',
-                `新セッションの非稼働を確認できないため旧司令塔 (${record.oldRunId}) を自動再開せず安全保留しました (${failureReason})。`,
-              )
-              .catch(() => {});
-          }
-        }
-        return null;
-      }
-      // Check old coordinator's own safety gate and provider policy BEFORE rolling back or lifting the old fence!
-      const oldBinding = deps.rotationEngine.getCoordinatorBinding(record.projectId, record.oldRunId);
-      const oldProviderPolicy = oldBinding ? (deps.getProviderPolicy?.(oldBinding.provider) ?? null) : null;
-      // Evaluate old coordinator's own gate with isCrossProviderSwitch: false so source provider
-      // quota latch / schedule stop / manual pause / stale / legacy conflict ALWAYS prevent lifting the old fence.
-      const gateAfterRollback = evaluateSharedSafetyGate(
-        buildSafetyGateForProject('rotation', record.projectId, record.oldRunId, true),
-      );
-      const oldProviderStopped = oldProviderPolicy?.shouldStop === true;
-      const unsafeToResumeOld = !gateAfterRollback.allowed || oldProviderStopped;
-      if (unsafeToResumeOld) {
-        const stopDetail = oldProviderStopped
-          ? `old_provider_stopped:${oldBinding?.provider ?? 'unknown'}`
-          : gateAfterRollback.blockingReason ?? 'safety_gate_blocked';
-        const heldRec = deps.rotationEngine.holdRotationBothGenerations({
-          rotationId,
-          generation: record.fromGeneration,
-          reason: `${failureReason}:rollback_continue_held_unsafe`,
-          detail: stopDetail,
-          now: nowFn(),
-        });
-        recordSwitchOutcome(
-          heldRec.record ?? activated.record ?? record,
-          'held',
-          `${failureReason}:rollback_continue_held_unsafe`,
-          postLaunchVerification?.verificationLevel,
-        );
-        syncEngineToState();
-        await deps.persistState(nowFn());
-        auditRotation(
-          rotationId,
-          ['rollback_continue_held_unsafe', failureReason, stopDetail],
-          `Held both generations safely after switch failure because old coordinator ${record.oldRunId} is not safely resumable (${stopDetail}; ${failureReason})`,
-          true,
-        );
-        if (deps.notifyOperator) {
-          await deps
-            .notifyOperator(
-              'Usage Guard: 司令塔切替を安全保留しました',
-              `旧司令塔 (${record.oldRunId}) を安全に再開できないため両世代を隔離保留しました (${stopDetail}; ${failureReason})。`,
-            )
-            .catch(() => {});
-        }
-        return heldRec.record
-          ? { ...heldRec, ok: false, reason: `${failureReason}:rollback_continue_held_unsafe` }
-          : null;
-      }
-
-      const rolled = deps.rotationEngine.rollbackFailedLaunchToOldCoordinator({
-        rotationId,
-        generation: record.fromGeneration,
-        reason: failureReason,
-        newSessionConfirmedInactive: true,
-        now: nowFn(),
+    ): Promise<RotationTransitionResult | null> =>
+      executeSafeRollbackToOldCoordinator({
+        failureReason,
+        newSessionConfirmedInactive,
+        launchOutcomeUncertain: activated.record?.launchOutcomeUncertain === true,
+        fallbackRecord: activated.record ?? record,
+        ...(postLaunchVerification?.verificationLevel !== undefined
+          ? { verificationLevel: postLaunchVerification.verificationLevel }
+          : {}),
+        historyOutcomeOnRollback: 'rolled_back',
       });
-      if (!rolled.ok || !rolled.record) {
-        return null;
-      }
-
-      let continueOutcome = 'no_stop_sent';
-      const hadRetirementStop = (record.retirementStopAttempts ?? 0) > 0;
-      const oldSessionId = record.oldSessionId?.trim() ?? '';
-      if (hadRetirementStop && oldSessionId && deps.sendAgentMessage) {
-        const releaseContExemptions: Array<() => void> = [];
-        try {
-          if (deps.registerControlTransaction) {
-            releaseContExemptions.push(
-              deps.registerControlTransaction({
-                kind: 'continue',
-                terminalId: oldSessionId,
-                expectedPayload: COORDINATOR_ROLLBACK_CONTINUE_PROMPT,
-                ttlMs: SELF_EXEMPTION_TTL_MS,
-              }),
-            );
-          }
-          const contRes = await deps.sendAgentMessage(
-            oldSessionId,
-            COORDINATOR_ROLLBACK_CONTINUE_PROMPT,
-            { now: false },
-          );
-          continueOutcome = contRes.ok
-            ? `continue_sent:${oldSessionId}`
-            : `continue_failed:${safeErrorText(contRes.error, 'agent_send_failed')}`;
-        } catch (err) {
-          continueOutcome = `continue_failed:${safeErrorText(err, 'agent_send_failed')}`;
-        } finally {
-          for (const release of releaseContExemptions) release();
-        }
-        recordSwitchOutcome(
-          rolled.record,
-          'rolled_back',
-          `${failureReason}:${continueOutcome}`,
-          postLaunchVerification?.verificationLevel,
-        );
-      } else {
-        recordSwitchOutcome(
-          rolled.record,
-          'rolled_back',
-          failureReason,
-          postLaunchVerification?.verificationLevel,
-        );
-      }
-      syncEngineToState();
-      await deps.persistState(nowFn());
-      auditRotation(
-        rotationId,
-        ['rotation_rolled_back_to_old_coordinator', failureReason, continueOutcome],
-        `Safely rolled back rotation to old coordinator ${record.oldRunId} (${failureReason}; ${continueOutcome})`,
-        true,
-      );
-      return { ...rolled, ok: false, reason: failureReason };
-    };
 
     // 7) Phase C-Fail: NEVER send boot prompt; fence mismatched/unverified session; send --now hold if working;
     //    safely roll back to old coordinator ONLY when launch is definitive and new session is confirmed inactive.
     if (postLaunchVerification && !postLaunchVerification.ok) {
+      const inferredOnlyFields = postLaunchVerification.inferredOnlyFields ?? [];
+      const configuredOnlyFields = postLaunchVerification.configuredOnlyFields ?? [];
       const blockReason =
         activated.record?.blockReason ??
-        (postLaunchVerification.missingRequiredFields.length > 0 &&
+        ((postLaunchVerification.missingRequiredFields.length > 0 ||
+          inferredOnlyFields.length > 0 ||
+          configuredOnlyFields.length > 0) &&
         postLaunchVerification.mismatches.length === 0
           ? 'post_launch_settings_unverified'
           : 'post_launch_settings_mismatch');
       const issueDetails = [
         ...postLaunchVerification.mismatches,
         ...postLaunchVerification.missingRequiredFields,
+        ...inferredOnlyFields,
+        ...configuredOnlyFields,
       ];
       auditRotation(
         rotationId,
@@ -7087,6 +7537,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       }
       return res;
     },
+    listManagedAccounts: (agent) => orchBridge.listManagedAccounts(agent),
     showAgentSession: async (sessionId) => {
       const res = await orchBridge.showAgentSession(sessionId);
       if (res.ok) {
@@ -7130,6 +7581,8 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
           agent: params.agent,
           worktreeId: params.worktreeId,
           surface: params.surface,
+          provider: params.provider ?? null,
+          account: params.account ?? null,
           model: params.model,
           effort: params.effort,
           prompt: params.prompt,
@@ -7145,12 +7598,19 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
             kind: receipt.kind,
             terminalHandle,
             model: receipt.model ?? null,
+            ...(receipt.modelSource !== undefined ? { modelSource: receipt.modelSource } : {}),
             effort: receipt.effort ?? null,
             ...(receipt.effortSource !== undefined ? { effortSource: receipt.effortSource } : {}),
             worktreeId: receipt.worktreeId ?? null,
             agent: receipt.agent ?? null,
             provider: receipt.provider ?? null,
+            ...(receipt.providerSource !== undefined
+              ? { providerSource: receipt.providerSource }
+              : {}),
             accountFingerprint: receipt.accountFingerprint ?? null,
+            ...(receipt.accountSource !== undefined
+              ? { accountSource: receipt.accountSource }
+              : {}),
             ...(receipt.detail ? { error: receipt.detail } : {}),
           };
         }

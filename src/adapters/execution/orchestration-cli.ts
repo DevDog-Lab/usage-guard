@@ -1,5 +1,6 @@
 import { execFile } from 'node:child_process';
 import { promisify } from 'node:util';
+import { redactSensitiveText } from '../../core/audit.ts';
 import { DEFAULT_ORCA_BIN } from '../usage/runners.ts';
 import {
   OrchestrationMutationError,
@@ -54,10 +55,247 @@ export interface AgentSessionMetadata {
   readonly updatedAt: number | null;
 }
 
+export type LaunchFieldSource = 'runtime' | 'receipt_admitted' | 'configured' | 'none';
+
+export interface ManagedAccountInfo {
+  readonly id: string;
+  readonly label: string | null;
+  readonly active: boolean;
+  readonly plan: string | null;
+  readonly authMode: string | null;
+}
+
+export interface ManagedAgentAccounts {
+  readonly agent: string;
+  readonly activeAccountId: string | null;
+  readonly accounts: readonly ManagedAccountInfo[];
+}
+
+export type ManagedAccountsListResult =
+  | { readonly ok: true; readonly byAgent: Readonly<Record<string, ManagedAgentAccounts>> }
+  | { readonly ok: false; readonly error: string };
+
+const NON_AGENT_ACCOUNT_LIST_KEYS: ReadonlySet<string> = new Set([
+  'rateLimits',
+  'systemDefault',
+  'currentAccount',
+  'agents',
+  'byAgent',
+  'accounts',
+  'activeAccountId',
+  'selectedAccountId',
+  '_meta',
+]);
+
+function pickFieldWithSource(
+  sources: ReadonlyArray<{
+    readonly source: Exclude<LaunchFieldSource, 'none'>;
+    readonly value: string | null;
+  }>,
+): { readonly value: string | null; readonly source: LaunchFieldSource } {
+  for (const entry of sources) {
+    if (entry.value !== null) {
+      return { value: entry.value, source: entry.source };
+    }
+  }
+  return { value: null, source: 'none' };
+}
+
+const EMAIL_LABEL_PATTERN = /\S+@\S+\.\S+/;
+
+function parseManagedAccountEntry(
+  raw: unknown,
+  activeAccountId: string | null,
+): ManagedAccountInfo | null {
+  if (!isRecord(raw)) return null;
+  const hasExplicitId = Object.prototype.hasOwnProperty.call(raw, 'id') && raw['id'] !== undefined;
+  const rawId = hasExplicitId ? raw['id'] : raw['accountId'];
+  if (typeof rawId !== 'string' || !rawId.trim()) return null;
+  const id = rawId.trim();
+  const rawLabel =
+    asStringOrNull(raw['label']) ??
+    asStringOrNull(raw['name']) ??
+    asStringOrNull(raw['workspaceLabel']);
+  // [P2-3] Never retain emails (even when Orca uses an email as label); redact other sensitive patterns.
+  const label =
+    rawLabel && !EMAIL_LABEL_PATTERN.test(rawLabel) && !rawLabel.includes('@')
+      ? redactSensitiveText(rawLabel)
+      : null;
+  const plan =
+    asStringOrNull(raw['plan']) ??
+    asStringOrNull(raw['tier']) ??
+    asStringOrNull(raw['planType']) ??
+    asStringOrNull(raw['type']);
+  const authMode =
+    asStringOrNull(raw['authMode']) ??
+    asStringOrNull(raw['authKind']) ??
+    asStringOrNull(raw['authMethod']);
+  const explicitActive =
+    raw['active'] === true || raw['isActive'] === true || raw['selected'] === true;
+  const active = explicitActive || (activeAccountId !== null && id === activeAccountId);
+  // Strictly drop PII/secrets (email, subject, tokens, cookies, apiKey, etc.).
+  return { id, label, active, plan, authMode };
+}
+
+function parseManagedAgentAccountsObject(
+  agentKey: string,
+  raw: Record<string, unknown>,
+): ManagedAgentAccounts | null {
+  if (!Array.isArray(raw['accounts'])) return null;
+  let activeAccountId =
+    asStringOrNull(raw['activeAccountId']) ?? asStringOrNull(raw['selectedAccountId']);
+  const accounts: ManagedAccountInfo[] = [];
+  for (const item of raw['accounts']) {
+    const parsed = parseManagedAccountEntry(item, activeAccountId);
+    if (!parsed) return null;
+    accounts.push(parsed);
+  }
+  if (!activeAccountId) {
+    const markedActive = accounts.filter((a) => a.active);
+    if (markedActive.length === 1) {
+      activeAccountId = markedActive[0]!.id;
+    }
+  }
+  return {
+    agent: agentKey.trim().toLowerCase(),
+    activeAccountId,
+    accounts,
+  };
+}
+
+/**
+ * Parses `orca account list [--agent <id>] --json` into non-PII managed account info per agent.
+ * Fails closed (`ok: false`) on malformed payload shapes; NEVER retains emails, subjects, or secrets.
+ */
+export function parseManagedAccountsPayload(
+  payload: unknown,
+  requestedAgent?: string,
+): ManagedAccountsListResult {
+  if (!isRecord(payload)) {
+    return { ok: false, error: 'malformed_managed_accounts_payload' };
+  }
+  const result = isRecord(payload['result']) ? payload['result'] : payload;
+  const byAgent: Record<string, ManagedAgentAccounts> = {};
+  const trimmedAgent = requestedAgent?.trim().toLowerCase() ?? '';
+
+  // [P1-1] If top-level `accounts` is present and not an array, fail closed immediately.
+  if (
+    Object.prototype.hasOwnProperty.call(result, 'accounts') &&
+    result['accounts'] !== undefined &&
+    !Array.isArray(result['accounts'])
+  ) {
+    return { ok: false, error: 'malformed_managed_accounts_payload' };
+  }
+
+  // Shape 1: direct single-agent payload `{ accounts: [...], activeAccountId? }`
+  if (Array.isArray(result['accounts'])) {
+    const topActive =
+      asStringOrNull(result['activeAccountId']) ?? asStringOrNull(result['selectedAccountId']);
+    if (trimmedAgent) {
+      const parsed = parseManagedAgentAccountsObject(trimmedAgent, result);
+      if (!parsed) return { ok: false, error: 'malformed_managed_accounts_payload' };
+      byAgent[trimmedAgent] = parsed;
+      return { ok: true, byAgent };
+    }
+    const grouped = new Map<string, ManagedAccountInfo[]>();
+    for (const item of result['accounts']) {
+      if (!isRecord(item)) {
+        return { ok: false, error: 'malformed_managed_accounts_payload' };
+      }
+      const itemAgent = asStringOrNull(item['agent'])?.toLowerCase();
+      if (!itemAgent) {
+        return { ok: false, error: 'malformed_managed_accounts_payload' };
+      }
+      const acct = parseManagedAccountEntry(item, topActive);
+      if (!acct) {
+        return { ok: false, error: 'malformed_managed_accounts_payload' };
+      }
+      const list = grouped.get(itemAgent) ?? [];
+      list.push(acct);
+      grouped.set(itemAgent, list);
+    }
+    for (const [agentKey, accounts] of grouped) {
+      const activeMatch =
+        topActive && accounts.some((a) => a.id === topActive)
+          ? topActive
+          : accounts.filter((a) => a.active).length === 1
+            ? accounts.find((a) => a.active)!.id
+            : null;
+      byAgent[agentKey] = { agent: agentKey, activeAccountId: activeMatch, accounts };
+    }
+    return { ok: true, byAgent };
+  }
+
+  // Shape 2: `{ byAgent: { ... } }` or `{ agents: { ... } | [...] }`
+  const mapContainer = isRecord(result['byAgent'])
+    ? result['byAgent']
+    : isRecord(result['agents'])
+      ? result['agents']
+      : null;
+  if (mapContainer) {
+    for (const [key, value] of Object.entries(mapContainer)) {
+      if (!isRecord(value)) {
+        return { ok: false, error: 'malformed_managed_accounts_payload' };
+      }
+      const parsed = parseManagedAgentAccountsObject(key, value);
+      if (!parsed) {
+        return { ok: false, error: 'malformed_managed_accounts_payload' };
+      }
+      byAgent[parsed.agent] = parsed;
+    }
+    return Object.keys(byAgent).length > 0
+      ? { ok: true, byAgent }
+      : { ok: false, error: 'malformed_managed_accounts_payload' };
+  }
+
+  if (Array.isArray(result['agents'])) {
+    for (const item of result['agents']) {
+      if (!isRecord(item)) {
+        return { ok: false, error: 'malformed_managed_accounts_payload' };
+      }
+      const agentKey = asStringOrNull(item['agent']) ?? asStringOrNull(item['id']);
+      if (!agentKey) {
+        return { ok: false, error: 'malformed_managed_accounts_payload' };
+      }
+      const parsed = parseManagedAgentAccountsObject(agentKey, item);
+      if (!parsed) {
+        return { ok: false, error: 'malformed_managed_accounts_payload' };
+      }
+      byAgent[parsed.agent] = parsed;
+    }
+    return Object.keys(byAgent).length > 0
+      ? { ok: true, byAgent }
+      : { ok: false, error: 'malformed_managed_accounts_payload' };
+  }
+
+  // Shape 3 (real Orca 1.4.322 `orca account list --json`):
+  // `{ claude: { accounts: [...], activeAccountId }, codex: { ... }, antigravity: { ... }, rateLimits: { ... } }`
+  for (const [key, value] of Object.entries(result)) {
+    if (NON_AGENT_ACCOUNT_LIST_KEYS.has(key) || !isRecord(value)) continue;
+    const hasAccountsField =
+      Object.prototype.hasOwnProperty.call(value, 'accounts') && value['accounts'] !== undefined;
+    if (!hasAccountsField) continue;
+    const parsed = parseManagedAgentAccountsObject(key, value);
+    if (!parsed) {
+      return { ok: false, error: 'malformed_managed_accounts_payload' };
+    }
+    byAgent[parsed.agent] = parsed;
+  }
+
+  if (Object.keys(byAgent).length === 0) {
+    return { ok: false, error: 'malformed_managed_accounts_payload' };
+  }
+  return { ok: true, byAgent };
+}
+
 export interface AgentLaunchParams {
   readonly agent: string;
   readonly worktreeId: string;
   readonly surface?: 'chat' | 'terminal' | null;
+  readonly provider?: string | null;
+  readonly account?: string | null;
+  readonly supportsLaunchProviderFlag?: boolean;
+  readonly supportsLaunchAccountFlag?: boolean;
   readonly model?: string | null;
   readonly effort?: string | null;
   readonly prompt?: string | null;
@@ -83,10 +321,13 @@ export interface AgentSessionShowInfo {
   readonly workspace: string | null;
   readonly title: string | null;
   readonly model: string | null;
+  readonly modelSource?: LaunchFieldSource;
   readonly effort: string | null;
   readonly provider?: string | null;
+  readonly providerSource?: LaunchFieldSource;
   readonly accountFingerprint?: string | null;
-  readonly effortSource?: 'runtime' | 'receipt_admitted' | 'none';
+  readonly accountSource?: LaunchFieldSource;
+  readonly effortSource?: LaunchFieldSource;
 }
 
 export interface AgentLaunchReceipt {
@@ -96,12 +337,15 @@ export interface AgentLaunchReceipt {
   readonly operationId: string | null;
   readonly detail: string | null;
   readonly model?: string | null;
+  readonly modelSource?: LaunchFieldSource;
   readonly effort?: string | null;
-  readonly effortSource?: 'runtime' | 'receipt_admitted' | 'none';
+  readonly effortSource?: LaunchFieldSource;
   readonly worktreeId?: string | null;
   readonly agent?: string | null;
   readonly provider?: string | null;
+  readonly providerSource?: LaunchFieldSource;
   readonly accountFingerprint?: string | null;
+  readonly accountSource?: LaunchFieldSource;
 }
 
 export interface WorkerReleaseReceipt {
@@ -434,6 +678,20 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
     }
   }
 
+  async listManagedAccounts(agent?: string): Promise<ManagedAccountsListResult> {
+    const trimmed = agent?.trim() ?? '';
+    const args = ['account', 'list', ...(trimmed ? ['--agent', trimmed] : []), '--json'];
+    try {
+      const result = await this.runJson(args);
+      return parseManagedAccountsPayload(result, trimmed || undefined);
+    } catch (err) {
+      return {
+        ok: false,
+        error: redactSensitiveText(err instanceof Error ? err.message : 'account_list_failed'),
+      };
+    }
+  }
+
   async showAgentSession(orcaSessionId: string): Promise<
     | { readonly ok: true; readonly session: AgentSessionShowInfo }
     | { readonly ok: false; readonly error: string }
@@ -471,28 +729,49 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
           : {};
       const runtimeSettings = isRecord(settings['runtime']) ? settings['runtime'] : {};
       const configuredSettings = isRecord(settings['configured']) ? settings['configured'] : {};
-      const runtimeEffort = asStringOrNull(runtimeSettings['effort']);
-      const directEffort =
-        asStringOrNull(firstPlace['effort']) ?? asStringOrNull(result['effort']);
-      const configuredEffort = asStringOrNull(configuredSettings['effort']);
-      const effort = runtimeEffort ?? directEffort ?? configuredEffort;
-      const effortSource: 'runtime' | 'receipt_admitted' | 'none' = runtimeEffort
-        ? 'runtime'
-        : directEffort
+      // [P1-3] Only classify settings.runtime.* as 'runtime' when runtime.source explicitly indicates observed/runtime.
+      const runtimeSourceTag = asStringOrNull(runtimeSettings['source'])?.toLowerCase() ?? '';
+      const runtimeFieldSource: Exclude<LaunchFieldSource, 'none'> =
+        runtimeSourceTag === 'observed' || runtimeSourceTag === 'runtime'
           ? 'runtime'
-          : configuredEffort
-            ? 'receipt_admitted'
-            : 'none';
-      const provider =
-        asStringOrNull(runtimeSettings['provider']) ??
-        asStringOrNull(firstPlace['provider']) ??
-        asStringOrNull(result['provider']) ??
-        asStringOrNull(configuredSettings['provider']);
-      const accountFingerprint =
-        asStringOrNull(runtimeSettings['accountFingerprint']) ??
-        asStringOrNull(firstPlace['accountFingerprint']) ??
-        asStringOrNull(result['accountFingerprint']) ??
-        asStringOrNull(configuredSettings['accountFingerprint']);
+          : 'receipt_admitted';
+      const modelPick = pickFieldWithSource([
+        { source: runtimeFieldSource, value: asStringOrNull(runtimeSettings['model']) },
+        {
+          source: 'receipt_admitted',
+          value: asStringOrNull(firstPlace['model']) ?? asStringOrNull(result['model']),
+        },
+        { source: 'configured', value: asStringOrNull(configuredSettings['model']) },
+      ]);
+      const effortPick = pickFieldWithSource([
+        { source: runtimeFieldSource, value: asStringOrNull(runtimeSettings['effort']) },
+        {
+          source: 'receipt_admitted',
+          value: asStringOrNull(firstPlace['effort']) ?? asStringOrNull(result['effort']),
+        },
+        { source: 'configured', value: asStringOrNull(configuredSettings['effort']) },
+      ]);
+      const providerPick = pickFieldWithSource([
+        { source: runtimeFieldSource, value: asStringOrNull(runtimeSettings['provider']) },
+        {
+          source: 'receipt_admitted',
+          value: asStringOrNull(firstPlace['provider']) ?? asStringOrNull(result['provider']),
+        },
+        { source: 'configured', value: asStringOrNull(configuredSettings['provider']) },
+      ]);
+      const accountPick = pickFieldWithSource([
+        {
+          source: runtimeFieldSource,
+          value: asStringOrNull(runtimeSettings['accountFingerprint']),
+        },
+        {
+          source: 'receipt_admitted',
+          value:
+            asStringOrNull(firstPlace['accountFingerprint']) ??
+            asStringOrNull(result['accountFingerprint']),
+        },
+        { source: 'configured', value: asStringOrNull(configuredSettings['accountFingerprint']) },
+      ]);
       return {
         ok: true,
         session: {
@@ -505,15 +784,14 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
           workspace:
             asStringOrNull(firstPlace['workspace']) ?? asStringOrNull(result['workspace']),
           title: asStringOrNull(firstPlace['title']) ?? asStringOrNull(result['title']),
-          model:
-            asStringOrNull(runtimeSettings['model']) ??
-            asStringOrNull(firstPlace['model']) ??
-            asStringOrNull(result['model']) ??
-            asStringOrNull(configuredSettings['model']),
-          effort,
-          effortSource,
-          provider,
-          accountFingerprint,
+          model: modelPick.value,
+          modelSource: modelPick.source,
+          effort: effortPick.value,
+          effortSource: effortPick.source,
+          provider: providerPick.value,
+          providerSource: providerPick.source,
+          accountFingerprint: accountPick.value,
+          accountSource: accountPick.source,
         },
       };
     } catch (err) {
@@ -543,39 +821,71 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
           : {};
     const runtimeSettings = isRecord(settings['runtime']) ? settings['runtime'] : {};
     const configuredSettings = isRecord(settings['configured']) ? settings['configured'] : {};
-    const runtimeEffort = asStringOrNull(runtimeSettings['effort']);
-    const admittedEffort =
-      asStringOrNull(receiptEffective['effort']) ??
-      asStringOrNull(launchEffective['effort']) ??
-      asStringOrNull(receipt['effort']) ??
-      asStringOrNull(configuredSettings['effort']) ??
-      asStringOrNull(session['effort']) ??
-      asStringOrNull(outcome['effort']) ??
-      asStringOrNull(result['effort']);
-    const effort = runtimeEffort ?? admittedEffort;
-    const effortSource: 'runtime' | 'receipt_admitted' | 'none' = runtimeEffort
-      ? 'runtime'
-      : admittedEffort
-        ? 'receipt_admitted'
-        : 'none';
-    const provider =
-      asStringOrNull(runtimeSettings['provider']) ??
-      asStringOrNull(receiptEffective['provider']) ??
-      asStringOrNull(launchEffective['provider']) ??
-      asStringOrNull(receipt['provider']) ??
-      asStringOrNull(session['provider']) ??
-      asStringOrNull(outcome['provider']) ??
-      asStringOrNull(configuredSettings['provider']) ??
-      asStringOrNull(result['provider']);
-    const accountFingerprint =
-      asStringOrNull(runtimeSettings['accountFingerprint']) ??
-      asStringOrNull(receiptEffective['accountFingerprint']) ??
-      asStringOrNull(launchEffective['accountFingerprint']) ??
-      asStringOrNull(receipt['accountFingerprint']) ??
-      asStringOrNull(session['accountFingerprint']) ??
-      asStringOrNull(outcome['accountFingerprint']) ??
-      asStringOrNull(configuredSettings['accountFingerprint']) ??
-      asStringOrNull(result['accountFingerprint']);
+    // [P1-3] Only classify settings.runtime.* as 'runtime' when runtime.source explicitly indicates observed/runtime.
+    const runtimeSourceTag = asStringOrNull(runtimeSettings['source'])?.toLowerCase() ?? '';
+    const runtimeFieldSource: Exclude<LaunchFieldSource, 'none'> =
+      runtimeSourceTag === 'observed' || runtimeSourceTag === 'runtime'
+        ? 'runtime'
+        : 'receipt_admitted';
+    const modelPick = pickFieldWithSource([
+      { source: runtimeFieldSource, value: asStringOrNull(runtimeSettings['model']) },
+      {
+        source: 'receipt_admitted',
+        value:
+          asStringOrNull(receiptEffective['model']) ??
+          asStringOrNull(launchEffective['model']) ??
+          asStringOrNull(receipt['model']) ??
+          asStringOrNull(session['model']) ??
+          asStringOrNull(outcome['model']) ??
+          asStringOrNull(result['model']),
+      },
+      { source: 'configured', value: asStringOrNull(configuredSettings['model']) },
+    ]);
+    const effortPick = pickFieldWithSource([
+      { source: runtimeFieldSource, value: asStringOrNull(runtimeSettings['effort']) },
+      {
+        source: 'receipt_admitted',
+        value:
+          asStringOrNull(receiptEffective['effort']) ??
+          asStringOrNull(launchEffective['effort']) ??
+          asStringOrNull(receipt['effort']) ??
+          asStringOrNull(session['effort']) ??
+          asStringOrNull(outcome['effort']) ??
+          asStringOrNull(result['effort']),
+      },
+      { source: 'configured', value: asStringOrNull(configuredSettings['effort']) },
+    ]);
+    const providerPick = pickFieldWithSource([
+      { source: runtimeFieldSource, value: asStringOrNull(runtimeSettings['provider']) },
+      {
+        source: 'receipt_admitted',
+        value:
+          asStringOrNull(receiptEffective['provider']) ??
+          asStringOrNull(launchEffective['provider']) ??
+          asStringOrNull(receipt['provider']) ??
+          asStringOrNull(session['provider']) ??
+          asStringOrNull(outcome['provider']) ??
+          asStringOrNull(result['provider']),
+      },
+      { source: 'configured', value: asStringOrNull(configuredSettings['provider']) },
+    ]);
+    const accountPick = pickFieldWithSource([
+      {
+        source: runtimeFieldSource,
+        value: asStringOrNull(runtimeSettings['accountFingerprint']),
+      },
+      {
+        source: 'receipt_admitted',
+        value:
+          asStringOrNull(receiptEffective['accountFingerprint']) ??
+          asStringOrNull(launchEffective['accountFingerprint']) ??
+          asStringOrNull(receipt['accountFingerprint']) ??
+          asStringOrNull(session['accountFingerprint']) ??
+          asStringOrNull(outcome['accountFingerprint']) ??
+          asStringOrNull(result['accountFingerprint']),
+      },
+      { source: 'configured', value: asStringOrNull(configuredSettings['accountFingerprint']) },
+    ]);
     return {
       kind: asStringOrNull(outcome['kind']) ?? asStringOrNull(result['kind']),
       orcaSessionId:
@@ -594,17 +904,10 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
         asStringOrNull(result['operationId']) ??
         asStringOrNull(receipt['operationId']),
       detail: asStringOrNull(receipt['detail']),
-      model:
-        asStringOrNull(runtimeSettings['model']) ??
-        asStringOrNull(receiptEffective['model']) ??
-        asStringOrNull(launchEffective['model']) ??
-        asStringOrNull(receipt['model']) ??
-        asStringOrNull(configuredSettings['model']) ??
-        asStringOrNull(session['model']) ??
-        asStringOrNull(outcome['model']) ??
-        asStringOrNull(result['model']),
-      effort,
-      effortSource,
+      model: modelPick.value,
+      modelSource: modelPick.source,
+      effort: effortPick.value,
+      effortSource: effortPick.source,
       worktreeId:
         asStringOrNull(session['worktreeId']) ??
         asStringOrNull(outcome['worktreeId']) ??
@@ -616,8 +919,10 @@ export class OrcaOrchestrationCliBridge implements OrchestrationCliBridge {
         asStringOrNull(outcome['agent']) ??
         asStringOrNull(receipt['agent']) ??
         asStringOrNull(result['agent']),
-      provider,
-      accountFingerprint,
+      provider: providerPick.value,
+      providerSource: providerPick.source,
+      accountFingerprint: accountPick.value,
+      accountSource: accountPick.source,
     };
   }
 
@@ -1240,6 +1545,12 @@ export function buildAgentLaunchArgs(params: AgentLaunchParams): readonly string
   ];
   if (params.surface) {
     args.push('--surface', params.surface);
+  }
+  if (params.supportsLaunchProviderFlag === true && params.provider?.trim()) {
+    args.push('--provider', params.provider.trim());
+  }
+  if (params.supportsLaunchAccountFlag === true && params.account?.trim()) {
+    args.push('--account', params.account.trim());
   }
   if (params.model) {
     args.push('--model', params.model);

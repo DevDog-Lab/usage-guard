@@ -147,6 +147,8 @@ export interface HarnessUpstreamCapabilityView {
   readonly harness: string;
   readonly isolatedTelemetryVerified: boolean;
   readonly nativeChatPreBlockAvailable: boolean;
+  readonly launchAccountFlagSupported: boolean;
+  readonly runtimeAccountObservable: boolean;
   readonly productionAutoSwitchStatus: 'ready' | 'blocked_upstream';
   readonly reason: string;
 }

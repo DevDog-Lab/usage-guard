@@ -396,9 +396,11 @@ const UI_TEXT = {
     ctxSemanticMaxCalls: 'Max AI Calls per Run (1-50)',
     ctxSemanticSave: 'Save Semantic AI',
     ctxEffortFixedShort: 'fixed',
-    ctxSwitchUpstreamTitle: 'Upstream Pre-Block Limitation (Orca 1.4.322)',
+    ctxSwitchUpstreamTitle: 'Upstream Pre-Block & Account Constraints (Orca 1.4.322)',
     ctxSwitchUpstreamBody:
-      'Isolated telemetry verification is proven for Claude Code, Codex, and Antigravity, but Orca 1.4.322 lacks Native Chat pre-execution tool blocking (bootstrap_preblock_unavailable). Production automatic switching stays fail-closed until Orca adds passive launch metadata or Native Chat pre-blocking.',
+      'Isolated telemetry verification is proven for Claude Code, Codex, and Antigravity, but Orca 1.4.322 lacks Native Chat pre-execution tool blocking (bootstrap_preblock_unavailable), per-launch --account / --provider flags, and runtime account verification. Explicit account switching and production automatic switching hold fail-closed with no fallback.',
+    ctxSwitchAccountHint:
+      'Orca 1.4.322 lacks per-launch --account / --provider flags and runtime account verification; non-active explicit accounts hold fail-closed without fallback.',
     ctxSwitchReady: 'Ready',
     ctxSwitchBlockedUpstream: 'Blocked (Upstream)',
     ctxSwitchRulesCard: 'Coordinator Auto-Switch Rules',
@@ -454,6 +456,13 @@ const UI_TEXT = {
       rolled_back: 'Rolled Back',
       held: 'Held',
       failed: 'Failed',
+    },
+    ctxSwitchVerifyLabels: {
+      verified: 'verified',
+      admitted_only: 'admitted_only',
+      configured_only: 'configured_only',
+      inferred_only: 'inferred_only',
+      unverified: 'unverified',
     },
   },
   ja: {
@@ -674,9 +683,11 @@ const UI_TEXT = {
     ctxSemanticMaxCalls: '最大AI呼出数 / 回 (1-50)',
     ctxSemanticSave: '意味分類設定を保存',
     ctxEffortFixedShort: '固定',
-    ctxSwitchUpstreamTitle: 'Orca 側の事前ブロック制約 (Orca 1.4.322)',
+    ctxSwitchUpstreamTitle: 'Orca 側の事前ブロック・アカウント制約 (Orca 1.4.322)',
     ctxSwitchUpstreamBody:
-      'Claude Code・Codex・Antigravity のテレメトリ照合は隔離テストで実証済みですが、Orca 1.4.322 には Native Chat の事前ツール実行ブロック (bootstrap_preblock_unavailable) がありません。Orca 側が受動的起動メタデータまたは事前ブロックに対応するまで、本番の自動切替は fail-closed で保留されます。',
+      'Claude Code・Codex・Antigravity のテレメトリ照合は隔離テストで実証済みですが、Orca 1.4.322 には Native Chat の事前ツール実行ブロック (bootstrap_preblock_unavailable)・起動単位の --account / --provider フラグ・ランタイムアカウント照合がありません。明示的なアカウント切替と本番自動切替はフォールバックせず fail-closed で保留されます。',
+    ctxSwitchAccountHint:
+      'Orca 1.4.322 は起動単位の --account / --provider フラグとランタイムアカウント照合に非対応です。非アクティブな明示アカウント指定はフォールバックせず fail-closed で保留されます。',
     ctxSwitchReady: '利用可能',
     ctxSwitchBlockedUpstream: '上流制約で保留',
     ctxSwitchRulesCard: '司令塔の自動切替ルール',
@@ -732,6 +743,13 @@ const UI_TEXT = {
       rolled_back: '巻戻し',
       held: '保留',
       failed: '失敗',
+    },
+    ctxSwitchVerifyLabels: {
+      verified: 'verified',
+      admitted_only: 'admitted_only',
+      configured_only: '設定意図のみ',
+      inferred_only: '推論のみ',
+      unverified: 'unverified',
     },
   },
 } as const;
@@ -2595,6 +2613,7 @@ export default function UsageGuardPanel() {
                                     disabled={busy}
                                     onChange={(val) => updateCand({ accountFingerprint: val })}
                                   />
+                                  <Text size="xs" muted>{L.ctxSwitchAccountHint}</Text>
                                   <Input
                                     label={L.ctxSwitchMinHeadroom}
                                     value={cand.minAvailableHeadroomPercent}
@@ -3442,6 +3461,7 @@ export default function UsageGuardPanel() {
                                       disabled={busy}
                                       onChange={(val) => setMSw({ accountFingerprint: val })}
                                     />
+                                    <Text size="xs" muted>{L.ctxSwitchAccountHint}</Text>
                                     <Switch
                                       label={L.ctxSwitchAllowPayg}
                                       checked={mAllowPayg}
@@ -3510,10 +3530,13 @@ export default function UsageGuardPanel() {
                                       tone={
                                         entry.verificationLevel === 'verified'
                                           ? 'success'
-                                          : 'warning'
+                                          : entry.verificationLevel === 'inferred_only' ||
+                                              entry.verificationLevel === 'unverified'
+                                            ? 'danger'
+                                            : 'warning'
                                       }
                                     >
-                                      {entry.verificationLevel}
+                                      {L.ctxSwitchVerifyLabels[entry.verificationLevel]}
                                     </Badge>
                                   ) : null}
                                 </Row>

@@ -58,9 +58,11 @@ export const EN_MESSAGES = {
   contextSemanticAiCustomModel: 'Custom Model ID',
 
   // Coordinator Auto-Switching
-  contextSwitchUpstreamTitle: 'Upstream Pre-Block Limitation (Orca 1.4.322)',
+  contextSwitchUpstreamTitle: 'Upstream Pre-Block & Account Constraints (Orca 1.4.322)',
   contextSwitchUpstreamBody:
-    'Telemetry verification for Claude Code, Codex, and Antigravity is verified in isolated tests, but Orca 1.4.322 lacks Native Chat pre-execution tool blocking (bootstrap_preblock_unavailable). Production automatic switching remains fail-closed until Orca adds passive launch metadata or Native Chat pre-blocking.',
+    'Telemetry verification for Claude Code, Codex, and Antigravity is verified in isolated tests, but Orca 1.4.322 lacks Native Chat pre-execution tool blocking (bootstrap_preblock_unavailable), per-launch --account / --provider flags, and runtime account verification. Explicit account switching and production automatic switching hold fail-closed with no fallback.',
+  contextSwitchAccountConstraintHint:
+    'Orca 1.4.322 does not support per-launch --account / --provider flags or runtime account verification. Non-active explicit accounts hold fail-closed without fallback.',
   contextSwitchStatusReady: 'Ready',
   contextSwitchStatusBlockedUpstream: 'Blocked (Upstream)',
   contextSwitchRulesTitle: 'Coordinator Auto-Switch Rules',
@@ -101,6 +103,8 @@ export const EN_MESSAGES = {
   contextSwitchOutcomeRolledBack: 'Rolled Back',
   contextSwitchOutcomeHeld: 'Held',
   contextSwitchOutcomeFailed: 'Failed',
+  contextSwitchVerifyConfiguredOnly: 'Configured Only',
+  contextSwitchVerifyInferredOnly: 'Inferred Only',
 } as const;
 
 export type I18nKey = keyof typeof EN_MESSAGES;

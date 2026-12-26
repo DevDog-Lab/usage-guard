@@ -53,6 +53,8 @@ const VALID_EFFORT_SUPPORTS: ReadonlySet<string> = new Set<EffortSupportKind>([
 const VALID_VERIFICATION_LEVELS: ReadonlySet<string> = new Set([
   'verified',
   'admitted_only',
+  'configured_only',
+  'inferred_only',
   'unverified',
 ]);
 
@@ -148,7 +150,12 @@ export interface SwitchHistoryEntry {
   readonly toTarget: SwitchHistoryTargetSnapshot;
   readonly outcome: 'committed' | 'blocked' | 'rolled_back' | 'held' | 'failed';
   readonly reason: string;
-  readonly verificationLevel?: 'verified' | 'admitted_only' | 'unverified';
+  readonly verificationLevel?:
+    | 'verified'
+    | 'admitted_only'
+    | 'configured_only'
+    | 'inferred_only'
+    | 'unverified';
 }
 
 export interface TargetPolicyStatus {

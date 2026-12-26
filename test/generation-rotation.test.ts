@@ -12,9 +12,11 @@ import {
   buildWorkerReleaseArgs,
   OrcaOrchestrationCliBridge,
   parseAgentModelsResponse,
+  parseManagedAccountsPayload,
   parseOrchestrationGateList,
   parseOrchestrationTaskList,
 } from '../src/adapters/execution/orchestration-cli.ts';
+import { isValidSwitchHistoryEntry } from '../src/core/coordinator-switch.ts';
 import { OrchestrationMutationError } from '../src/adapters/execution/orchestration.ts';
 import {
   COOPERATIVE_RETIREMENT_MAX_STOP_ATTEMPTS,
@@ -1738,6 +1740,9 @@ describe('Task R1: Reversible pre-commit fence & safe rollback continuity', () =
         ok: false,
         mismatches: [],
         missingRequiredFields: ['missing_model', 'missing_effort_or_unverified'],
+        inferredOnlyFields: [],
+        configuredOnlyFields: [],
+        fieldVerifications: [],
         verificationLevel: 'unverified',
         checkedFields: ['sessionId', 'worktreeId', 'harness', 'provider', 'model', 'effort'],
       },
@@ -1839,6 +1844,527 @@ describe('Task R1: Reversible pre-commit fence & safe rollback continuity', () =
     assert.equal(rolledFail.record?.holdBothGenerations, false);
     assert.equal(engFail.getCoordinatorBinding('proj-alpha', 'run_gen1')?.status, 'active');
     assert.equal(engFail.checkDispatchFence({ runId: 'run_gen1' }), null);
+  });
+
+  it('Task A1: buildAgentLaunchArgs omits unsupported flags by default and passes them when enabled', () => {
+    const defaultArgs = buildAgentLaunchArgs({
+      agent: 'codex',
+      worktreeId: 'repo::/wt/a',
+      surface: 'chat',
+      provider: 'codex',
+      account: 'acct_personal',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+    });
+    assert.equal(defaultArgs.includes('--provider'), false);
+    assert.equal(defaultArgs.includes('--account'), false);
+
+    const enabledArgs = buildAgentLaunchArgs({
+      agent: 'codex',
+      worktreeId: 'repo::/wt/a',
+      surface: 'chat',
+      provider: 'codex',
+      account: 'acct_personal',
+      supportsLaunchProviderFlag: true,
+      supportsLaunchAccountFlag: true,
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+    });
+    assert.ok(enabledArgs.includes('--provider'));
+    assert.equal(enabledArgs[enabledArgs.indexOf('--provider') + 1], 'codex');
+    assert.ok(enabledArgs.includes('--account'));
+    assert.equal(enabledArgs[enabledArgs.indexOf('--account') + 1], 'acct_personal');
+  });
+
+  it('Task A1: parseManagedAccountsPayload strips PII and fails closed on malformed shapes', () => {
+    const parsed = parseManagedAccountsPayload({
+      ok: true,
+      result: {
+        codex: {
+          activeAccountId: 'acct_a',
+          accounts: [
+            {
+              id: 'acct_a',
+              label: 'Work',
+              email: 'secret@example.com',
+              token: 'sk-secret',
+              plan: 'pro',
+              authMode: 'oauth',
+            },
+            { id: 'acct_b', label: 'Personal', active: false, email: 'private@example.com' },
+          ],
+        },
+        claude: { activeAccountId: null, accounts: [] },
+        rateLimits: { codex: { status: 'ok' } },
+      },
+    });
+    assert.equal(parsed.ok, true);
+    if (parsed.ok) {
+      assert.equal(parsed.byAgent['codex']?.activeAccountId, 'acct_a');
+      assert.equal(parsed.byAgent['codex']?.accounts.length, 2);
+      assert.equal(parsed.byAgent['codex']?.accounts[0]?.active, true);
+      assert.equal(parsed.byAgent['codex']?.accounts[0]?.plan, 'pro');
+      const serialized = JSON.stringify(parsed);
+      assert.equal(serialized.includes('secret@example.com'), false);
+      assert.equal(serialized.includes('sk-secret'), false);
+      assert.equal(serialized.includes('private@example.com'), false);
+      assert.equal('rateLimits' in parsed.byAgent, false);
+    }
+
+    const singleAgent = parseManagedAccountsPayload(
+      { ok: true, result: { activeAccountId: 'acct_c', accounts: [{ id: 'acct_c', label: 'Main' }] } },
+      'claude',
+    );
+    assert.equal(singleAgent.ok, true);
+    if (singleAgent.ok) {
+      assert.equal(singleAgent.byAgent['claude']?.activeAccountId, 'acct_c');
+    }
+
+    assert.equal(parseManagedAccountsPayload({ ok: true, result: {} }).ok, false);
+    assert.equal(parseManagedAccountsPayload(null).ok, false);
+  });
+
+  it('Task A4: [P1-1]/[P2-3] parseManagedAccountsPayload fails closed on malformed rows/arrays, strips email labels, and redacts CLI errors', async () => {
+    // Non-array accounts field
+    assert.deepEqual(
+      parseManagedAccountsPayload({ ok: true, result: { codex: { accounts: 'oops' } } }),
+      { ok: false, error: 'malformed_managed_accounts_payload' },
+    );
+    // Malformed row (not an object) inside accounts array
+    assert.deepEqual(
+      parseManagedAccountsPayload({
+        ok: true,
+        result: { codex: { activeAccountId: 'acct_1', accounts: [{ id: 'acct_1' }, 'bad_row'] } },
+      }),
+      { ok: false, error: 'malformed_managed_accounts_payload' },
+    );
+    // Missing or empty id inside accounts array
+    assert.deepEqual(
+      parseManagedAccountsPayload({
+        ok: true,
+        result: { codex: { accounts: [{ id: 'acct_1' }, { id: '   ', label: 'Bad' }] } },
+      }),
+      { ok: false, error: 'malformed_managed_accounts_payload' },
+    );
+    assert.deepEqual(
+      parseManagedAccountsPayload({
+        ok: true,
+        result: { codex: { accounts: [{ label: 'MissingId' }] } },
+      }),
+      { ok: false, error: 'malformed_managed_accounts_payload' },
+    );
+
+    // Email as label is stripped to null; non-email label with secret is redacted.
+    const sanitized = parseManagedAccountsPayload({
+      ok: true,
+      result: {
+        codex: {
+          activeAccountId: 'acct_1',
+          accounts: [
+            { id: 'acct_1', label: 'alice@example.com', plan: 'pro' },
+            { id: 'acct_2', label: 'Team sk-1234567890abcdef', type: 'pay-as-you-go' },
+          ],
+        },
+      },
+    });
+    assert.equal(sanitized.ok, true);
+    if (sanitized.ok) {
+      assert.equal(sanitized.byAgent['codex']?.accounts[0]?.label, null);
+      assert.equal(sanitized.byAgent['codex']?.accounts[1]?.label, 'Team [REDACTED]');
+      assert.equal(sanitized.byAgent['codex']?.accounts[1]?.plan, 'pay-as-you-go');
+      assert.equal(JSON.stringify(sanitized).includes('alice@example.com'), false);
+      assert.equal(JSON.stringify(sanitized).includes('sk-1234567890abcdef'), false);
+    }
+
+    // listManagedAccounts redacts raw CLI errors
+    const dir = mkdtempSync(join(tmpdir(), 'ug-a4-cli-err-'));
+    try {
+      const mockBin = join(dir, 'orca');
+      writeFileSync(
+        mockBin,
+        `#!/usr/bin/env node
+process.stdout.write(JSON.stringify({
+  ok: false,
+  error: { message: 'auth failed for alice@example.com token=sk-supersecret123456' }
+}));
+process.exit(1);
+`,
+      );
+      chmodSync(mockBin, 0o755);
+      const bridge = new OrcaOrchestrationCliBridge({ orcaBin: mockBin, timeoutMs: 5_000 });
+      const res = await bridge.listManagedAccounts('codex');
+      assert.equal(res.ok, false);
+      if (!res.ok) {
+        assert.equal(res.error.includes('alice@example.com'), false);
+        assert.equal(res.error.includes('sk-supersecret123456'), false);
+        assert.ok(res.error.includes('[REDACTED]'));
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('Task A4: [P1-3] showAgentSession & launchFreshAgent treat runtime.source="admitted" or absent as receipt_admitted', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ug-a4-rt-src-'));
+    try {
+      const mockBin = join(dir, 'orca');
+      writeFileSync(
+        mockBin,
+        `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === 'agent' && args[1] === 'show') {
+  const isObserved = args.includes('orca_session_id:sess_obs');
+  const isAdmitted = args.includes('orca_session_id:sess_adm');
+  const runtimeObj = {
+    model: 'glm-5.4',
+    effort: 'high',
+    provider: 'zai-glm',
+    accountFingerprint: 'acct_1',
+    ...(isObserved ? { source: 'observed' } : isAdmitted ? { source: 'admitted' } : {}),
+  };
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    result: {
+      orcaSessionId: isObserved ? 'sess_obs' : isAdmitted ? 'sess_adm' : 'sess_nosrc',
+      places: [{
+        orcaSessionId: isObserved ? 'sess_obs' : isAdmitted ? 'sess_adm' : 'sess_nosrc',
+        agent: 'claude',
+        state: 'idle',
+        worktreeId: 'repo::/wt/main',
+        settings: { runtime: runtimeObj },
+      }],
+    },
+  }));
+} else if (args[0] === 'agent' && args[1] === 'launch') {
+  const isAdmitted = args.includes('--prompt');
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    result: {
+      orcaSessionId: 'sess_l',
+      outcome: { kind: 'launched' },
+      session: {
+        agent: 'claude',
+        worktreeId: 'repo::/wt/main',
+        settings: {
+          runtime: {
+            model: 'glm-5.4',
+            effort: 'high',
+            provider: 'zai-glm',
+            accountFingerprint: 'acct_1',
+            source: isAdmitted ? 'admitted' : 'runtime',
+          },
+        },
+      },
+    },
+  }));
+} else {
+  process.exit(1);
+}
+`,
+      );
+      chmodSync(mockBin, 0o755);
+      const bridge = new OrcaOrchestrationCliBridge({ orcaBin: mockBin, timeoutMs: 5_000 });
+
+      const obsShow = await bridge.showAgentSession('sess_obs');
+      assert.equal(obsShow.ok, true);
+      if (obsShow.ok) {
+        assert.equal(obsShow.session.modelSource, 'runtime');
+        assert.equal(obsShow.session.effortSource, 'runtime');
+        assert.equal(obsShow.session.providerSource, 'runtime');
+        assert.equal(obsShow.session.accountSource, 'runtime');
+      }
+
+      const admShow = await bridge.showAgentSession('sess_adm');
+      assert.equal(admShow.ok, true);
+      if (admShow.ok) {
+        assert.equal(admShow.session.modelSource, 'receipt_admitted');
+        assert.equal(admShow.session.effortSource, 'receipt_admitted');
+        assert.equal(admShow.session.providerSource, 'receipt_admitted');
+        assert.equal(admShow.session.accountSource, 'receipt_admitted');
+      }
+
+      const noSrcShow = await bridge.showAgentSession('sess_nosrc');
+      assert.equal(noSrcShow.ok, true);
+      if (noSrcShow.ok) {
+        assert.equal(noSrcShow.session.modelSource, 'receipt_admitted');
+        assert.equal(noSrcShow.session.effortSource, 'receipt_admitted');
+        assert.equal(noSrcShow.session.providerSource, 'receipt_admitted');
+        assert.equal(noSrcShow.session.accountSource, 'receipt_admitted');
+      }
+
+      const admLaunch = await bridge.launchFreshAgent({
+        agent: 'claude',
+        worktreeId: 'repo::/wt/main',
+        model: 'glm-5.4',
+        effort: 'high',
+        prompt: 'hello',
+      });
+      assert.equal(admLaunch.modelSource, 'receipt_admitted');
+      assert.equal(admLaunch.effortSource, 'receipt_admitted');
+      assert.equal(admLaunch.providerSource, 'receipt_admitted');
+      assert.equal(admLaunch.accountSource, 'receipt_admitted');
+
+      const rtLaunch = await bridge.launchFreshAgent({
+        agent: 'claude',
+        worktreeId: 'repo::/wt/main',
+        model: 'glm-5.4',
+        effort: 'high',
+      });
+      assert.equal(rtLaunch.modelSource, 'runtime');
+      assert.equal(rtLaunch.effortSource, 'runtime');
+      assert.equal(rtLaunch.providerSource, 'runtime');
+      assert.equal(rtLaunch.accountSource, 'runtime');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('Task A4: [P1-4]/[P2-1] configured_intent fails closed (ok=false) and empty candidate account still requires accountFingerprint', () => {
+    const emptyAcctCandidate = makeCandidate({
+      projectId: 'proj-a4-cfg',
+      harness: 'codex',
+      provider: 'codex',
+      accountFingerprint: '',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      effortSupport: 'supported',
+    });
+
+    const missingAcct = verifyLaunchedSessionSettings(emptyAcctCandidate, {
+      sessionId: 'sess_1',
+      worktreeId: 'repo::/wt/alpha',
+      harness: 'codex',
+      provider: 'codex',
+      accountFingerprint: null,
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      effortVerificationStatus: 'verified',
+    });
+    assert.equal(missingAcct.ok, false);
+    assert.ok(missingAcct.checkedFields.includes('accountFingerprint'));
+    assert.ok(missingAcct.missingRequiredFields.includes('missing_account_fingerprint'));
+
+    const inferredAcct = verifyLaunchedSessionSettings(emptyAcctCandidate, {
+      sessionId: 'sess_1',
+      worktreeId: 'repo::/wt/alpha',
+      harness: 'codex',
+      provider: 'codex',
+      accountFingerprint: 'acct_x',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      effortVerificationStatus: 'verified',
+      fieldProvenance: { accountFingerprint: 'inferred_usage' },
+    });
+    assert.equal(inferredAcct.ok, false);
+    assert.equal(inferredAcct.verificationLevel, 'inferred_only');
+    assert.deepEqual(inferredAcct.inferredOnlyFields, ['inferred_account_fingerprint']);
+
+    const cfgAcct = verifyLaunchedSessionSettings(emptyAcctCandidate, {
+      sessionId: 'sess_1',
+      worktreeId: 'repo::/wt/alpha',
+      harness: 'codex',
+      provider: 'codex',
+      accountFingerprint: 'acct_x',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      effortVerificationStatus: 'verified',
+      fieldProvenance: { accountFingerprint: 'configured_intent' },
+    });
+    assert.equal(cfgAcct.ok, false);
+    assert.equal(cfgAcct.verificationLevel, 'configured_only');
+    assert.deepEqual(cfgAcct.configuredOnlyFields, ['configured_only_account_fingerprint']);
+
+    // activateNewGeneration must block configured_only results with post_launch_settings_unverified
+    const engine = new GenerationRotationEngine();
+    engine.registerCoordinatorBinding({
+      projectId: 'proj-a4-cfg',
+      worktreeId: 'repo::/wt/alpha',
+      runId: 'run_1',
+      coordinatorSessionId: 'sess_old',
+      coordinatorHandle: null,
+      harness: 'codex',
+      provider: 'codex',
+      accountFingerprint: 'acct_a',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      effortSupport: 'supported',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: 1_000,
+    });
+    engine.requestRotation({
+      rotationId: 'rot_a4_cfg',
+      projectId: 'proj-a4-cfg',
+      worktreeId: 'repo::/wt/alpha',
+      role: 'coordinator',
+      oldRunId: 'run_1',
+      oldSessionId: 'sess_old',
+      oldHandle: null,
+      fromGeneration: 1,
+      launchOperationId: 'op_a4_cfg',
+      fenceRequestId: 'fence_a4_cfg',
+      safetyGate: allowedSafetyGate(),
+      now: 1_000,
+    });
+    engine.startDrain({
+      rotationId: 'rot_a4_cfg',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      now: 1_050,
+    });
+    engine.evaluateDrain({
+      rotationId: 'rot_a4_cfg',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      workerListResult: { ok: true, items: [] },
+      sessionListResult: { ok: true, items: [{ orcaSessionId: 'sess_old', state: 'done' }] },
+      taskListResult: { ok: true, items: [] },
+      gateListResult: { ok: true, items: [] },
+      now: 1_100,
+    });
+    engine.prepareCandidate({
+      rotationId: 'rot_a4_cfg',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      candidate: { ...emptyAcctCandidate, safeRetirementFenceCapability: 'verified_hard_fence' },
+      now: 1_200,
+    });
+    const fenced = engine.fenceOldGeneration({
+      rotationId: 'rot_a4_cfg',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      fenceVerified: true,
+      oldSessionState: 'done',
+      now: 1_300,
+    });
+    assert.equal(fenced.ok, true);
+    engine.markLaunchPending('rot_a4_cfg', 'op_a4_cfg', 1_400);
+    const blocked = engine.activateNewGeneration({
+      rotationId: 'rot_a4_cfg',
+      generation: 1,
+      launchOperationId: 'op_a4_cfg',
+      safetyGate: allowedSafetyGate(),
+      launchResult: { kind: 'launched', newRunId: 'run_2', newSessionId: 'sess_new', newHandle: null },
+      postLaunchVerification: cfgAcct,
+      now: 1_500,
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.reason, 'post_launch_settings_unverified');
+    assert.match(blocked.record?.holdReason ?? '', /configured_only_account_fingerprint/);
+  });
+
+  it('Task A1: verifyLaunchedSessionSettings tracks per-field provenance and fails closed on inferred_usage', () => {
+    const candidate = makeCandidate({
+      harness: 'codex',
+      provider: 'codex',
+      accountFingerprint: 'acct_a',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      effortSupport: 'supported',
+    });
+
+    const inferredRes = verifyLaunchedSessionSettings(candidate, {
+      sessionId: 'sess_inf',
+      worktreeId: 'repo::/wt/alpha',
+      harness: 'codex',
+      provider: 'codex',
+      accountFingerprint: 'acct_a',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      effortVerificationStatus: 'verified',
+      fieldProvenance: {
+        sessionId: 'observed_runtime',
+        worktreeId: 'observed_runtime',
+        harness: 'observed_runtime',
+        provider: 'observed_runtime',
+        accountFingerprint: 'inferred_usage',
+        model: 'observed_runtime',
+        effort: 'observed_runtime',
+      },
+    });
+    assert.equal(inferredRes.ok, false);
+    assert.equal(inferredRes.verificationLevel, 'inferred_only');
+    assert.deepEqual(inferredRes.inferredOnlyFields, ['inferred_account_fingerprint']);
+    assert.equal(inferredRes.fieldVerifications.length, 7);
+
+    const configuredRes = verifyLaunchedSessionSettings(candidate, {
+      sessionId: 'sess_cfg',
+      worktreeId: 'repo::/wt/alpha',
+      harness: 'codex',
+      provider: 'codex',
+      accountFingerprint: 'acct_a',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      effortVerificationStatus: 'verified',
+      fieldProvenance: {
+        sessionId: 'observed_runtime',
+        worktreeId: 'observed_runtime',
+        harness: 'observed_runtime',
+        provider: 'configured_intent',
+        accountFingerprint: 'observed_runtime',
+        model: 'observed_runtime',
+        effort: 'observed_runtime',
+      },
+    });
+    assert.equal(configuredRes.ok, false);
+    assert.equal(configuredRes.verificationLevel, 'configured_only');
+    assert.deepEqual(configuredRes.configuredOnlyFields, ['configured_only_provider']);
+
+    const admittedRes = verifyLaunchedSessionSettings(candidate, {
+      sessionId: 'sess_adm',
+      worktreeId: 'repo::/wt/alpha',
+      harness: 'codex',
+      provider: 'codex',
+      accountFingerprint: 'acct_a',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      effortVerificationStatus: 'verified',
+      fieldProvenance: {
+        sessionId: 'observed_runtime',
+        worktreeId: 'observed_runtime',
+        harness: 'observed_runtime',
+        provider: 'admitted_launch',
+        accountFingerprint: 'observed_runtime',
+        model: 'observed_runtime',
+        effort: 'observed_runtime',
+      },
+    });
+    assert.equal(admittedRes.ok, true);
+    assert.equal(admittedRes.verificationLevel, 'admitted_only');
+
+    assert.equal(
+      isValidSwitchHistoryEntry({
+        at: 1000,
+        projectId: 'p1',
+        fromRunId: 'r1',
+        toRunId: 'r2',
+        triggerKind: 'manual',
+        ruleId: null,
+        fromTarget: { harness: 'codex', provider: 'codex', model: 'm1', effort: 'high', accountFingerprint: 'default' },
+        toTarget: { harness: 'codex', provider: 'codex', model: 'm2', effort: 'high', accountFingerprint: 'default' },
+        outcome: 'committed',
+        reason: 'test',
+        verificationLevel: 'configured_only',
+      }),
+      true,
+    );
+    assert.equal(
+      isValidSwitchHistoryEntry({
+        at: 1000,
+        projectId: 'p1',
+        fromRunId: 'r1',
+        toRunId: 'r2',
+        triggerKind: 'manual',
+        ruleId: null,
+        fromTarget: { harness: 'codex', provider: 'codex', model: 'm1', effort: 'high', accountFingerprint: 'default' },
+        toTarget: { harness: 'codex', provider: 'codex', model: 'm2', effort: 'high', accountFingerprint: 'default' },
+        outcome: 'held',
+        reason: 'test',
+        verificationLevel: 'inferred_only',
+      }),
+      true,
+    );
   });
 });
 
@@ -2004,8 +2530,8 @@ describe('G1: Candidate Inheritance Gate, Post-Launch Verification, Dynamic Mode
     assert.equal(admittedOnly.ok, true);
     assert.equal(admittedOnly.verificationLevel, 'admitted_only');
 
-    // Unbound candidate (accountFingerprint=null) does not fail solely when observed account is absent.
-    const unboundOk = verifyLaunchedSessionSettings(
+    // [P2-1] Unbound candidate (accountFingerprint=null) MUST still fail closed when observed account is absent.
+    const unboundMissing = verifyLaunchedSessionSettings(
       makeCandidate({
         provider: 'zai-glm',
         accountFingerprint: null,
@@ -2015,7 +2541,9 @@ describe('G1: Candidate Inheritance Gate, Post-Launch Verification, Dynamic Mode
       }),
       { ...baseValid, accountFingerprint: null },
     );
-    assert.equal(unboundOk.ok, true);
+    assert.equal(unboundMissing.ok, false);
+    assert.ok(unboundMissing.checkedFields.includes('accountFingerprint'));
+    assert.ok(unboundMissing.missingRequiredFields.includes('missing_account_fingerprint'));
 
     // Omitted effortVerificationStatus MUST NEVER claim 'verified'.
     const omittedStatus = verifyLaunchedSessionSettings(candidate, {
@@ -2329,10 +2857,13 @@ if (args[0] === 'agent' && args[1] === 'models') {
           workspace: 'main',
           title: 'Test Thread',
           model: 'glm-5.4',
+          modelSource: 'receipt_admitted',
           effort: 'high',
-          effortSource: 'runtime',
+          effortSource: 'receipt_admitted',
           provider: null,
+          providerSource: 'none',
           accountFingerprint: null,
+          accountSource: 'none',
         });
       }
 
@@ -2344,12 +2875,15 @@ if (args[0] === 'agent' && args[1] === 'models') {
       });
       assert.equal(launchRes.orcaSessionId, 'sess_launched');
       assert.equal(launchRes.model, 'glm-5.4');
+      assert.equal(launchRes.modelSource, 'receipt_admitted');
       assert.equal(launchRes.effort, 'high');
       assert.equal(launchRes.effortSource, 'receipt_admitted');
       assert.equal(launchRes.worktreeId, 'repo::/wt/main');
       assert.equal(launchRes.agent, 'claude');
       assert.equal(launchRes.provider, null);
+      assert.equal(launchRes.providerSource, 'none');
       assert.equal(launchRes.accountFingerprint, null);
+      assert.equal(launchRes.accountSource, 'none');
 
       // Verify settings.runtime vs settings.configured, provider, and accountFingerprint extraction.
       writeFileSync(
@@ -2368,7 +2902,7 @@ if (args[0] === 'agent' && args[1] === 'show') {
           state: 'idle',
           worktreeId: 'repo::/wt/main',
           settings: {
-            runtime: { model: 'glm-5.4', effort: 'high', provider: 'zai-glm', accountFingerprint: 'acct_rt' },
+            runtime: { source: 'observed', model: 'glm-5.4', effort: 'high', provider: 'zai-glm', accountFingerprint: 'acct_rt' },
             configured: { model: 'other', effort: 'low', provider: 'anthropic' }
           }
         }]
@@ -2401,7 +2935,7 @@ if (args[0] === 'agent' && args[1] === 'show') {
         agent: 'claude',
         worktreeId: 'repo::/wt/main',
         settings: {
-          runtime: { model: 'glm-5.4', effort: 'high', provider: 'zai-glm', accountFingerprint: 'acct_rt' }
+          runtime: { source: 'observed', model: 'glm-5.4', effort: 'high', provider: 'zai-glm', accountFingerprint: 'acct_rt' }
         }
       }
     }
@@ -2416,19 +2950,25 @@ if (args[0] === 'agent' && args[1] === 'show') {
       const rtShow = await bridge.showAgentSession('sess_rt');
       assert.equal(rtShow.ok, true);
       if (rtShow.ok) {
+        assert.equal(rtShow.session.modelSource, 'runtime');
         assert.equal(rtShow.session.effort, 'high');
         assert.equal(rtShow.session.effortSource, 'runtime');
         assert.equal(rtShow.session.provider, 'zai-glm');
+        assert.equal(rtShow.session.providerSource, 'runtime');
         assert.equal(rtShow.session.accountFingerprint, 'acct_rt');
+        assert.equal(rtShow.session.accountSource, 'runtime');
       }
 
       const cfgShow = await bridge.showAgentSession('sess_cfg');
       assert.equal(cfgShow.ok, true);
       if (cfgShow.ok) {
+        assert.equal(cfgShow.session.modelSource, 'configured');
         assert.equal(cfgShow.session.effort, 'medium');
-        assert.equal(cfgShow.session.effortSource, 'receipt_admitted');
+        assert.equal(cfgShow.session.effortSource, 'configured');
         assert.equal(cfgShow.session.provider, 'zai-glm');
+        assert.equal(cfgShow.session.providerSource, 'configured');
         assert.equal(cfgShow.session.accountFingerprint, null);
+        assert.equal(cfgShow.session.accountSource, 'none');
       }
 
       const rtLaunch = await bridge.launchFreshAgent({
@@ -2438,9 +2978,12 @@ if (args[0] === 'agent' && args[1] === 'show') {
         effort: 'high',
         prompt: '',
       });
+      assert.equal(rtLaunch.modelSource, 'runtime');
       assert.equal(rtLaunch.effortSource, 'runtime');
       assert.equal(rtLaunch.provider, 'zai-glm');
+      assert.equal(rtLaunch.providerSource, 'runtime');
       assert.equal(rtLaunch.accountFingerprint, 'acct_rt');
+      assert.equal(rtLaunch.accountSource, 'runtime');
     } finally {
       rmSync(dir, { recursive: true, force: true });
     }
@@ -2632,6 +3175,9 @@ if (args[0] === 'agent' && args[1] === 'show') {
         ok: true,
         mismatches: [],
         missingRequiredFields: [],
+        inferredOnlyFields: [],
+        configuredOnlyFields: [],
+        fieldVerifications: [],
         verificationLevel: 'verified',
         checkedFields: ['sessionId', 'worktreeId', 'harness', 'provider', 'accountFingerprint', 'model', 'effort'],
       },
@@ -2878,6 +3424,9 @@ describe('Task R1: Reversible pre-commit fence & safe rollback continuity', () =
         ok: false,
         mismatches: [],
         missingRequiredFields: ['missing_model', 'missing_effort_or_unverified'],
+        inferredOnlyFields: [],
+        configuredOnlyFields: [],
+        fieldVerifications: [],
         verificationLevel: 'unverified',
         checkedFields: ['sessionId', 'worktreeId', 'harness', 'provider', 'model', 'effort'],
       },
@@ -2979,5 +3528,526 @@ describe('Task R1: Reversible pre-commit fence & safe rollback continuity', () =
     assert.equal(rolledFail.record?.holdBothGenerations, false);
     assert.equal(engFail.getCoordinatorBinding('proj-alpha', 'run_gen1')?.status, 'active');
     assert.equal(engFail.checkDispatchFence({ runId: 'run_gen1' }), null);
+  });
+
+  it('Task A1: buildAgentLaunchArgs omits unsupported flags by default and passes them when enabled', () => {
+    const defaultArgs = buildAgentLaunchArgs({
+      agent: 'codex',
+      worktreeId: 'repo::/wt/a',
+      surface: 'chat',
+      provider: 'codex',
+      account: 'acct_personal',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+    });
+    assert.equal(defaultArgs.includes('--provider'), false);
+    assert.equal(defaultArgs.includes('--account'), false);
+
+    const enabledArgs = buildAgentLaunchArgs({
+      agent: 'codex',
+      worktreeId: 'repo::/wt/a',
+      surface: 'chat',
+      provider: 'codex',
+      account: 'acct_personal',
+      supportsLaunchProviderFlag: true,
+      supportsLaunchAccountFlag: true,
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+    });
+    assert.ok(enabledArgs.includes('--provider'));
+    assert.equal(enabledArgs[enabledArgs.indexOf('--provider') + 1], 'codex');
+    assert.ok(enabledArgs.includes('--account'));
+    assert.equal(enabledArgs[enabledArgs.indexOf('--account') + 1], 'acct_personal');
+  });
+
+  it('Task A1: parseManagedAccountsPayload strips PII and fails closed on malformed shapes', () => {
+    const parsed = parseManagedAccountsPayload({
+      ok: true,
+      result: {
+        codex: {
+          activeAccountId: 'acct_a',
+          accounts: [
+            {
+              id: 'acct_a',
+              label: 'Work',
+              email: 'secret@example.com',
+              token: 'sk-secret',
+              plan: 'pro',
+              authMode: 'oauth',
+            },
+            { id: 'acct_b', label: 'Personal', active: false, email: 'private@example.com' },
+          ],
+        },
+        claude: { activeAccountId: null, accounts: [] },
+        rateLimits: { codex: { status: 'ok' } },
+      },
+    });
+    assert.equal(parsed.ok, true);
+    if (parsed.ok) {
+      assert.equal(parsed.byAgent['codex']?.activeAccountId, 'acct_a');
+      assert.equal(parsed.byAgent['codex']?.accounts.length, 2);
+      assert.equal(parsed.byAgent['codex']?.accounts[0]?.active, true);
+      assert.equal(parsed.byAgent['codex']?.accounts[0]?.plan, 'pro');
+      const serialized = JSON.stringify(parsed);
+      assert.equal(serialized.includes('secret@example.com'), false);
+      assert.equal(serialized.includes('sk-secret'), false);
+      assert.equal(serialized.includes('private@example.com'), false);
+      assert.equal('rateLimits' in parsed.byAgent, false);
+    }
+
+    const singleAgent = parseManagedAccountsPayload(
+      { ok: true, result: { activeAccountId: 'acct_c', accounts: [{ id: 'acct_c', label: 'Main' }] } },
+      'claude',
+    );
+    assert.equal(singleAgent.ok, true);
+    if (singleAgent.ok) {
+      assert.equal(singleAgent.byAgent['claude']?.activeAccountId, 'acct_c');
+    }
+
+    assert.equal(parseManagedAccountsPayload({ ok: true, result: {} }).ok, false);
+    assert.equal(parseManagedAccountsPayload(null).ok, false);
+  });
+
+  it('Task A4: [P1-1]/[P2-3] parseManagedAccountsPayload fails closed on malformed rows/arrays, strips email labels, and redacts CLI errors', async () => {
+    // Non-array accounts field
+    assert.deepEqual(
+      parseManagedAccountsPayload({ ok: true, result: { codex: { accounts: 'oops' } } }),
+      { ok: false, error: 'malformed_managed_accounts_payload' },
+    );
+    // Malformed row (not an object) inside accounts array
+    assert.deepEqual(
+      parseManagedAccountsPayload({
+        ok: true,
+        result: { codex: { activeAccountId: 'acct_1', accounts: [{ id: 'acct_1' }, 'bad_row'] } },
+      }),
+      { ok: false, error: 'malformed_managed_accounts_payload' },
+    );
+    // Missing or empty id inside accounts array
+    assert.deepEqual(
+      parseManagedAccountsPayload({
+        ok: true,
+        result: { codex: { accounts: [{ id: 'acct_1' }, { id: '   ', label: 'Bad' }] } },
+      }),
+      { ok: false, error: 'malformed_managed_accounts_payload' },
+    );
+    assert.deepEqual(
+      parseManagedAccountsPayload({
+        ok: true,
+        result: { codex: { accounts: [{ label: 'MissingId' }] } },
+      }),
+      { ok: false, error: 'malformed_managed_accounts_payload' },
+    );
+
+    // Email as label is stripped to null; non-email label with secret is redacted.
+    const sanitized = parseManagedAccountsPayload({
+      ok: true,
+      result: {
+        codex: {
+          activeAccountId: 'acct_1',
+          accounts: [
+            { id: 'acct_1', label: 'alice@example.com', plan: 'pro' },
+            { id: 'acct_2', label: 'Team sk-1234567890abcdef', type: 'pay-as-you-go' },
+          ],
+        },
+      },
+    });
+    assert.equal(sanitized.ok, true);
+    if (sanitized.ok) {
+      assert.equal(sanitized.byAgent['codex']?.accounts[0]?.label, null);
+      assert.equal(sanitized.byAgent['codex']?.accounts[1]?.label, 'Team [REDACTED]');
+      assert.equal(sanitized.byAgent['codex']?.accounts[1]?.plan, 'pay-as-you-go');
+      assert.equal(JSON.stringify(sanitized).includes('alice@example.com'), false);
+      assert.equal(JSON.stringify(sanitized).includes('sk-1234567890abcdef'), false);
+    }
+
+    // listManagedAccounts redacts raw CLI errors
+    const dir = mkdtempSync(join(tmpdir(), 'ug-a4-cli-err-'));
+    try {
+      const mockBin = join(dir, 'orca');
+      writeFileSync(
+        mockBin,
+        `#!/usr/bin/env node
+process.stdout.write(JSON.stringify({
+  ok: false,
+  error: { message: 'auth failed for alice@example.com token=sk-supersecret123456' }
+}));
+process.exit(1);
+`,
+      );
+      chmodSync(mockBin, 0o755);
+      const bridge = new OrcaOrchestrationCliBridge({ orcaBin: mockBin, timeoutMs: 5_000 });
+      const res = await bridge.listManagedAccounts('codex');
+      assert.equal(res.ok, false);
+      if (!res.ok) {
+        assert.equal(res.error.includes('alice@example.com'), false);
+        assert.equal(res.error.includes('sk-supersecret123456'), false);
+        assert.ok(res.error.includes('[REDACTED]'));
+      }
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('Task A4: [P1-3] showAgentSession & launchFreshAgent treat runtime.source="admitted" or absent as receipt_admitted', async () => {
+    const dir = mkdtempSync(join(tmpdir(), 'ug-a4-rt-src-'));
+    try {
+      const mockBin = join(dir, 'orca');
+      writeFileSync(
+        mockBin,
+        `#!/usr/bin/env node
+const args = process.argv.slice(2);
+if (args[0] === 'agent' && args[1] === 'show') {
+  const isObserved = args.includes('orca_session_id:sess_obs');
+  const isAdmitted = args.includes('orca_session_id:sess_adm');
+  const runtimeObj = {
+    model: 'glm-5.4',
+    effort: 'high',
+    provider: 'zai-glm',
+    accountFingerprint: 'acct_1',
+    ...(isObserved ? { source: 'observed' } : isAdmitted ? { source: 'admitted' } : {}),
+  };
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    result: {
+      orcaSessionId: isObserved ? 'sess_obs' : isAdmitted ? 'sess_adm' : 'sess_nosrc',
+      places: [{
+        orcaSessionId: isObserved ? 'sess_obs' : isAdmitted ? 'sess_adm' : 'sess_nosrc',
+        agent: 'claude',
+        state: 'idle',
+        worktreeId: 'repo::/wt/main',
+        settings: { runtime: runtimeObj },
+      }],
+    },
+  }));
+} else if (args[0] === 'agent' && args[1] === 'launch') {
+  const isAdmitted = args.includes('--prompt');
+  process.stdout.write(JSON.stringify({
+    ok: true,
+    result: {
+      orcaSessionId: 'sess_l',
+      outcome: { kind: 'launched' },
+      session: {
+        agent: 'claude',
+        worktreeId: 'repo::/wt/main',
+        settings: {
+          runtime: {
+            model: 'glm-5.4',
+            effort: 'high',
+            provider: 'zai-glm',
+            accountFingerprint: 'acct_1',
+            source: isAdmitted ? 'admitted' : 'runtime',
+          },
+        },
+      },
+    },
+  }));
+} else {
+  process.exit(1);
+}
+`,
+      );
+      chmodSync(mockBin, 0o755);
+      const bridge = new OrcaOrchestrationCliBridge({ orcaBin: mockBin, timeoutMs: 5_000 });
+
+      const obsShow = await bridge.showAgentSession('sess_obs');
+      assert.equal(obsShow.ok, true);
+      if (obsShow.ok) {
+        assert.equal(obsShow.session.modelSource, 'runtime');
+        assert.equal(obsShow.session.effortSource, 'runtime');
+        assert.equal(obsShow.session.providerSource, 'runtime');
+        assert.equal(obsShow.session.accountSource, 'runtime');
+      }
+
+      const admShow = await bridge.showAgentSession('sess_adm');
+      assert.equal(admShow.ok, true);
+      if (admShow.ok) {
+        assert.equal(admShow.session.modelSource, 'receipt_admitted');
+        assert.equal(admShow.session.effortSource, 'receipt_admitted');
+        assert.equal(admShow.session.providerSource, 'receipt_admitted');
+        assert.equal(admShow.session.accountSource, 'receipt_admitted');
+      }
+
+      const noSrcShow = await bridge.showAgentSession('sess_nosrc');
+      assert.equal(noSrcShow.ok, true);
+      if (noSrcShow.ok) {
+        assert.equal(noSrcShow.session.modelSource, 'receipt_admitted');
+        assert.equal(noSrcShow.session.effortSource, 'receipt_admitted');
+        assert.equal(noSrcShow.session.providerSource, 'receipt_admitted');
+        assert.equal(noSrcShow.session.accountSource, 'receipt_admitted');
+      }
+
+      const admLaunch = await bridge.launchFreshAgent({
+        agent: 'claude',
+        worktreeId: 'repo::/wt/main',
+        model: 'glm-5.4',
+        effort: 'high',
+        prompt: 'hello',
+      });
+      assert.equal(admLaunch.modelSource, 'receipt_admitted');
+      assert.equal(admLaunch.effortSource, 'receipt_admitted');
+      assert.equal(admLaunch.providerSource, 'receipt_admitted');
+      assert.equal(admLaunch.accountSource, 'receipt_admitted');
+
+      const rtLaunch = await bridge.launchFreshAgent({
+        agent: 'claude',
+        worktreeId: 'repo::/wt/main',
+        model: 'glm-5.4',
+        effort: 'high',
+      });
+      assert.equal(rtLaunch.modelSource, 'runtime');
+      assert.equal(rtLaunch.effortSource, 'runtime');
+      assert.equal(rtLaunch.providerSource, 'runtime');
+      assert.equal(rtLaunch.accountSource, 'runtime');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
+  });
+
+  it('Task A4: [P1-4]/[P2-1] configured_intent fails closed (ok=false) and empty candidate account still requires accountFingerprint', () => {
+    const emptyAcctCandidate = makeCandidate({
+      projectId: 'proj-a4-cfg',
+      harness: 'codex',
+      provider: 'codex',
+      accountFingerprint: '',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      effortSupport: 'supported',
+    });
+
+    const missingAcct = verifyLaunchedSessionSettings(emptyAcctCandidate, {
+      sessionId: 'sess_1',
+      worktreeId: 'repo::/wt/alpha',
+      harness: 'codex',
+      provider: 'codex',
+      accountFingerprint: null,
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      effortVerificationStatus: 'verified',
+    });
+    assert.equal(missingAcct.ok, false);
+    assert.ok(missingAcct.checkedFields.includes('accountFingerprint'));
+    assert.ok(missingAcct.missingRequiredFields.includes('missing_account_fingerprint'));
+
+    const inferredAcct = verifyLaunchedSessionSettings(emptyAcctCandidate, {
+      sessionId: 'sess_1',
+      worktreeId: 'repo::/wt/alpha',
+      harness: 'codex',
+      provider: 'codex',
+      accountFingerprint: 'acct_x',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      effortVerificationStatus: 'verified',
+      fieldProvenance: { accountFingerprint: 'inferred_usage' },
+    });
+    assert.equal(inferredAcct.ok, false);
+    assert.equal(inferredAcct.verificationLevel, 'inferred_only');
+    assert.deepEqual(inferredAcct.inferredOnlyFields, ['inferred_account_fingerprint']);
+
+    const cfgAcct = verifyLaunchedSessionSettings(emptyAcctCandidate, {
+      sessionId: 'sess_1',
+      worktreeId: 'repo::/wt/alpha',
+      harness: 'codex',
+      provider: 'codex',
+      accountFingerprint: 'acct_x',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      effortVerificationStatus: 'verified',
+      fieldProvenance: { accountFingerprint: 'configured_intent' },
+    });
+    assert.equal(cfgAcct.ok, false);
+    assert.equal(cfgAcct.verificationLevel, 'configured_only');
+    assert.deepEqual(cfgAcct.configuredOnlyFields, ['configured_only_account_fingerprint']);
+
+    // activateNewGeneration must block configured_only results with post_launch_settings_unverified
+    const engine = new GenerationRotationEngine();
+    engine.registerCoordinatorBinding({
+      projectId: 'proj-a4-cfg',
+      worktreeId: 'repo::/wt/alpha',
+      runId: 'run_1',
+      coordinatorSessionId: 'sess_old',
+      coordinatorHandle: null,
+      harness: 'codex',
+      provider: 'codex',
+      accountFingerprint: 'acct_a',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      effortSupport: 'supported',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: 1_000,
+    });
+    engine.requestRotation({
+      rotationId: 'rot_a4_cfg',
+      projectId: 'proj-a4-cfg',
+      worktreeId: 'repo::/wt/alpha',
+      role: 'coordinator',
+      oldRunId: 'run_1',
+      oldSessionId: 'sess_old',
+      oldHandle: null,
+      fromGeneration: 1,
+      launchOperationId: 'op_a4_cfg',
+      fenceRequestId: 'fence_a4_cfg',
+      safetyGate: allowedSafetyGate(),
+      now: 1_000,
+    });
+    engine.startDrain({
+      rotationId: 'rot_a4_cfg',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      now: 1_050,
+    });
+    engine.evaluateDrain({
+      rotationId: 'rot_a4_cfg',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      workerListResult: { ok: true, items: [] },
+      sessionListResult: { ok: true, items: [{ orcaSessionId: 'sess_old', state: 'done' }] },
+      taskListResult: { ok: true, items: [] },
+      gateListResult: { ok: true, items: [] },
+      now: 1_100,
+    });
+    engine.prepareCandidate({
+      rotationId: 'rot_a4_cfg',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      candidate: { ...emptyAcctCandidate, safeRetirementFenceCapability: 'verified_hard_fence' },
+      now: 1_200,
+    });
+    const fenced = engine.fenceOldGeneration({
+      rotationId: 'rot_a4_cfg',
+      generation: 1,
+      safetyGate: allowedSafetyGate(),
+      fenceVerified: true,
+      oldSessionState: 'done',
+      now: 1_300,
+    });
+    assert.equal(fenced.ok, true);
+    engine.markLaunchPending('rot_a4_cfg', 'op_a4_cfg', 1_400);
+    const blocked = engine.activateNewGeneration({
+      rotationId: 'rot_a4_cfg',
+      generation: 1,
+      launchOperationId: 'op_a4_cfg',
+      safetyGate: allowedSafetyGate(),
+      launchResult: { kind: 'launched', newRunId: 'run_2', newSessionId: 'sess_new', newHandle: null },
+      postLaunchVerification: cfgAcct,
+      now: 1_500,
+    });
+    assert.equal(blocked.ok, false);
+    assert.equal(blocked.reason, 'post_launch_settings_unverified');
+    assert.match(blocked.record?.holdReason ?? '', /configured_only_account_fingerprint/);
+  });
+
+  it('Task A1: verifyLaunchedSessionSettings tracks per-field provenance and fails closed on inferred_usage', () => {
+    const candidate = makeCandidate({
+      harness: 'codex',
+      provider: 'codex',
+      accountFingerprint: 'acct_a',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      effortSupport: 'supported',
+    });
+
+    const inferredRes = verifyLaunchedSessionSettings(candidate, {
+      sessionId: 'sess_inf',
+      worktreeId: 'repo::/wt/alpha',
+      harness: 'codex',
+      provider: 'codex',
+      accountFingerprint: 'acct_a',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      effortVerificationStatus: 'verified',
+      fieldProvenance: {
+        sessionId: 'observed_runtime',
+        worktreeId: 'observed_runtime',
+        harness: 'observed_runtime',
+        provider: 'observed_runtime',
+        accountFingerprint: 'inferred_usage',
+        model: 'observed_runtime',
+        effort: 'observed_runtime',
+      },
+    });
+    assert.equal(inferredRes.ok, false);
+    assert.equal(inferredRes.verificationLevel, 'inferred_only');
+    assert.deepEqual(inferredRes.inferredOnlyFields, ['inferred_account_fingerprint']);
+    assert.equal(inferredRes.fieldVerifications.length, 7);
+
+    const configuredRes = verifyLaunchedSessionSettings(candidate, {
+      sessionId: 'sess_cfg',
+      worktreeId: 'repo::/wt/alpha',
+      harness: 'codex',
+      provider: 'codex',
+      accountFingerprint: 'acct_a',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      effortVerificationStatus: 'verified',
+      fieldProvenance: {
+        sessionId: 'observed_runtime',
+        worktreeId: 'observed_runtime',
+        harness: 'observed_runtime',
+        provider: 'configured_intent',
+        accountFingerprint: 'observed_runtime',
+        model: 'observed_runtime',
+        effort: 'observed_runtime',
+      },
+    });
+    assert.equal(configuredRes.ok, false);
+    assert.equal(configuredRes.verificationLevel, 'configured_only');
+    assert.deepEqual(configuredRes.configuredOnlyFields, ['configured_only_provider']);
+
+    const admittedRes = verifyLaunchedSessionSettings(candidate, {
+      sessionId: 'sess_adm',
+      worktreeId: 'repo::/wt/alpha',
+      harness: 'codex',
+      provider: 'codex',
+      accountFingerprint: 'acct_a',
+      model: 'gpt-6.2-sol',
+      effort: 'high',
+      effortVerificationStatus: 'verified',
+      fieldProvenance: {
+        sessionId: 'observed_runtime',
+        worktreeId: 'observed_runtime',
+        harness: 'observed_runtime',
+        provider: 'admitted_launch',
+        accountFingerprint: 'observed_runtime',
+        model: 'observed_runtime',
+        effort: 'observed_runtime',
+      },
+    });
+    assert.equal(admittedRes.ok, true);
+    assert.equal(admittedRes.verificationLevel, 'admitted_only');
+
+    assert.equal(
+      isValidSwitchHistoryEntry({
+        at: 1000,
+        projectId: 'p1',
+        fromRunId: 'r1',
+        toRunId: 'r2',
+        triggerKind: 'manual',
+        ruleId: null,
+        fromTarget: { harness: 'codex', provider: 'codex', model: 'm1', effort: 'high', accountFingerprint: 'default' },
+        toTarget: { harness: 'codex', provider: 'codex', model: 'm2', effort: 'high', accountFingerprint: 'default' },
+        outcome: 'committed',
+        reason: 'test',
+        verificationLevel: 'configured_only',
+      }),
+      true,
+    );
+    assert.equal(
+      isValidSwitchHistoryEntry({
+        at: 1000,
+        projectId: 'p1',
+        fromRunId: 'r1',
+        toRunId: 'r2',
+        triggerKind: 'manual',
+        ruleId: null,
+        fromTarget: { harness: 'codex', provider: 'codex', model: 'm1', effort: 'high', accountFingerprint: 'default' },
+        toTarget: { harness: 'codex', provider: 'codex', model: 'm2', effort: 'high', accountFingerprint: 'default' },
+        outcome: 'held',
+        reason: 'test',
+        verificationLevel: 'inferred_only',
+      }),
+      true,
+    );
   });
 });
