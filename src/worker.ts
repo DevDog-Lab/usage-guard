@@ -50,6 +50,7 @@ import {
   type LegacyConflictCheckResult,
 } from './adapters/execution/legacy-conflict.ts';
 import {
+  extractScratchKeyFromPaneKey,
   OrcaOrchestrationCliBridge,
   type AgentModelDescriptor,
   type AgentSessionMetadata,
@@ -149,6 +150,11 @@ import {
 } from './core/health-monitor.ts';
 import { createUnknownIdentity, resolveLaunchIdentity } from './core/identity.ts';
 import { pruneExpiredOverrides } from './core/overrides.ts';
+import {
+  PilotTelemetryRecorder,
+  type CoordinatorAttribution,
+  type PilotTelemetryProviderUsage,
+} from './core/pilot-telemetry.ts';
 import { evaluateTargetPolicy } from './core/policy.ts';
 import {
   applyMigrationPlan,
@@ -2000,65 +2006,158 @@ function inferHarnessFromObservation(obs: ContextObservation): string | null {
   return null;
 }
 
-function findCoordinatorObservation(
+export interface CoordinatorObservationResolution {
+  readonly observation: ContextObservation | null;
+  readonly attribution: CoordinatorAttribution;
+  readonly candidateCount: number;
+  readonly candidates: readonly ContextObservation[];
+}
+
+export interface ResolveCoordinatorObservationOptions {
+  readonly expectedScratchKey?: string | null;
+  readonly knownWorkerSessionIds?: ReadonlySet<string>;
+  readonly otherCoordinatorSessionIds?: ReadonlySet<string>;
+}
+
+/**
+ * Resolves a coordinator's ContextObservation with explicit attribution provenance.
+ * Fails closed (`ambiguous_multi_session`, `observation: null`) when more than one distinct
+ * eligible session remains in the workspace instead of guessing `wsMatches[0]`.
+ */
+export function resolveCoordinatorObservation(
   binding: CoordinatorGenerationBinding,
   observations: readonly ContextObservation[],
-): ContextObservation | null {
+  options?: ResolveCoordinatorObservationOptions,
+): CoordinatorObservationResolution {
   if (binding.coordinatorSessionId && binding.coordinatorSessionId.trim()) {
     const exact = observations.find(
       (o) => o.correlation.sessionId === binding.coordinatorSessionId,
     );
-    if (exact) return exact;
+    if (exact) {
+      return {
+        observation: exact,
+        attribution: 'exact_session',
+        candidateCount: 1,
+        candidates: [exact],
+      };
+    }
   }
+
   const targetWs =
     normalizeObservationPath(binding.worktreeId) ||
     (binding.projectId && isAbsolute(binding.projectId.trim())
       ? normalizeObservationPath(binding.projectId)
       : '');
   const targetHarness = binding.harness.trim().toLowerCase();
+  const bindingModel = binding.model?.trim().toLowerCase() || null;
+  const expectedScratchKey = options?.expectedScratchKey?.trim().toLowerCase() || null;
+  const knownWorkerSessionIds = options?.knownWorkerSessionIds;
+  const otherCoordinatorSessionIds = options?.otherCoordinatorSessionIds;
+
+  const isEligibleCandidate = (o: ContextObservation): boolean => {
+    const obsHarness = inferHarnessFromObservation(o);
+    if (obsHarness !== null && targetHarness) {
+      if (obsHarness !== targetHarness) return false;
+    } else if (o.correlation.provider !== binding.provider) {
+      return false;
+    }
+    if (o.correlation.role === 'worker') return false;
+    const obsModel = o.correlation.model?.trim().toLowerCase() || null;
+    if (obsModel === '<synthetic>') return false;
+    const sid = o.correlation.sessionId?.trim() || null;
+    if (sid) {
+      if (knownWorkerSessionIds?.has(sid)) return false;
+      if (otherCoordinatorSessionIds?.has(sid)) return false;
+    }
+    if (bindingModel !== null && obsModel !== null && obsModel !== bindingModel) {
+      return false;
+    }
+    return true;
+  };
+
+  let rawCandidates: ContextObservation[] = [];
   if (targetWs) {
-    const wsMatches = observations.filter((o) => {
+    rawCandidates = observations.filter((o) => {
       const obsWs =
         normalizeObservationPath(o.correlation.worktreeId) ||
         (o.correlation.projectId && isAbsolute(o.correlation.projectId.trim())
           ? normalizeObservationPath(o.correlation.projectId)
           : '');
       if (!obsWs || obsWs !== targetWs) return false;
-      const obsHarness = inferHarnessFromObservation(o);
-      if (obsHarness !== null && targetHarness) {
-        return obsHarness === targetHarness;
-      }
-      return o.correlation.provider === binding.provider;
+      return isEligibleCandidate(o);
     });
-    if (wsMatches.length > 0) {
-      wsMatches.sort((a, b) => b.provenance.observedAt - a.provenance.observedAt);
-      return wsMatches[0]!;
-    }
-  }
-  if (binding.worktreeId && binding.worktreeId.trim()) {
-    const byWt = observations.filter(
-      (o) =>
-        o.correlation.worktreeId === binding.worktreeId &&
-        o.correlation.provider === binding.provider,
+  } else if (binding.worktreeId && binding.worktreeId.trim()) {
+    rawCandidates = observations.filter(
+      (o) => o.correlation.worktreeId === binding.worktreeId && isEligibleCandidate(o),
     );
-    if (byWt.length > 0) {
-      byWt.sort((a, b) => b.provenance.observedAt - a.provenance.observedAt);
-      return byWt[0]!;
-    }
-  }
-  if (binding.projectId && binding.projectId.trim()) {
-    const byProj = observations.filter(
+  } else if (binding.projectId && binding.projectId.trim()) {
+    rawCandidates = observations.filter(
       (o) =>
         o.correlation.projectId === binding.projectId &&
         o.correlation.role === 'coordinator' &&
-        o.correlation.provider === binding.provider,
+        isEligibleCandidate(o),
     );
-    if (byProj.length > 0) {
-      byProj.sort((a, b) => b.provenance.observedAt - a.provenance.observedAt);
-      return byProj[0]!;
+  }
+
+  // Deduplicate observations sharing the same non-null sessionId (keep newest).
+  rawCandidates.sort((a, b) => b.provenance.observedAt - a.provenance.observedAt);
+  const seenSessionIds = new Set<string>();
+  const candidates: ContextObservation[] = [];
+  for (const cand of rawCandidates) {
+    const sid = cand.correlation.sessionId?.trim() || null;
+    if (sid) {
+      if (seenSessionIds.has(sid)) continue;
+      seenSessionIds.add(sid);
+    }
+    candidates.push(cand);
+  }
+
+  if (expectedScratchKey !== null) {
+    const scratchMatches = candidates.filter(
+      (o) => o.observedScratchKey?.trim().toLowerCase() === expectedScratchKey,
+    );
+    if (scratchMatches.length === 1) {
+      return {
+        observation: scratchMatches[0]!,
+        attribution: 'scratch_key',
+        candidateCount: 1,
+        candidates: scratchMatches,
+      };
     }
   }
-  return null;
+
+  if (candidates.length === 1) {
+    return {
+      observation: candidates[0]!,
+      attribution: 'unique_workspace',
+      candidateCount: 1,
+      candidates,
+    };
+  }
+
+  if (candidates.length > 1) {
+    return {
+      observation: null,
+      attribution: 'ambiguous_multi_session',
+      candidateCount: candidates.length,
+      candidates,
+    };
+  }
+
+  return {
+    observation: null,
+    attribution: 'unobserved',
+    candidateCount: 0,
+    candidates: [],
+  };
+}
+
+function findCoordinatorObservation(
+  binding: CoordinatorGenerationBinding,
+  observations: readonly ContextObservation[],
+  options?: ResolveCoordinatorObservationOptions,
+): ContextObservation | null {
+  return resolveCoordinatorObservation(binding, observations, options).observation;
 }
 
 export interface ContextGuardRuntimeDeps {
@@ -2104,7 +2203,12 @@ export interface ContextGuardRuntimeDeps {
   ) => Promise<RotationCheckpointVerification>;
   readonly listWorkersStrict?: () => Promise<StrictListResult<OrchestrationWorkerSnapshot>>;
   readonly listSessionsStrict?: () => Promise<
-    StrictListResult<{ orcaSessionId: string; state: string | null; worktreeId?: string | null }>
+    StrictListResult<{
+      orcaSessionId: string;
+      state: string | null;
+      worktreeId?: string | null;
+      paneKey?: string | null;
+    }>
   >;
   readonly listRunTasksStrict?: (runId: string) => Promise<StrictListResult<OrchestrationTaskRecord>>;
   readonly listRunGatesStrict?: (runId: string) => Promise<StrictListResult<OrchestrationGateRecord>>;
@@ -2204,6 +2308,10 @@ export interface ContextGuardRuntimeDeps {
   readonly antigravityOrcaSessionsDir?: string;
   readonly claudeProjectsDir?: string;
   readonly codexSessionsDir?: string;
+  /** Optional pilot telemetry ledger directory override (used by isolated tests). */
+  readonly pilotMetricsDir?: string;
+  /** Optional pilot telemetry write throttle override in ms (default 60_000). */
+  readonly pilotMetricsMinIntervalMs?: number;
   readonly nowFn?: () => number;
 }
 
@@ -2229,7 +2337,10 @@ export interface ContextGuardRuntime {
   /** Async: drives continuous handoff sync & unattended first-time migration for opted-in projects. */
   readonly reconcileProjectHandoffs: (now: number) => Promise<void>;
   /** Async: drives autonomous rotation evaluation & Option B cooperative lifecycle. */
-  readonly reconcileRotations: (now: number) => Promise<void>;
+  readonly reconcileRotations: (
+    now: number,
+    options?: { readonly tickDurationMs?: number },
+  ) => Promise<void>;
   readonly handleSetConfig: (input: unknown) => Promise<DashboardSnapshot>;
   readonly handleRunMigrationDryRun: (input: unknown) => Promise<{
     readonly dashboard: DashboardSnapshot;
@@ -2345,6 +2456,14 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     }
   }
   const modelCatalogCache = new Map<string, readonly AgentModelDescriptor[]>();
+  const pilotRecorder = new PilotTelemetryRecorder({
+    ...(deps.pilotMetricsDir !== undefined ? { dir: deps.pilotMetricsDir } : {}),
+    ...(deps.pilotMetricsMinIntervalMs !== undefined
+      ? { minWriteIntervalMs: deps.pilotMetricsMinIntervalMs }
+      : {}),
+  });
+  const lastHandoffSyncDurationByRoot = new Map<string, number>();
+  const docOrgAiCallsByRoot = new Map<string, number>();
   let handoffReconcileInFlight = false;
   const inspectGitState = deps.inspectGitWorktreeState ?? inspectGitWorktreeState;
 
@@ -2792,6 +2911,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     readonly handoffPath: string | null;
     readonly contentHash: string | null;
   }> => {
+    const syncStartMono = performance.now();
     const state = deps.getState();
     const cgCfg = getContextGuardConfig(state);
     const bindings = deps.rotationEngine.listCoordinatorBindings().filter((b) => {
@@ -3138,6 +3258,11 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       });
       await deps.persistState(nowFn());
     }
+
+    lastHandoffSyncDurationByRoot.set(
+      realRoot,
+      Math.round((performance.now() - syncStartMono) * 100) / 100,
+    );
 
     return {
       synced: true,
@@ -4140,7 +4265,20 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
   ): Promise<RotationTransitionResult> => {
     const verification = await verifyCheckpoint(record);
     const binding = deps.rotationEngine.getCoordinatorBinding(record.projectId, record.oldRunId);
-    const obs = binding ? findCoordinatorObservation(binding, latestObservations) : null;
+    const otherCoordIds = new Set<string>();
+    if (binding) {
+      for (const b of deps.rotationEngine.listCoordinatorBindings()) {
+        const sid = b.coordinatorSessionId?.trim();
+        if (sid && sid !== binding.coordinatorSessionId?.trim()) {
+          otherCoordIds.add(sid);
+        }
+      }
+    }
+    const obs = binding
+      ? findCoordinatorObservation(binding, latestObservations, {
+          otherCoordinatorSessionIds: otherCoordIds,
+        })
+      : null;
     const stateNow = deps.getState();
     const observedId =
       (record.oldSessionId ? stateNow.observedIdentities[record.oldSessionId] : undefined) ??
@@ -5754,7 +5892,10 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     record.priorPhaseBeforeBlock !== 'observing' &&
     record.priorPhaseBeforeBlock !== 'requested';
 
-  const reconcileRotations = async (now: number): Promise<void> => {
+  const reconcileRotations = async (
+    now: number,
+    options?: { readonly tickDurationMs?: number },
+  ): Promise<void> => {
     const preempted = reconcileActiveRotationsWithSafetyGate(
       deps.rotationEngine,
       rotationSafetyGateFor,
@@ -5893,7 +6034,193 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           deps.listRunGatesStrict,
       );
 
-      for (const binding of deps.rotationEngine.listCoordinatorBindings()) {
+      const allBindings = deps.rotationEngine.listCoordinatorBindings();
+      const buildAttributionOptions = (
+        binding: CoordinatorGenerationBinding,
+        workers: readonly OrchestrationWorkerSnapshot[],
+        sessions: readonly {
+          orcaSessionId: string;
+          state: string | null;
+          worktreeId?: string | null;
+          paneKey?: string | null;
+        }[],
+      ): ResolveCoordinatorObservationOptions => {
+        const knownWorkerSessionIds = new Set<string>();
+        for (const w of workers) {
+          if (w.sessionId && w.sessionId.trim()) {
+            knownWorkerSessionIds.add(w.sessionId.trim());
+          }
+        }
+        const ownSid = binding.coordinatorSessionId?.trim() || null;
+        const otherCoordinatorSessionIds = new Set<string>();
+        for (const b of allBindings) {
+          const sid = b.coordinatorSessionId?.trim();
+          if (sid && sid !== ownSid) {
+            otherCoordinatorSessionIds.add(sid);
+          }
+        }
+        const matchedSession = ownSid
+          ? sessions.find((s) => s.orcaSessionId === ownSid)
+          : undefined;
+        const expectedScratchKey = extractScratchKeyFromPaneKey(matchedSession?.paneKey);
+        return {
+          expectedScratchKey,
+          knownWorkerSessionIds,
+          otherCoordinatorSessionIds,
+        };
+      };
+
+      const recordPilotTelemetrySafe = (params: {
+        binding: CoordinatorGenerationBinding;
+        resolution: CoordinatorObservationResolution;
+        taskCounts: {
+          readonly totalTasks: number | null;
+          readonly completedCount: number | null;
+          readonly failedCount: number | null;
+          readonly inProgressCount: number | null;
+          readonly pendingCount: number | null;
+          readonly activeWorkersCount: number | null;
+        };
+        advisory: RotationAdvisoryView | null;
+      }): void => {
+        try {
+          const { binding, resolution, taskCounts, advisory } = params;
+          const canonicalRoot =
+            resolveCanonicalProjectKey(
+              { worktreeId: binding.worktreeId, projectId: binding.projectId },
+              deps.getAllowedWorkspaceRoots(),
+            ) || binding.projectId;
+          const obs = resolution.observation;
+          const targetWs =
+            normalizeObservationPath(binding.worktreeId) ||
+            (binding.projectId && isAbsolute(binding.projectId.trim())
+              ? normalizeObservationPath(binding.projectId)
+              : '');
+          const selectedSessionId = obs?.correlation.sessionId ?? null;
+          const otherSessions = latestObservations
+            .filter((o) => {
+              if (obs && o === obs) return false;
+              if (selectedSessionId && o.correlation.sessionId === selectedSessionId) return false;
+              if (!targetWs) return false;
+              const obsWs =
+                normalizeObservationPath(o.correlation.worktreeId) ||
+                (o.correlation.projectId && isAbsolute(o.correlation.projectId.trim())
+                  ? normalizeObservationPath(o.correlation.projectId)
+                  : '');
+              return obsWs === targetWs;
+            })
+            .map((o) => ({
+              sessionId: o.correlation.sessionId,
+              worktreeId: o.correlation.worktreeId,
+              model: o.correlation.model,
+              currentContextTokens: o.currentContextTokens,
+            }));
+          const providerUsage: PilotTelemetryProviderUsage[] = (
+            deps.getUsageWithFreshness?.() ?? []
+          ).map(({ snapshot, freshness }) => ({
+            provider: snapshot.provider,
+            freshness: freshness.state,
+            windows: snapshot.windows.map((w) => ({
+              windowId: w.quotaKey,
+              usedPercent: w.usedPercent,
+              resetsAt: w.resetsAt,
+            })),
+          }));
+          pilotRecorder.record({
+            timestamp: now,
+            projectId: canonicalRoot,
+            attribution: resolution.attribution,
+            sessionId: obs?.correlation.sessionId ?? null,
+            harness: obs ? inferHarnessFromObservation(obs) ?? binding.harness : binding.harness,
+            provider: obs?.correlation.provider ?? binding.provider,
+            model: obs?.correlation.model ?? binding.model,
+            effort: obs?.correlation.effort ?? binding.effort ?? null,
+            occupancy: {
+              currentContextTokens: obs?.currentContextTokens ?? null,
+              modelContextWindow: obs?.modelContextWindow ?? null,
+              occupancyRatio: obs?.occupancyRatio ?? null,
+            },
+            cumulative: {
+              input: obs?.cumulativeSessionTokens.input ?? null,
+              output: obs?.cumulativeSessionTokens.output ?? null,
+              cacheRead: obs?.cumulativeSessionTokens.cacheRead ?? null,
+              cacheWrite: obs?.cumulativeSessionTokens.cacheWrite ?? null,
+              total: obs?.cumulativeSessionTokens.total ?? null,
+              compactionCount: obs?.compactionCount ?? null,
+              mdReadCalls: obs?.docReads?.mdReadCalls ?? null,
+              mdReadChars: obs?.docReads?.mdReadChars ?? null,
+              mdReadApproxTokens: obs?.docReads?.mdReadApproxTokens ?? null,
+            },
+            providerUsage,
+            tasks: {
+              runId: binding.runId,
+              ...taskCounts,
+            },
+            advisory: advisory
+              ? {
+                  action: advisory.action,
+                  reason: advisory.reason,
+                  autoRotationDisabled: advisory.autoRotationDisabled,
+                }
+              : null,
+            overhead: {
+              tickDurationMs: options?.tickDurationMs ?? null,
+              handoffSyncDurationMs: lastHandoffSyncDurationByRoot.get(canonicalRoot) ?? null,
+              zeroChangeSkips,
+              aiCallsMade: docOrgAiCallsByRoot.get(canonicalRoot) ?? 0,
+              monitoringAiCalls: 0,
+            },
+            otherWorkspaceSessions: {
+              count: otherSessions.length,
+              sessions: otherSessions,
+            },
+          });
+        } catch {
+          // Telemetry persistence is strictly fail-soft and must never interrupt guard ticks.
+        }
+      };
+
+      const computeTaskStats = (
+        runId: string,
+        workers: readonly OrchestrationWorkerSnapshot[],
+        tasks: readonly OrchestrationTaskRecord[],
+        hasData: boolean,
+      ) => {
+        if (!hasData) {
+          return {
+            totalTasks: null,
+            completedCount: null,
+            failedCount: null,
+            inProgressCount: null,
+            pendingCount: null,
+            activeWorkersCount: null,
+          };
+        }
+        let completedCount = 0;
+        let failedCount = 0;
+        let inProgressCount = 0;
+        let pendingCount = 0;
+        for (const t of tasks) {
+          const st = t.status.trim().toLowerCase();
+          if (st === 'completed' || st === 'done' || st === 'succeeded') completedCount += 1;
+          else if (st === 'failed' || st === 'error' || st === 'cancelled' || st === 'canceled') failedCount += 1;
+          else if (st === 'in_progress' || st === 'running' || st === 'active' || st === 'working') inProgressCount += 1;
+          else if (st === 'pending' || st === 'todo' || st === 'ready' || st === 'open' || st === 'queued') pendingCount += 1;
+        }
+        const activeWorkersCount = workers.filter(
+          (w) => w.runId === runId && isActiveWorkerSnapshot(w),
+        ).length;
+        return {
+          totalTasks: tasks.length,
+          completedCount,
+          failedCount,
+          inProgressCount,
+          pendingCount,
+          activeWorkersCount,
+        };
+      };
+
+      for (const binding of allBindings) {
         if (binding.status !== 'active') continue;
         if (deps.rotationEngine.isRunRetired(binding.runId)) continue;
         const hasOpenRotation = activeRotations.some(
@@ -5915,13 +6242,16 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
 
         // Read-only advisory evaluation when auto-rotation is disabled (pending upstream hard fence)
         if (override.allowAutoRotation !== true) {
-          const obs = findCoordinatorObservation(binding, latestObservations);
-          if (!obs) continue;
-
-          let atTaskBoundary = false;
-          let taskRelatedness: TaskRelatedness = 'unknown';
-          let remainingWorkEstimate: RemainingWorkEstimate = 'unknown';
-          let totalTaskCount = 0;
+          let workersItems: readonly OrchestrationWorkerSnapshot[] = [];
+          let sessionsItems: readonly {
+            orcaSessionId: string;
+            state: string | null;
+            worktreeId?: string | null;
+            paneKey?: string | null;
+          }[] = [];
+          let tasksItems: readonly OrchestrationTaskRecord[] = [];
+          let gatesItems: readonly OrchestrationGateRecord[] = [];
+          let allStrictOk = false;
 
           if (hasStrictLists) {
             const [wRes, sRes, tRes, gRes] = await Promise.all([
@@ -5930,58 +6260,86 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
               deps.listRunTasksStrict!(binding.runId),
               deps.listRunGatesStrict!(binding.runId),
             ]);
-            if (wRes.ok && sRes.ok && tRes.ok && gRes.ok) {
-              totalTaskCount = tRes.items.length;
-              const activeRunWorkers = wRes.items.filter(
-                (w) => w.runId === binding.runId && isActiveWorkerSnapshot(w),
-              );
-              const openRunGates = gRes.items.filter(isOpenGateRecord);
-              const matchedSession = binding.coordinatorSessionId
-                ? sRes.items.find((s) => s.orcaSessionId === binding.coordinatorSessionId)
-                : undefined;
-              const sessionState = (matchedSession?.state ?? '').trim().toLowerCase();
-              const repeatedCompactions = (obs.compactionCount ?? 0) >= 2;
-              const sessionAtCleanBoundary =
-                sessionState === 'done' ||
-                sessionState === 'idle' ||
-                (repeatedCompactions && sessionState !== 'unknown' && sessionState !== '');
+            if (wRes.ok) workersItems = wRes.items;
+            if (sRes.ok) sessionsItems = sRes.items;
+            if (tRes.ok) tasksItems = tRes.items;
+            if (gRes.ok) gatesItems = gRes.items;
+            allStrictOk = wRes.ok && sRes.ok && tRes.ok && gRes.ok;
+          }
 
-              const completedTasks = tRes.items.filter((t) => {
-                const st = t.status.trim().toLowerCase();
-                return st === 'completed' || st === 'done' || st === 'succeeded';
-              });
-              const inProgressTasks = tRes.items.filter((t) => {
-                const st = t.status.trim().toLowerCase();
-                return st === 'in_progress' || st === 'running' || st === 'active' || st === 'working';
-              });
-              const remainingTasks = tRes.items.filter((t) => {
-                const st = t.status.trim().toLowerCase();
-                return st === 'pending' || st === 'todo' || st === 'ready' || st === 'open' || st === 'queued';
-              });
+          const resolution = resolveCoordinatorObservation(
+            binding,
+            latestObservations,
+            buildAttributionOptions(binding, workersItems, sessionsItems),
+          );
+          const taskCounts = computeTaskStats(binding.runId, workersItems, tasksItems, allStrictOk);
+          const obs = resolution.observation;
+          if (!obs) {
+            recordPilotTelemetrySafe({
+              binding,
+              resolution,
+              taskCounts,
+              advisory: advisoryRecommendations.get(bindingKey) ?? null,
+            });
+            continue;
+          }
 
-              atTaskBoundary =
-                activeRunWorkers.length === 0 &&
-                openRunGates.length === 0 &&
-                inProgressTasks.length === 0 &&
-                sessionAtCleanBoundary;
+          let atTaskBoundary = false;
+          let taskRelatedness: TaskRelatedness = 'unknown';
+          let remainingWorkEstimate: RemainingWorkEstimate = 'unknown';
+          let totalTaskCount = 0;
 
-              if (inProgressTasks.length > 0) {
-                taskRelatedness = 'same_task';
-              } else if (completedTasks.length > 0) {
-                taskRelatedness = 'independent_task';
-              } else if (remainingTasks.length > 0) {
-                taskRelatedness = 'same_task';
-              }
+          if (allStrictOk) {
+            totalTaskCount = tasksItems.length;
+            const activeRunWorkers = workersItems.filter(
+              (w) => w.runId === binding.runId && isActiveWorkerSnapshot(w),
+            );
+            const openRunGates = gatesItems.filter(isOpenGateRecord);
+            const matchedSession = binding.coordinatorSessionId
+              ? sessionsItems.find((s) => s.orcaSessionId === binding.coordinatorSessionId)
+              : undefined;
+            const sessionState = (matchedSession?.state ?? '').trim().toLowerCase();
+            const repeatedCompactions = (obs.compactionCount ?? 0) >= 2;
+            const sessionAtCleanBoundary =
+              sessionState === 'done' ||
+              sessionState === 'idle' ||
+              (repeatedCompactions && sessionState !== 'unknown' && sessionState !== '');
 
-              remainingWorkEstimate =
-                remainingTasks.length >= 3
-                  ? 'high'
-                  : remainingTasks.length >= 1
-                    ? 'medium'
-                    : tRes.items.length > 0
-                      ? 'low'
-                      : 'unknown';
+            const completedTasks = tasksItems.filter((t) => {
+              const st = t.status.trim().toLowerCase();
+              return st === 'completed' || st === 'done' || st === 'succeeded';
+            });
+            const inProgressTasks = tasksItems.filter((t) => {
+              const st = t.status.trim().toLowerCase();
+              return st === 'in_progress' || st === 'running' || st === 'active' || st === 'working';
+            });
+            const remainingTasks = tasksItems.filter((t) => {
+              const st = t.status.trim().toLowerCase();
+              return st === 'pending' || st === 'todo' || st === 'ready' || st === 'open' || st === 'queued';
+            });
+
+            atTaskBoundary =
+              activeRunWorkers.length === 0 &&
+              openRunGates.length === 0 &&
+              inProgressTasks.length === 0 &&
+              sessionAtCleanBoundary;
+
+            if (inProgressTasks.length > 0) {
+              taskRelatedness = 'same_task';
+            } else if (completedTasks.length > 0) {
+              taskRelatedness = 'independent_task';
+            } else if (remainingTasks.length > 0) {
+              taskRelatedness = 'same_task';
             }
+
+            remainingWorkEstimate =
+              remainingTasks.length >= 3
+                ? 'high'
+                : remainingTasks.length >= 1
+                  ? 'medium'
+                  : tasksItems.length > 0
+                    ? 'low'
+                    : 'unknown';
           }
 
           const assessment = evaluateRotationEconomics(
@@ -5995,7 +6353,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
             }),
           );
 
-          advisoryRecommendations.set(bindingKey, {
+          const advisoryView: RotationAdvisoryView = {
             projectId: binding.projectId,
             runId: binding.runId,
             sessionId: obs.correlation.sessionId ?? binding.coordinatorSessionId,
@@ -6007,7 +6365,8 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
             compactionCount: obs.compactionCount,
             cacheHitRatio: obs.cache.cacheHitRatio,
             autoRotationDisabled: true,
-          });
+          };
+          advisoryRecommendations.set(bindingKey, advisoryView);
 
           const prevAction = lastAdvisoryActionByKey.get(bindingKey);
           if (prevAction !== assessment.recommendedAction) {
@@ -6020,6 +6379,13 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
               dryRun: deps.getState().config.dryRun,
             });
           }
+
+          recordPilotTelemetrySafe({
+            binding,
+            resolution,
+            taskCounts,
+            advisory: advisoryView,
+          });
           continue;
         }
 
@@ -6052,9 +6418,6 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         const hasSwitchPolicy = effectiveSwitchRules.some((r) => r.enabled) || switchOrigin !== null;
         if (!gate.allowed && !hasSwitchPolicy) continue;
 
-        const obs = findCoordinatorObservation(binding, latestObservations);
-        if (!obs && !hasSwitchPolicy) continue;
-
         const [wRes, sRes, tRes, gRes] = await Promise.all([
           deps.listWorkersStrict!(),
           deps.listSessionsStrict!(),
@@ -6062,6 +6425,20 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           deps.listRunGatesStrict!(binding.runId),
         ]);
         if (!wRes.ok || !sRes.ok || !tRes.ok || !gRes.ok) continue;
+
+        const resolution = resolveCoordinatorObservation(
+          binding,
+          latestObservations,
+          buildAttributionOptions(binding, wRes.items, sRes.items),
+        );
+        const obs = resolution.observation;
+        recordPilotTelemetrySafe({
+          binding,
+          resolution,
+          taskCounts: computeTaskStats(binding.runId, wRes.items, tRes.items, true),
+          advisory: null,
+        });
+        if (!obs && !hasSwitchPolicy) continue;
 
         const activeRunWorkers = wRes.items.filter(
           (w) => w.runId === binding.runId && isActiveWorkerSnapshot(w),
@@ -6405,6 +6782,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       estimatedTokenSavings: plan.estimatedTokenSavings,
       conflictsCount: plan.conflictsOrAmbiguous.length,
     });
+    docOrgAiCallsByRoot.set(check.realPath, plan.aiCallsMade);
 
     const handoffAction = plan.actions.find((a) => a.kind === 'generate_handoff');
     const prev = state.projectMigrations?.[check.realPath];
@@ -7897,6 +8275,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
           orcaSessionId: s.orcaSessionId,
           state: s.state,
           worktreeId: s.worktreeId,
+          paneKey: s.paneKey ?? null,
         })),
       };
     },
@@ -9229,7 +9608,9 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       // 4e. Drive autonomous rotation evaluation & lifecycle (Option B cooperative retirement / successor launch, safety
       // holds and resumes). Overlapping ticks are serialized per rotation inside the runtime.
       try {
-        await contextGuardRuntime.reconcileRotations(nowWall);
+        await contextGuardRuntime.reconcileRotations(nowWall, {
+          tickDurationMs: Math.round((performance.now() - nowMono) * 100) / 100,
+        });
       } catch (err) {
         lastError = redactSensitiveText(err instanceof Error ? err.message : 'rotation_reconcile_failed');
       }

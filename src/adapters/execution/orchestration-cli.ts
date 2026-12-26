@@ -53,6 +53,23 @@ export interface AgentSessionMetadata {
   readonly state: string | null;
   readonly lastAssistantMessage: string | null;
   readonly updatedAt: number | null;
+  readonly paneKey?: string | null;
+}
+
+const PANE_KEY_SCRATCH_RE =
+  /^structured-agent-session-[^:]+:([0-9a-f]{8}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{4}-?[0-9a-f]{12})$/i;
+
+/**
+ * Extracts the lowercase 32-hex scratch directory key from an Orca `paneKey`
+ * formatted as `structured-agent-session-<sid>:<uuid>`.
+ */
+export function extractScratchKeyFromPaneKey(paneKey: string | null | undefined): string | null {
+  if (typeof paneKey !== 'string') return null;
+  const trimmed = paneKey.trim();
+  const match = PANE_KEY_SCRATCH_RE.exec(trimmed);
+  const rawUuid = match?.[1];
+  if (!rawUuid) return null;
+  return rawUuid.replace(/-/g, '').toLowerCase();
 }
 
 export type LaunchFieldSource = 'runtime' | 'receipt_admitted' | 'configured' | 'none';
@@ -491,6 +508,7 @@ export function parseAgentSessionMetadata(payload: unknown): ReadonlyMap<string,
         typeof item['updatedAt'] === 'number' && Number.isFinite(item['updatedAt'])
           ? item['updatedAt']
           : null,
+      paneKey: asStringOrNull(item['paneKey']),
     });
   }
   return map;

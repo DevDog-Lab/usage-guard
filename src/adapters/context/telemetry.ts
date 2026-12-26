@@ -440,6 +440,42 @@ export interface ClaudeParseOptions {
   readonly observedAt?: number;
 }
 
+const MAX_PENDING_MD_READ_IDS = 256;
+const CHAT_SCRATCH_KEY_RE = /chat-scratch\/([0-9a-f]{32})(?:\/|$)/i;
+
+function extractScratchKeyFromCwd(cwd: string | null): string | null {
+  if (!cwd) return null;
+  const match = CHAT_SCRATCH_KEY_RE.exec(cwd);
+  return match?.[1] ? match[1].toLowerCase() : null;
+}
+
+function isMarkdownReadInput(input: unknown): boolean {
+  if (!isRecord(input)) return false;
+  const rawPath =
+    typeof input['file_path'] === 'string'
+      ? input['file_path']
+      : typeof input['path'] === 'string'
+        ? input['path']
+        : '';
+  return rawPath.trim().toLowerCase().endsWith('.md');
+}
+
+function measureToolResultContentLength(content: unknown): number {
+  if (typeof content === 'string') return content.length;
+  if (Array.isArray(content)) {
+    let total = 0;
+    for (const block of content) {
+      if (typeof block === 'string') {
+        total += block.length;
+      } else if (isRecord(block) && block['type'] === 'text' && typeof block['text'] === 'string') {
+        total += block['text'].length;
+      }
+    }
+    return total;
+  }
+  return 0;
+}
+
 export interface ClaudeSessionAccumulator {
   readonly sessionId: string | null;
   readonly model: string | null;
@@ -461,6 +497,11 @@ export interface ClaudeSessionAccumulator {
   readonly processedByteOffset?: number;
   readonly hasUsageObservation: boolean;
   readonly seenEventKeys: readonly string[];
+  readonly observedScratchKey?: string | null;
+  readonly mdReadCalls?: number;
+  readonly mdReadChars?: number;
+  readonly mdReadApproxTokens?: number;
+  readonly pendingMdReadIds?: readonly string[];
 }
 
 export function createClaudeSessionAccumulator(observedAt = 0): ClaudeSessionAccumulator {
@@ -492,6 +533,11 @@ export function createClaudeSessionAccumulator(observedAt = 0): ClaudeSessionAcc
     processedByteOffset: 0,
     hasUsageObservation: false,
     seenEventKeys: [],
+    observedScratchKey: null,
+    mdReadCalls: 0,
+    mdReadChars: 0,
+    mdReadApproxTokens: 0,
+    pendingMdReadIds: [],
   };
 }
 
@@ -554,6 +600,12 @@ function buildClaudeObservation(
       model: acc.model,
       effort: acc.effort,
     }),
+    docReads: {
+      mdReadCalls: acc.mdReadCalls ?? 0,
+      mdReadChars: acc.mdReadChars ?? 0,
+      mdReadApproxTokens: acc.mdReadApproxTokens ?? 0,
+    },
+    observedScratchKey: acc.observedScratchKey ?? null,
   };
 }
 
@@ -594,6 +646,12 @@ export function parseClaudeJsonlLines(
   const invalidationSet = new Set<string>(base.invalidationReasons);
   const seenKeys = [...base.seenEventKeys];
   const seenSet = new Set<string>(seenKeys);
+  let observedScratchKey = base.observedScratchKey ?? null;
+  let mdReadCalls = base.mdReadCalls ?? 0;
+  let mdReadChars = base.mdReadChars ?? 0;
+  let mdReadApproxTokens = base.mdReadApproxTokens ?? 0;
+  const pendingMdReadIds = [...(base.pendingMdReadIds ?? [])];
+  const pendingMdReadSet = new Set<string>(pendingMdReadIds);
 
   for (const rawLine of lines) {
     const trimmed = rawLine.trim();
@@ -643,6 +701,12 @@ export function parseClaudeJsonlLines(
         hasUsageObservation = false;
         seenKeys.length = 0;
         seenSet.clear();
+        observedScratchKey = null;
+        mdReadCalls = 0;
+        mdReadChars = 0;
+        mdReadApproxTokens = 0;
+        pendingMdReadIds.length = 0;
+        pendingMdReadSet.clear();
         invalidationSet.add('session_id_rollover');
       } else {
         sessionId = entrySessionId;
@@ -655,6 +719,10 @@ export function parseClaudeJsonlLines(
         invalidationSet.add('cwd_changed');
       }
       cwd = entryCwd;
+      const scratchKey = extractScratchKeyFromCwd(entryCwd);
+      if (scratchKey !== null) {
+        observedScratchKey = scratchKey;
+      }
     }
 
     const entryEffort = toNonEmptyStringOrNull(entry['effort']);
@@ -740,6 +808,25 @@ export function parseClaudeJsonlLines(
       continue;
     }
 
+    if (entryType === 'user' && isRecord(entry['message'])) {
+      const content = entry['message']['content'];
+      if (Array.isArray(content) && pendingMdReadSet.size > 0) {
+        for (const block of content) {
+          if (!isRecord(block) || block['type'] !== 'tool_result') continue;
+          const toolUseId = toNonEmptyStringOrNull(block['tool_use_id']);
+          if (!toolUseId || !pendingMdReadSet.has(toolUseId)) continue;
+          pendingMdReadSet.delete(toolUseId);
+          const idx = pendingMdReadIds.indexOf(toolUseId);
+          if (idx >= 0) pendingMdReadIds.splice(idx, 1);
+          const len = measureToolResultContentLength(block['content']);
+          mdReadCalls += 1;
+          mdReadChars += len;
+          mdReadApproxTokens += Math.ceil(len / 4);
+        }
+      }
+      continue;
+    }
+
     if (entryType === 'assistant' && isRecord(entry['message'])) {
       const message = entry['message'];
       const msgModel = toNonEmptyStringOrNull(message['model']);
@@ -748,6 +835,25 @@ export function parseClaudeJsonlLines(
           invalidationSet.add('model_changed');
         }
         model = msgModel;
+      }
+
+      // Inspect tool_use blocks before usage dedup/guard because streaming Claude JSONL lines
+      // may carry tool_use with or without usage on separate lines sharing message.id.
+      if (Array.isArray(message['content'])) {
+        for (const block of message['content']) {
+          if (!isRecord(block) || block['type'] !== 'tool_use') continue;
+          const toolName = toNonEmptyStringOrNull(block['name']);
+          if (!toolName || toolName.toLowerCase() !== 'read') continue;
+          const toolUseId = toNonEmptyStringOrNull(block['id']);
+          if (!toolUseId || pendingMdReadSet.has(toolUseId)) continue;
+          if (!isMarkdownReadInput(block['input'])) continue;
+          if (pendingMdReadIds.length >= MAX_PENDING_MD_READ_IDS) {
+            const evicted = pendingMdReadIds.shift();
+            if (evicted !== undefined) pendingMdReadSet.delete(evicted);
+          }
+          pendingMdReadIds.push(toolUseId);
+          pendingMdReadSet.add(toolUseId);
+        }
       }
 
       const usage = isRecord(message['usage']) ? message['usage'] : null;
@@ -872,6 +978,11 @@ export function parseClaudeJsonlLines(
     processedByteOffset,
     hasUsageObservation,
     seenEventKeys: seenKeys,
+    observedScratchKey,
+    mdReadCalls,
+    mdReadChars,
+    mdReadApproxTokens,
+    pendingMdReadIds,
   };
 
   return {

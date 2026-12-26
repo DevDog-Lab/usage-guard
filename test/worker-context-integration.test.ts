@@ -50,6 +50,7 @@ import {
   PANEL_DASHBOARD_MAX_AUDIT_ENTRIES,
   PANEL_DASHBOARD_SOFT_MAX_BYTES,
   resolveCanonicalProjectKey,
+  resolveCoordinatorObservation,
   resolveEffortSupportForModel,
   resolveObservedLaunchIdentity,
   resolveProjectOverride,
@@ -7652,5 +7653,397 @@ describe('unified coordinator auto-switching runtime integration', () => {
     };
     const compacted = compactDashboardForPanel(bigSnapshot);
     assert.ok((compacted.contextGuard?.advisoryRecommendations?.length ?? 0) <= 20);
+  });
+
+  it('M1: resolveCoordinatorObservation disambiguates via scratch_key, excludes workers/synthetic/other coordinators, and fails closed on ambiguity', () => {
+    const projectDir = '/Volumes/Dev/ai-video-studio';
+    const worktreeId = `wt::${projectDir}`;
+    const binding: CoordinatorGenerationBinding = {
+      projectId: 'ai-video-studio',
+      worktreeId,
+      runId: 'run_m1',
+      coordinatorSessionId: 'orca_coord_1',
+      coordinatorHandle: null,
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model: 'glm-5.3',
+      effort: null,
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: 1_800_000_000_000,
+    };
+
+    const makeObs = (overrides: {
+      sessionId: string;
+      role?: 'coordinator' | 'worker' | 'standalone' | 'unknown';
+      model?: string | null;
+      tokens?: number;
+      observedAt?: number;
+      scratchKey?: string | null;
+    }) => ({
+      currentContextTokens: overrides.tokens ?? 50_000,
+      modelContextWindow: 200_000,
+      occupancyRatio: (overrides.tokens ?? 50_000) / 200_000,
+      autoCompactThresholdRatio: null,
+      cumulativeSessionTokens: {
+        input: 1_000,
+        output: 200,
+        reasoning: null,
+        cacheRead: 4_000,
+        cacheWrite: 0,
+        total: 5_200,
+      },
+      compactionCount: 0,
+      lastCompaction: null,
+      cache: {
+        cacheReadTokens: 4_000,
+        cacheWriteTokens: 0,
+        uncachedInputTokens: 1_000,
+        cacheHitRatio: 0.8,
+        invalidationReasons: [],
+        confidence: 'measured' as const,
+      },
+      provenance: {
+        source: 'claude-jsonl',
+        observedAt: overrides.observedAt ?? 1_800_000_000_000,
+        unit: 'tokens',
+        scope: 'session' as const,
+        confidence: 'measured' as const,
+      },
+      correlation: {
+        projectId: projectDir,
+        hostId: null,
+        worktreeId,
+        sessionId: overrides.sessionId,
+        provider: 'zai-glm',
+        accountFingerprint: 'default',
+        model: overrides.model === undefined ? 'glm-5.3' : overrides.model,
+        effort: null,
+        role: overrides.role ?? 'unknown',
+        runId: null,
+        taskId: null,
+        dispatchId: null,
+        generation: null,
+      },
+      observedScratchKey: overrides.scratchKey ?? null,
+    });
+
+    // 1. Exact sessionId wins immediately
+    const exact = resolveCoordinatorObservation(binding, [
+      makeObs({ sessionId: 'orca_coord_1', tokens: 10_000 }),
+      makeObs({ sessionId: 'sibling_1', tokens: 90_000 }),
+    ]);
+    assert.equal(exact.attribution, 'exact_session');
+    assert.equal(exact.observation?.correlation.sessionId, 'orca_coord_1');
+
+    // 2. Multiple indistinguishable workspace sessions -> FAIL CLOSED (ambiguous_multi_session)
+    const ambiguous = resolveCoordinatorObservation(binding, [
+      makeObs({ sessionId: 'prov_a', observedAt: 100 }),
+      makeObs({ sessionId: 'prov_b', observedAt: 200 }),
+    ]);
+    assert.equal(ambiguous.attribution, 'ambiguous_multi_session');
+    assert.equal(ambiguous.observation, null);
+    assert.equal(ambiguous.candidateCount, 2);
+
+    // 3. Scratch key disambiguates multiple eligible workspace sessions
+    const scratchHex = '0123456789abcdef0123456789abcdef';
+    const byScratch = resolveCoordinatorObservation(
+      binding,
+      [
+        makeObs({ sessionId: 'prov_a', scratchKey: scratchHex }),
+        makeObs({ sessionId: 'prov_b', scratchKey: 'ffffffffffffffffffffffffffffffff' }),
+      ],
+      { expectedScratchKey: scratchHex },
+    );
+    assert.equal(byScratch.attribution, 'scratch_key');
+    assert.equal(byScratch.observation?.correlation.sessionId, 'prov_a');
+
+    // 4. Excludes worker role, <synthetic>, knownWorkerSessionIds, otherCoordinatorSessionIds, and mismatched model
+    const filtered = resolveCoordinatorObservation(
+      binding,
+      [
+        makeObs({ sessionId: 'worker_role', role: 'worker' }),
+        makeObs({ sessionId: 'synth', model: '<synthetic>' }),
+        makeObs({ sessionId: 'known_worker' }),
+        makeObs({ sessionId: 'other_coord' }),
+        makeObs({ sessionId: 'wrong_model', model: 'claude-sonnet-4-5' }),
+        makeObs({ sessionId: 'true_coord', model: 'glm-5.3' }),
+      ],
+      {
+        knownWorkerSessionIds: new Set(['known_worker']),
+        otherCoordinatorSessionIds: new Set(['other_coord']),
+      },
+    );
+    assert.equal(filtered.attribution, 'unique_workspace');
+    assert.equal(filtered.observation?.correlation.sessionId, 'true_coord');
+
+    // 5. All filtered out -> unobserved
+    const none = resolveCoordinatorObservation(
+      binding,
+      [makeObs({ sessionId: 'known_worker' })],
+      { knownWorkerSessionIds: new Set(['known_worker']) },
+    );
+    assert.equal(none.attribution, 'unobserved');
+    assert.equal(none.observation, null);
+  });
+
+  it('M1: reconcileRotations records pilot telemetry ONLY for opted-in active projects, fails closed on ambiguity, and resolves paneKey scratch_key', async () => {
+    const projectActive = createTempDir('ug-m1-active-');
+    const projectObs = createTempDir('ug-m1-obs-');
+    const agyDir = createTempDir('ug-m1-agy-');
+    const claudeDir = createTempDir('ug-m1-claude-');
+    const codexDir = createTempDir('ug-m1-codex-');
+    const pilotDir = createTempDir('ug-m1-pilot-');
+    const coordScratchHex = 'aabbccddeeff00112233445566778899';
+    const siblingScratchHex = '11223344556677889900aabbccddeeff';
+    const coordPaneKey =
+      'structured-agent-session-orca_c1:AABBCCDD-EEFF-0011-2233-445566778899';
+
+    const encActive = projectActive.replace(/[^a-zA-Z0-9]/g, '-');
+    mkdirSync(join(claudeDir, encActive), { recursive: true });
+    writeFileSync(
+      join(claudeDir, encActive, 'prov_coord.jsonl'),
+      `${JSON.stringify({
+        type: 'assistant',
+        sessionId: 'prov_coord',
+        cwd: `/tmp/chat-scratch/${coordScratchHex}`,
+        timestamp: 1_800_000_000_000,
+        message: {
+          id: 'c_m1',
+          model: 'glm-5.3',
+          usage: { input_tokens: 1000, output_tokens: 200, cache_read_input_tokens: 8000, cache_creation_input_tokens: 0 },
+          content: [{ type: 'tool_use', id: 'tu1', name: 'Read', input: { file_path: 'docs/HANDOFF.md' } }],
+        },
+      })}\n${JSON.stringify({
+        type: 'user',
+        sessionId: 'prov_coord',
+        timestamp: 1_800_000_000_100,
+        message: { content: [{ type: 'tool_result', tool_use_id: 'tu1', content: 'x'.repeat(200) }] },
+      })}\n`,
+      'utf8',
+    );
+    writeFileSync(
+      join(claudeDir, encActive, 'prov_sibling.jsonl'),
+      `${JSON.stringify({
+        type: 'assistant',
+        sessionId: 'prov_sibling',
+        cwd: `/tmp/chat-scratch/${siblingScratchHex}`,
+        timestamp: 1_800_000_000_200,
+        message: {
+          id: 's_m1',
+          model: 'glm-5.3',
+          usage: { input_tokens: 5000, output_tokens: 500, cache_read_input_tokens: 140_000, cache_creation_input_tokens: 0 },
+        },
+      })}\n`,
+      'utf8',
+    );
+
+    const encObs = projectObs.replace(/[^a-zA-Z0-9]/g, '-');
+    mkdirSync(join(claudeDir, encObs), { recursive: true });
+    writeFileSync(
+      join(claudeDir, encObs, 'prov_obs.jsonl'),
+      `${JSON.stringify({
+        type: 'assistant',
+        sessionId: 'prov_obs',
+        timestamp: 1_800_000_000_000,
+        message: {
+          id: 'o_m1',
+          model: 'glm-5.3',
+          usage: { input_tokens: 1000, output_tokens: 100, cache_read_input_tokens: 1000 },
+        },
+      })}\n`,
+      'utf8',
+    );
+
+    const rotationEngine = new GenerationRotationEngine();
+    const audit = new AuditLogger({ nowFn: () => 1_800_000_000_000 });
+    let state: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: { ...createDefaultPersistedState().config, dryRun: false },
+    };
+    let paneKeyToReturn: string | null = null;
+    const nowMs = Date.now();
+
+    const runtime = createContextGuardRuntime({
+      getState: () => state,
+      setState: (next) => {
+        state = next;
+      },
+      persistState: async () => {},
+      getAudit: () => audit,
+      rotationEngine,
+      getAllowedWorkspaceRoots: () => [projectActive, projectObs],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      listWorkersStrict: async () => ({ ok: true, items: [] }),
+      listSessionsStrict: async () => ({
+        ok: true,
+        items: [
+          {
+            orcaSessionId: 'orca_c1',
+            state: 'done',
+            worktreeId: `wt::${projectActive}`,
+            paneKey: paneKeyToReturn,
+          },
+          {
+            orcaSessionId: 'orca_obs',
+            state: 'done',
+            worktreeId: `wt::${projectObs}`,
+          },
+        ],
+      }),
+      listRunTasksStrict: async () => ({
+        ok: true,
+        items: [{ id: 't1', status: 'completed', title: 'Done', dependsOn: [] }],
+      }),
+      listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      antigravitySessionsDir: agyDir,
+      claudeProjectsDir: claudeDir,
+      codexSessionsDir: codexDir,
+      pilotMetricsDir: pilotDir,
+      pilotMetricsMinIntervalMs: 0,
+      buildDashboard: () => ({
+        generatedAt: nowMs,
+        statusKind: 'normal',
+        health: {
+          healthy: true,
+          storageHealthy: true,
+          startedAt: nowMs,
+          lastTickAt: nowMs,
+          lastUsageReadAt: nowMs,
+          lastResetCheckAt: null,
+          lastResetCheckStatus: null,
+          lastResetCheckSummary: null,
+          nextResetCheckAt: null,
+          nextResetCheckProvider: null,
+          scheduledResetChecks: [],
+        },
+        config: state.config,
+        legacyConflict: {
+          active: false,
+          legacyStopActive: false,
+          legacyResumeActive: false,
+          launchAgentLoaded: false,
+          heartbeatAgeMs: null,
+          pendingLegacyHolds: [],
+          reason: 'inactive',
+        },
+        usage: [],
+        latches: [],
+        workers: [],
+        coordinators: [],
+        overrides: [],
+        manualPausedTargets: [],
+        nextTransitionAt: null,
+        supportMatrix: AGENT_CAPABILITY_MATRIX,
+        auditEntries: audit.list(),
+        lastError: null,
+        contextGuard: runtime.buildSummary(),
+      }),
+      nowFn: () => nowMs,
+    });
+
+    rotationEngine.registerCoordinatorBinding({
+      projectId: 'active-proj',
+      worktreeId: `wt::${projectActive}`,
+      runId: 'run_active',
+      coordinatorSessionId: 'orca_c1',
+      coordinatorHandle: null,
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model: 'glm-5.3',
+      effort: null,
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: nowMs,
+    });
+    rotationEngine.registerCoordinatorBinding({
+      projectId: 'obs-proj',
+      worktreeId: `wt::${projectObs}`,
+      runId: 'run_obs',
+      coordinatorSessionId: 'orca_obs',
+      coordinatorHandle: null,
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model: 'glm-5.3',
+      effort: null,
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: nowMs,
+    });
+
+    await runtime.handleSetConfig({
+      projectId: 'active-proj',
+      mode: 'active',
+      allowAutoRotation: false,
+    });
+    await runtime.handleSetConfig({
+      projectId: 'obs-proj',
+      mode: 'observe_only',
+      allowAutoRotation: false,
+    });
+
+    runtime.collectObservations({
+      knownSessionIds: new Set(['orca_c1', 'orca_obs']),
+      knownWorkspacePaths: [projectActive, projectObs],
+      claudeRoutedToZai: true,
+      now: nowMs,
+    });
+
+    // Tick 1: NO paneKey -> ambiguous_multi_session -> fails closed (no bogus advisory from 145k sibling!)
+    await runtime.reconcileRotations(nowMs, { tickDurationMs: 11.2 });
+    assert.equal(runtime.buildSummary().advisoryRecommendations, undefined);
+
+    // Tick 2: WITH paneKey matching coordScratchHex -> resolves via scratch_key to prov_coord (9k tokens, 1 mdRead)
+    paneKeyToReturn = coordPaneKey;
+    await runtime.reconcileRotations(nowMs + 1_000, { tickDurationMs: 9.8 });
+
+    const index = JSON.parse(readFileSync(join(pilotDir, 'index.json'), 'utf8')) as Record<string, string>;
+    const activeKeys = Object.keys(index);
+    // Only opted-in active project recorded; observe_only project MUST NOT have a ledger
+    assert.equal(activeKeys.length, 1);
+    assert.equal(activeKeys[0], realpathSync(projectActive));
+
+    const ndjsonPath = join(pilotDir, index[activeKeys[0]!]!);
+    const samples = readFileSync(ndjsonPath, 'utf8')
+      .trim()
+      .split('\n')
+      .map((l) => JSON.parse(l) as {
+        attribution: string;
+        sessionId: string | null;
+        occupancy: { currentContextTokens: number | null };
+        cumulative: { mdReadCalls: number | null; mdReadChars: number | null };
+        overhead: { tickDurationMs: number | null; monitoringAiCalls: number };
+        otherWorkspaceSessions: { count: number };
+      });
+    assert.equal(samples.length, 2);
+
+    assert.equal(samples[0]!.attribution, 'ambiguous_multi_session');
+    assert.equal(samples[0]!.sessionId, null);
+    assert.equal(samples[0]!.occupancy.currentContextTokens, null);
+    assert.equal(samples[0]!.otherWorkspaceSessions.count, 2);
+    assert.equal(samples[0]!.overhead.tickDurationMs, 11.2);
+    assert.equal(samples[0]!.overhead.monitoringAiCalls, 0);
+
+    assert.equal(samples[1]!.attribution, 'scratch_key');
+    assert.equal(samples[1]!.sessionId, 'prov_coord');
+    assert.equal(samples[1]!.occupancy.currentContextTokens, 9_000);
+    assert.equal(samples[1]!.cumulative.mdReadCalls, 1);
+    assert.equal(samples[1]!.cumulative.mdReadChars, 200);
+    assert.equal(samples[1]!.otherWorkspaceSessions.count, 1);
+    assert.equal(samples[1]!.overhead.tickDurationMs, 9.8);
+    assert.equal(samples[1]!.overhead.monitoringAiCalls, 0);
   });
 });

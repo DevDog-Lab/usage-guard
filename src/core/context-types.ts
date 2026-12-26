@@ -87,6 +87,12 @@ export interface ContextCostMetrics {
   readonly handoffTokens?: number | null;
 }
 
+export interface DocReadTelemetry {
+  readonly mdReadCalls: number;
+  readonly mdReadChars: number;
+  readonly mdReadApproxTokens: number;
+}
+
 /**
  * Point-in-time context window observation separated from UsageSnapshot.
  */
@@ -107,6 +113,10 @@ export interface ContextObservation {
   readonly provenance: ObservationProvenance;
   readonly correlation: SessionCorrelationKey;
   readonly costMetrics?: ContextCostMetrics;
+  /** Optional incremental markdown Read tool telemetry (zero file content retained). */
+  readonly docReads?: DocReadTelemetry;
+  /** Optional lowercase 32-hex chat-scratch key extracted from session cwd. */
+  readonly observedScratchKey?: string | null;
 }
 
 export type TaskRelatedness =
