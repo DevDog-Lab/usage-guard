@@ -6118,6 +6118,14 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
               { worktreeId: binding.worktreeId, projectId: binding.projectId },
               deps.getAllowedWorkspaceRoots(),
             ) || binding.projectId;
+          // Never record ghost telemetry ledgers keyed by bare Orca run IDs (e.g. run_91e2a188f49e)
+          if (
+            !canonicalRoot ||
+            canonicalRoot === binding.runId ||
+            (!isAbsolute(canonicalRoot) && /^run_[a-f0-9]+$/i.test(canonicalRoot.trim()))
+          ) {
+            return;
+          }
           const obs = resolution.observation;
           const targetWs =
             normalizeObservationPath(binding.worktreeId) ||
@@ -8233,6 +8241,8 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         allowedRoots,
       );
       if (!key) return;
+      // Never surface bare Orca run IDs (e.g. run_91e2a188f49e) as projects in the UI
+      if (!isAbsolute(key) && /^run_[a-f0-9]+$/i.test(key.trim())) return;
       const existing = byKey.get(key);
       const displayName =
         input.projectName?.trim() ||
@@ -8253,7 +8263,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         worktreeId: c.worktreeId,
         projectName: c.projectName,
         workspaceName: c.workspaceName,
-        fallbackId: c.runId,
+        fallbackId: null,
       });
     }
     for (const s of latestStandaloneChats) {
@@ -9079,21 +9089,39 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
               nextCoordsByRun.set(runId, view);
 
               // Persist CoordinatorGenerationBinding with canonical workspace root identity (Item 1 & Item 2)
-              const bindingProjectId =
-                resolveCanonicalProjectKey(
-                  { worktreeId: view.worktreeId, projectId: view.projectName ?? runId },
-                  getKnownWorkspaceRoots(),
-                ) || (view.projectName ?? runId);
-              const existingBinding =
-                rotationEngine.getCoordinatorBinding(bindingProjectId, runId) ??
+              const existingBindingForRun =
                 rotationEngine
                   .listCoordinatorBindings()
                   .find(
                     (b) =>
                       b.runId === runId &&
                       b.status !== 'retired' &&
-                      (b.worktreeId === (view.worktreeId ?? '') || !b.worktreeId),
-                  ) ??
+                      b.projectId !== runId &&
+                      (b.worktreeId === (view.worktreeId ?? '') || Boolean(b.worktreeId)),
+                  ) ?? null;
+              const resolvedCandidateKey = resolveCanonicalProjectKey(
+                {
+                  worktreeId: view.worktreeId ?? existingBindingForRun?.worktreeId ?? null,
+                  projectId: view.projectName ?? existingBindingForRun?.projectId ?? null,
+                },
+                getKnownWorkspaceRoots(),
+              );
+              const bindingProjectId =
+                resolvedCandidateKey ||
+                view.projectName ||
+                existingBindingForRun?.projectId ||
+                null;
+              // Skip registering a ghost binding when neither workspace nor project name is known yet
+              if (
+                !bindingProjectId ||
+                bindingProjectId === runId ||
+                (!isAbsolute(bindingProjectId) && /^run_[a-f0-9]+$/i.test(bindingProjectId.trim()))
+              ) {
+                continue;
+              }
+              const existingBinding =
+                rotationEngine.getCoordinatorBinding(bindingProjectId, runId) ??
+                existingBindingForRun ??
                 null;
               const liveObs = view.sessionId
                 ? contextGuardRuntime

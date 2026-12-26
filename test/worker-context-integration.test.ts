@@ -8180,4 +8180,108 @@ describe('unified coordinator auto-switching runtime integration', () => {
     // observe_only MUST NOT write any docs into the project directory
     assert.equal(existsSync(join(projectObs, 'docs')), false);
   });
+
+  it('prunes shadow ghost run_* fallback bindings on hydrate/register and never writes bare run_* telemetry ledgers', async () => {
+    const nowMs = 1_800_000_000_000;
+    const realProjectDir = realpathSync(createTempDir('ug-real-proj-'));
+    const pilotDir = createTempDir('ug-ghost-pilot-');
+
+    // Simulate a persisted ghost fallback binding alongside the real workspace binding for the same runId
+    const engine = new GenerationRotationEngine({
+      coordinatorGenerations: {
+        'run_91e2a188f49e::run_91e2a188f49e': {
+          projectId: 'run_91e2a188f49e',
+          projectName: null,
+          workspaceName: null,
+          worktreeId: '',
+          runId: 'run_91e2a188f49e',
+          coordinatorSessionId: null,
+          coordinatorHandle: null,
+          harness: 'unknown',
+          provider: 'unknown',
+          accountFingerprint: null,
+          model: null,
+          effort: null,
+          surface: 'chat',
+          generation: 1,
+          status: 'active',
+          updatedAt: nowMs - 10_000,
+        },
+        [`${realProjectDir}::run_91e2a188f49e`]: {
+          projectId: realProjectDir,
+          projectName: 'devdog-news-pipeline',
+          workspaceName: 'main',
+          worktreeId: `wt::${realProjectDir}`,
+          runId: 'run_91e2a188f49e',
+          coordinatorSessionId: 'sess_real',
+          coordinatorHandle: null,
+          harness: 'claude',
+          provider: 'zai-glm',
+          accountFingerprint: 'default',
+          model: 'glm-5.4',
+          effort: 'high',
+          surface: 'chat',
+          generation: 1,
+          status: 'active',
+          updatedAt: nowMs,
+        },
+      },
+      activeRotations: {},
+      retiredRunIds: [],
+      retiredSessionIds: [],
+      fencedMismatchedSessionIds: [],
+      switchOrigins: {},
+      switchHistory: [],
+    });
+
+    const bindings = engine.listCoordinatorBindings();
+    assert.equal(bindings.length, 1);
+    assert.equal(bindings[0]!.projectId, realProjectDir);
+
+    // Even if an orphaned bare run_* binding exists alone, pilot telemetry MUST ignore it
+    engine.registerCoordinatorBinding({
+      projectId: 'run_deadbeef1234',
+      worktreeId: '',
+      runId: 'run_deadbeef1234',
+      coordinatorSessionId: null,
+      coordinatorHandle: null,
+      harness: 'unknown',
+      provider: 'unknown',
+      accountFingerprint: null,
+      model: null,
+      effort: null,
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: nowMs,
+    });
+    const mem = createMemoryStorage();
+    const store = new PersistentGuardStore(mem.backend);
+    const audit = new AuditLogger({ nowFn: () => nowMs });
+    let state: PersistedGuardState = createDefaultPersistedState();
+    const runtime = createContextGuardRuntime({
+      getState: () => state,
+      setState: (next) => { state = next; },
+      persistState: async () => { await store.save(state); },
+      getAudit: () => audit,
+      rotationEngine: engine,
+      getAllowedWorkspaceRoots: () => [realProjectDir],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      buildDashboard: () => makeTestDashboard(runtime.buildSummary()),
+      pilotMetricsDir: pilotDir,
+      pilotMetricsMinIntervalMs: 0,
+      nowFn: () => nowMs,
+    });
+    await runtime.reconcileRotations(nowMs);
+    const idx = JSON.parse(readFileSync(join(pilotDir, 'index.json'), 'utf8')) as Record<string, string>;
+    assert.equal(Object.keys(idx).some((k) => k.startsWith('run_')), false);
+    assert.deepEqual(Object.keys(idx), [realProjectDir]);
+  });
 });

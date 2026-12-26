@@ -1212,6 +1212,7 @@ export class GenerationRotationEngine {
         if (typeof value['projectId'] !== 'string' || typeof value['runId'] !== 'string') continue;
         this.bindings.set(key, value as unknown as CoordinatorGenerationBinding);
       }
+      this.pruneShadowFallbackBindings();
     }
 
     const rawRotations = state['activeRotations'];
@@ -1365,9 +1366,27 @@ export class GenerationRotationEngine {
 
   // --- Coordinator Registry ---
 
+  private pruneShadowFallbackBindings(): void {
+    const resolvedRunIds = new Set<string>();
+    for (const b of this.bindings.values()) {
+      if (b.projectId !== b.runId && b.worktreeId.trim().length > 0) {
+        resolvedRunIds.add(b.runId);
+      }
+    }
+    for (const [key, b] of this.bindings.entries()) {
+      const isFallbackRunIdGhost =
+        (b.projectId === b.runId || /^run_[a-f0-9]+$/i.test(b.projectId.trim())) &&
+        b.worktreeId.trim().length === 0;
+      if (isFallbackRunIdGhost && resolvedRunIds.has(b.runId)) {
+        this.bindings.delete(key);
+      }
+    }
+  }
+
   registerCoordinatorBinding(binding: CoordinatorGenerationBinding): CoordinatorGenerationBinding {
     const key = makeCoordinatorBindingKey(binding.projectId, binding.runId);
     this.bindings.set(key, binding);
+    this.pruneShadowFallbackBindings();
     return binding;
   }
 
