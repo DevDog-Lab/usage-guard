@@ -18,6 +18,7 @@ import {
   EmptyState,
   env,
   Field,
+  Grid,
   Heading,
   Input,
   KeyValue,
@@ -31,8 +32,6 @@ import {
   Slider,
   Stack,
   Switch,
-  Tab,
-  Tabs,
   Text,
   type PanelContext,
 } from 'orca';
@@ -325,36 +324,69 @@ const UI_TEXT = {
       standalone_chat: 'Standalone Chat (Read-only)',
       standalone_terminal: 'Standalone Terminal',
     },
-    ctxConfigCard: 'Context Guard Settings',
+    ctxHeroTitle: 'Context Management',
+    ctxHeroDesc: 'Keep long agent sessions lean with automatic metrics, doc cleanup, and handoff sync.',
+    ctxHeroLead:
+      'Manages automatic context telemetry, document cleanup & handoff updates, and coordinator rotation advice.',
+    ctxGuideTitle: 'How Context Works & Recommended Setup',
+    ctxGuideObs:
+      '1. Passive Telemetry (default: Observe Only): Automatically tracks tokens, cache efficiency, doc reads, and conditions across all projects with zero file edits and zero AI calls.',
+    ctxGuideDocs:
+      '2. Doc Cleanup & Auto-Handoff (opt-in per project): Archives bloated logs/duplicates without losing originals and keeps docs/HANDOFF.md updated. Preview with Dry-Run first, apply when ready, and restore anytime.',
+    ctxGuideRot:
+      '3. Coordinator Rotation & Switching: Evaluates rotation timing automatically. Automatic execution stays safely held until Orca Issue #83801.',
+    ctxActiveProjectsKpi: 'Active Projects',
+    ctxConfigCard: 'Global Defaults',
+    ctxConfigDesc: 'Applies to projects without a custom override.',
     ctxModeLabel: 'Default Mode',
-    ctxModeObserveOnly: 'Observe Only',
-    ctxModeDryRun: 'Dry-Run',
-    ctxModeActive: 'Active',
-    ctxModePaused: 'Paused',
-    ctxBudgetLabel: 'Soft Handoff Budget (tokens)',
+    ctxModeDesc: 'Recommended: "Observe Only" collects telemetry safely without editing repository files.',
+    ctxProjModeLabel: 'Project Mode',
+    ctxModeObserveOnly: 'Observe Only (Metrics only, no edits)',
+    ctxModeDryRun: 'Preview Only (Dry-Run)',
+    ctxModeActive: 'Active (Cleanup & auto-handoff)',
+    ctxModePaused: 'Paused (Stop metrics & cleanup)',
+    ctxModeBadgeObserve: 'Observe',
+    ctxModeBadgeDryRun: 'Preview',
+    ctxModeBadgeActive: 'Active',
+    ctxModeBadgePaused: 'Paused',
+    ctxBudgetLabel: 'Handoff Target Size (tokens)',
+    ctxBudgetDesc: 'Target budget for docs/HANDOFF.md. Older completed tasks move to archive automatically (default: 8,000).',
     ctxSaveBudget: 'Save',
-    ctxEfficacyCard: 'Measured Summary',
+    ctxEfficacyCard: 'Overview Metrics',
     ctxMonitoringAiCalls: 'Monitoring AI Calls',
-    ctxZeroChangeSkips: 'Zero-Change Skips',
+    ctxZeroChangeSkips: 'No-Op Skips',
     ctxArchivedTasks: 'Archived Tasks',
-    ctxEstSavings: 'Est. Migration Savings',
-    ctxMigrationCard: 'Project Migration & Opt-In',
-    ctxProjectPathLabel: 'Project Root Path',
-    ctxDryRunBtn: 'Dry-Run',
-    ctxApplyBtn: 'Apply',
-    ctxRollbackBtn: 'Rollback',
-    ctxApprovedMigration: 'Approve Migration',
-    ctxAllowAutoRotation: 'Allow Auto-Rotation',
-    ctxNoMigrations: 'No projects scanned yet.',
-    ctxConflictsLabel: 'Conflicts',
-    ctxTokensUnit: 'tokens',
-    ctxCoordinatorsCard: 'Coordinator Generations',
-    ctxNoCoordinators: 'No coordinator generations tracked yet.',
-    ctxOccupancyLabel: 'Context',
+    ctxEstSavings: 'Est. Doc Reduction',
+    ctxMigrationCard: 'Projects & Doc Cleanup',
+    ctxMigrationDesc: 'Enable per project: ① Preview (Dry-Run) → ② Apply cleanup → restore anytime.',
+    ctxOtherFolderTitle: 'Preview Another Folder Path',
+    ctxProjectPathLabel: 'Project Folder Path',
+    ctxDryRunBtn: 'Preview (Dry-Run)',
+    ctxApplyBtn: 'Apply Cleanup',
+    ctxRollbackBtn: 'Restore',
+    ctxApplyHintNeedDryRun: 'Run "Preview (Dry-Run)" first to inspect changes.',
+    ctxApplyHintNeedApprove: 'Enable "Active" mode and allow cleanup in Advanced Settings below to apply.',
+    ctxApplyHintGlobalDryRun: 'Disable global Dry-Run on the Overview tab to apply changes.',
+    ctxProjAdvancedTitle: 'Advanced Settings (Approval, Auto-Rotation, Cleanup AI)',
+    ctxWorkerWorktreesTitle: 'Temporary Worker Worktrees',
+    ctxApprovedMigration: 'Allow Doc Cleanup & Auto-Handoff',
+    ctxApprovedMigrationHint: 'Allows applying verified cleanup plans and keeping docs/HANDOFF.md synced.',
+    ctxAllowAutoRotation: 'Allow Automatic Coordinator Rotation',
+    ctxAllowAutoRotationHint: 'Currently safely held until Orca Issue #83801.',
+    ctxNoMigrations: 'No projects detected yet.',
+    ctxConflictsLabel: 'Needs Review',
+    ctxTokensUnit: 'tok',
+    ctxCoordinatorsCard: 'Active Coordinators & Live Context',
+    ctxCoordinatorsDesc: 'Real-time context size, cache efficiency, compactions, and rotation advice.',
+    ctxNoCoordinators: 'No active coordinators tracked yet.',
+    ctxOccupancyLabel: 'Context Size',
     ctxCacheLabel: 'Cache',
-    ctxHoldBothWarning: 'Holding both generations (safety gate)',
-    ctxRequestRotation: 'Request Rotation',
-    ctxConfirmOldFence: 'Confirm Old Fence',
+    ctxCompactionsLabel: 'Compactions',
+    ctxAdviceLabel: 'Advice',
+    ctxManualOpsTitle: 'Manual Rotation & Model Switch',
+    ctxHoldBothWarning: 'Safely holding both generations',
+    ctxRequestRotation: 'Rotate Generation',
+    ctxConfirmOldFence: 'Confirm Old Stop',
     ctxCancelRotation: 'Cancel Rotation',
     ctxSupportLabel: 'Context',
     ctxSupportObs: 'Obs',
@@ -363,10 +395,10 @@ const UI_TEXT = {
     ctxSupportFence: 'Fence',
     ctxSupportDocs: 'Docs',
     ctxMigStatus: {
-      unscanned: 'Unscanned',
-      dry_run_ready: 'Dry-Run Ready',
-      migrated: 'Migrated',
-      rolled_back: 'Rolled Back',
+      unscanned: 'Not Scanned',
+      dry_run_ready: 'Preview Ready',
+      migrated: 'Applied',
+      rolled_back: 'Restored',
       blocked: 'Blocked',
     },
     ctxCapState: {
@@ -378,32 +410,41 @@ const UI_TEXT = {
     ctxBindStatus: {
       active: 'Active',
       draining: 'Draining',
-      fenced: 'Fenced',
+      fenced: 'Protected',
       retired: 'Retired',
     },
-    ctxSemanticCard: 'Semantic Document Classification',
-    ctxSemanticEnabled: 'Enable Semantic AI',
-    ctxSemanticModeLabel: 'Semantic AI',
-    ctxSemanticInherit: 'Inherit Global',
-    ctxSemanticOverrideOn: 'Enabled (Override)',
-    ctxSemanticOverrideOff: 'Disabled (Override)',
-    ctxSemanticHarness: 'Harness',
+    ctxSemanticCard: 'Doc Cleanup AI Assistant (Default)',
+    ctxSemanticDescOff: 'OFF (Recommended: rule-based cleanup uses 0 AI calls)',
+    ctxSemanticDescOn: 'ON',
+    ctxSemanticHint: 'Only needed when resolving ambiguous/contradictory legacy docs. Keep OFF for zero AI spend.',
+    ctxSemanticEnabled: 'Use AI Assist for Ambiguous Docs',
+    ctxSemanticModeLabel: 'Cleanup AI Assist',
+    ctxSemanticInherit: 'Follow Global Setting',
+    ctxSemanticOverrideOn: 'Enable for This Project',
+    ctxSemanticOverrideOff: 'Disable for This Project',
+    ctxSemanticHarness: 'Agent Tool',
     ctxSemanticProvider: 'Provider',
     ctxSemanticModel: 'Model',
-    ctxSemanticCustomModel: 'Custom Model ID',
-    ctxSemanticEffort: 'Effort',
-    ctxSemanticEffortFixed: 'Fixed / Not Supported',
-    ctxSemanticMaxCalls: 'Max AI Calls per Run (1-50)',
-    ctxSemanticSave: 'Save Semantic AI',
+    ctxSemanticCustomModel: 'Custom Model ID (optional)',
+    ctxSemanticEffort: 'Effort Level',
+    ctxSemanticEffortFixed: 'Fixed (Not Configurable)',
+    ctxSemanticMaxCalls: 'Max AI Calls per Run (1–50)',
+    ctxSemanticSave: 'Save AI Settings',
     ctxEffortFixedShort: 'fixed',
-    ctxSwitchUpstreamTitle: 'Upstream Pre-Block & Account Constraints (Orca 1.4.322)',
+    ctxSwitchSectionCard: 'Coordinator Auto-Switch (Usage-Linked)',
+    ctxSwitchSectionDesc: 'Automatically switch coordinator provider/model when quota gets tight.',
+    ctxSwitchUpstreamTitle: 'Auto-Rotation & Auto-Switch Safely Held',
     ctxSwitchUpstreamBody:
-      'Isolated telemetry verification is proven for Claude Code, Codex, and Antigravity, but Orca 1.4.322 lacks Native Chat pre-execution tool blocking (bootstrap_preblock_unavailable), per-launch --account / --provider flags, and runtime account verification. Explicit account switching and production automatic switching hold fail-closed with no fallback.',
+      'Metrics, doc cleanup, auto-handoff, and rotation advice are active today. Automatic rotation and switching stay safely held until Orca Issue #83801 adds pre-execution tool blocking and per-launch account selection.',
+    ctxSwitchUpstreamTechTitle: 'Technical Details & Harness Status (Orca 1.4.322 / #83801)',
+    ctxSwitchUpstreamTechBody:
+      'Isolated telemetry verification succeeded for Claude Code, Codex, and Antigravity. Production auto-switching remains fail-closed until Orca adds Native Chat pre-execution tool blocking (bootstrap_preblock_unavailable), per-launch --account / --provider flags, and runtime account verification.',
     ctxSwitchAccountHint:
-      'Orca 1.4.322 lacks per-launch --account / --provider flags and runtime account verification; non-active explicit accounts hold fail-closed without fallback.',
+      'Current Orca does not support per-launch account flags or runtime account checks; switching to non-active accounts holds safely without fallback.',
     ctxSwitchReady: 'Ready',
-    ctxSwitchBlockedUpstream: 'Blocked (Upstream)',
-    ctxSwitchRulesCard: 'Coordinator Auto-Switch Rules',
+    ctxSwitchBlockedUpstream: 'Pending Orca #83801',
+    ctxSwitchRulesCard: 'Auto-Switch Rules',
+    ctxSwitchRulesDesc: 'Pre-configure fallback models and triggers for when upstream support lands.',
     ctxSwitchNoRules: 'No auto-switch rules configured yet.',
     ctxSwitchAddRule: 'Add Rule',
     ctxSwitchEditRule: 'Edit',
@@ -413,56 +454,56 @@ const UI_TEXT = {
     ctxSwitchSaveRule: 'Save Rule',
     ctxSwitchCancel: 'Cancel',
     ctxSwitchRuleName: 'Rule Name',
-    ctxSwitchRuleEnabled: 'Enabled',
+    ctxSwitchRuleEnabled: 'Enable Rule',
     ctxSwitchScope: 'Scope',
-    ctxSwitchScopeGlobal: 'Global',
-    ctxSwitchScopeProject: 'Project',
+    ctxSwitchScopeGlobal: 'All Projects',
+    ctxSwitchScopeProject: 'Specific Project',
     ctxSwitchProject: 'Project',
     ctxSwitchSrcProvider: 'Source Provider',
-    ctxSwitchSrcHarness: 'Source Harness',
+    ctxSwitchSrcHarness: 'Source Tool',
     ctxSwitchSrcModel: 'Source Model',
     ctxSwitchSrcAccount: 'Source Account',
     ctxSwitchAny: 'Any',
     ctxSwitchTrigger: 'Trigger',
     ctxSwitchTrigLabels: {
       usage_threshold: 'Usage %',
-      quota_exhausted: 'Quota Exhausted',
+      quota_exhausted: 'Quota Limit Reached',
       schedule_stop: 'Schedule Stop',
-      quota_reset_return: 'Quota Reset Return',
-      context_pressure: 'Context Pressure',
+      quota_reset_return: 'Auto-Return on Reset',
+      context_pressure: 'Context Growth',
       manual: 'Manual',
     },
     ctxSwitchQuotaWindow: 'Quota Window',
-    ctxSwitchThreshold: 'Threshold (%)',
-    ctxSwitchCandidates: 'Priority Candidates',
+    ctxSwitchThreshold: 'Switch Threshold (%)',
+    ctxSwitchCandidates: 'Fallback Candidates (in priority order)',
     ctxSwitchAddCandidate: 'Add Candidate',
     ctxSwitchMoveUp: 'Up',
     ctxSwitchMoveDown: 'Down',
     ctxSwitchRemove: 'Remove',
-    ctxSwitchAccount: 'Account (optional)',
-    ctxSwitchMinHeadroom: 'Min Headroom (%)',
-    ctxSwitchAllowPayg: 'Allow PAYG (API-billed)',
-    ctxSwitchAutoReturn: 'Auto-Return to Original',
-    ctxSwitchReturnMaxUsed: 'Return Max Used (%)',
+    ctxSwitchAccount: 'Account Label (optional)',
+    ctxSwitchMinHeadroom: 'Min Remaining Headroom (%)',
+    ctxSwitchAllowPayg: 'Allow Pay-As-You-Go (API billing)',
+    ctxSwitchAutoReturn: 'Return to Original After Recovery',
+    ctxSwitchReturnMaxUsed: 'Max Usage to Return (%)',
     ctxSwitchCooldownMin: 'Cooldown (min)',
-    ctxSwitchOriginBadge: 'Switched Away',
-    ctxSwitchManualTitle: 'Manual Switch',
+    ctxSwitchOriginBadge: 'Temporarily Switched',
+    ctxSwitchManualTitle: 'Switch Coordinator Manually',
     ctxSwitchManualBtn: 'Switch Coordinator',
     ctxSwitchHistoryCard: 'Switch & Rotation History',
     ctxSwitchHistoryEmpty: 'No switch or rotation history yet.',
     ctxSwitchOutcomeLabels: {
-      committed: 'Committed',
-      blocked: 'Blocked',
-      rolled_back: 'Rolled Back',
-      held: 'Held',
+      committed: 'Completed',
+      blocked: 'Safely Blocked',
+      rolled_back: 'Restored Original',
+      held: 'Safely Held',
       failed: 'Failed',
     },
     ctxSwitchVerifyLabels: {
-      verified: 'verified',
-      admitted_only: 'admitted_only',
-      configured_only: 'configured_only',
-      inferred_only: 'inferred_only',
-      unverified: 'unverified',
+      verified: 'Verified',
+      admitted_only: 'Admitted Only',
+      configured_only: 'Configured Only',
+      inferred_only: 'Inferred Only',
+      unverified: 'Unverified',
     },
   },
   ja: {
@@ -471,7 +512,7 @@ const UI_TEXT = {
     tabOverview: '概要',
     tabUsage: '利用枠',
     tabSchedules: '時間帯',
-    tabContext: '文脈',
+    tabContext: 'Context',
     tabMatrix: '対応',
     tabAudit: '履歴',
     loading: '読み込み中...',
@@ -612,49 +653,82 @@ const UI_TEXT = {
       standalone_chat: '独立 Chat（読み取り専用）',
       standalone_terminal: '独立 Terminal',
     },
-    ctxConfigCard: 'Context Guard 設定',
-    ctxModeLabel: '既定モード',
-    ctxModeObserveOnly: '観測のみ',
-    ctxModeDryRun: 'Dry-Run',
-    ctxModeActive: '有効',
-    ctxModePaused: '一時停止',
-    ctxBudgetLabel: 'ハンドオフ目安上限（tokens）',
+    ctxHeroTitle: 'Context 管理',
+    ctxHeroDesc: '会話の肥大化を抑え、自動計測・資料整理・引き継ぎ更新をまとめて管理します。',
+    ctxHeroLead:
+      '通常の開発を止めずに「自動計測」「資料整理と引き継ぎ維持」「司令塔の交代判定」を行います。',
+    ctxGuideTitle: 'この画面でできること・おすすめの使い方',
+    ctxGuideObs:
+      '① 全プロジェクト自動計測（既定：観測のみ）：ファイルを一切変更せず、トークン消費・キャッシュ効率・資料読込量を AI 消費 0 で自動記録します。',
+    ctxGuideDocs:
+      '② 資料整理＆引き継ぎ更新（プロジェクト別に有効化）：肥大化したログや重複記述を原本保存のまま整理し、docs/HANDOFF.md を自動で最新に保ちます。まず「事前確認」で内容を確認してから適用でき、いつでも元に戻せます。',
+    ctxGuideRot:
+      '③ 司令塔の世代交代・自動切替：交代タイミングの判定・記録を自動で行います。自動実行は Orca 本体の機能対応（Issue #83801）まで安全保留中です。',
+    ctxActiveProjectsKpi: '整理が有効なプロジェクト',
+    ctxConfigCard: '全体設定',
+    ctxConfigDesc: '個別設定をしていないプロジェクトに適用される既定値です。',
+    ctxModeLabel: '新規プロジェクトの既定モード',
+    ctxModeDesc: 'おすすめは「観測のみ」です。リポジトリを変更せず自動計測だけ行います。',
+    ctxProjModeLabel: '動作モード',
+    ctxModeObserveOnly: '観測のみ（計測のみ・変更なし）',
+    ctxModeDryRun: '事前確認のみ (Dry-run)',
+    ctxModeActive: '有効（資料整理・引き継ぎ更新）',
+    ctxModePaused: '一時停止（計測・整理を停止）',
+    ctxModeBadgeObserve: '観測のみ',
+    ctxModeBadgeDryRun: '事前確認',
+    ctxModeBadgeActive: '有効',
+    ctxModeBadgePaused: '一時停止',
+    ctxBudgetLabel: '引き継ぎ資料の目標サイズ（トークン）',
+    ctxBudgetDesc: 'docs/HANDOFF.md の目安上限です。超えた完了タスクは自動でアーカイブへ移動します（既定: 8,000）。',
     ctxSaveBudget: '保存',
-    ctxEfficacyCard: '実測サマリー',
-    ctxMonitoringAiCalls: '監視AI呼び出し',
-    ctxZeroChangeSkips: '変更なしスキップ',
+    ctxEfficacyCard: '稼働サマリー',
+    ctxMonitoringAiCalls: '監視の AI 消費',
+    ctxZeroChangeSkips: '不要書換えスキップ',
     ctxArchivedTasks: 'アーカイブ済みタスク',
-    ctxEstSavings: '推定移行削減量',
-    ctxMigrationCard: 'プロジェクト移行・オプトイン',
-    ctxProjectPathLabel: 'プロジェクトパス',
-    ctxDryRunBtn: 'Dry-Run',
-    ctxApplyBtn: '適用',
-    ctxRollbackBtn: 'ロールバック',
-    ctxApprovedMigration: '移行を承認',
-    ctxAllowAutoRotation: '自動ローテーションを許可',
-    ctxNoMigrations: 'まだスキャンされたプロジェクトはありません。',
-    ctxConflictsLabel: '競合・注意',
-    ctxTokensUnit: 'tokens',
-    ctxCoordinatorsCard: '司令塔の世代管理',
-    ctxNoCoordinators: '追跡中の司令塔世代はありません。',
-    ctxOccupancyLabel: '占有率',
+    ctxEstSavings: '資料の削減見込み',
+    ctxMigrationCard: 'プロジェクト別の資料整理・計測',
+    ctxMigrationDesc: '使うプロジェクトだけ段階的に有効化できます（①事前確認 → ②整理を適用 → いつでも復元可能）。',
+    ctxOtherFolderTitle: '別のフォルダを指定して事前確認',
+    ctxProjectPathLabel: 'プロジェクトのフォルダパス',
+    ctxDryRunBtn: '事前確認 (Dry-run)',
+    ctxApplyBtn: '整理を適用',
+    ctxRollbackBtn: '元に戻す',
+    ctxApplyHintNeedDryRun: '※ まず「事前確認 (Dry-run)」を実行して整理内容を確認してください。',
+    ctxApplyHintNeedApprove: '※ 適用するには動作モードを「有効」にし、下の詳細設定で「資料整理と自動更新を許可」を ON にしてください。',
+    ctxApplyHintGlobalDryRun: '※ 適用するには「概要」タブの全体 Dry-Run モードを OFF にしてください。',
+    ctxProjAdvancedTitle: '詳細設定（整理の許可・自動交代・整理用 AI）',
+    ctxWorkerWorktreesTitle: '一時 worktree（Worker 用）',
+    ctxApprovedMigration: '資料整理と引き継ぎ自動更新を許可',
+    ctxApprovedMigrationHint: 'ON にすると事前確認済みの整理適用と docs/HANDOFF.md の自動同期が有効になります。',
+    ctxAllowAutoRotation: '司令塔の自動世代交代を許可',
+    ctxAllowAutoRotationHint: '現在は Orca Issue #83801 対応待ちのため自動実行は安全保留されます。',
+    ctxNoMigrations: 'まだ検出されたプロジェクトはありません。',
+    ctxConflictsLabel: '要確認項目',
+    ctxTokensUnit: 'tok',
+    ctxCoordinatorsCard: '稼働中の司令塔（コンテキスト状況）',
+    ctxCoordinatorsDesc: '現在のコンテキスト量・キャッシュ効率・自動圧縮回数・交代判定を表示します。',
+    ctxNoCoordinators: '現在追跡中の司令塔はありません。',
+    ctxOccupancyLabel: 'コンテキスト量',
     ctxCacheLabel: 'キャッシュ',
-    ctxHoldBothWarning: '安全ゲートにより両世代を保留中',
-    ctxRequestRotation: '世代交代を要求',
-    ctxConfirmOldFence: '旧世代停止を確認',
-    ctxCancelRotation: '交代を中止',
-    ctxSupportLabel: 'コンテキスト対応',
-    ctxSupportObs: '観測',
+    ctxCompactionsLabel: '自動圧縮',
+    ctxAdviceLabel: '判定',
+    ctxManualOpsTitle: '手動操作（世代交代・司令塔の切替）',
+    ctxHoldBothWarning: '二重稼働防止のため安全待機中',
+    ctxRequestRotation: '手動で世代交代',
+    ctxConfirmOldFence: '旧司令塔の停止を確認',
+    ctxCancelRotation: '交代をキャンセル',
+    ctxSupportLabel: 'Context 対応',
+    ctxSupportObs: '計測',
     ctxSupportCache: 'キャッシュ',
     ctxSupportLaunch: '起動',
     ctxSupportFence: '停止保護',
-    ctxSupportDocs: '文書',
+    ctxSupportDocs: '資料整理',
     ctxMigStatus: {
-      unscanned: '未スキャン',
-      dry_run_ready: 'Dry-Run済',
-      migrated: '移行済み',
-      rolled_back: '巻戻し済',
-      blocked: 'ブロック中',
+      unscanned: '未確認',
+      dry_run_ready: '事前確認済み',
+      migrated: '整理適用済み',
+      rolled_back: '復元済み',
+      blocked: '保留中',
     },
     ctxCapState: {
       supported: '対応',
@@ -665,34 +739,43 @@ const UI_TEXT = {
     ctxBindStatus: {
       active: '稼働中',
       draining: '終了待ち',
-      fenced: '隔離済み',
+      fenced: '停止保護中',
       retired: '退役済み',
     },
-    ctxSemanticCard: '意味的文書分類（オプトインAI）',
-    ctxSemanticEnabled: '意味分類AIを有効化',
-    ctxSemanticModeLabel: '意味分類AI',
-    ctxSemanticInherit: '全体設定を継承',
-    ctxSemanticOverrideOn: '有効（個別設定）',
-    ctxSemanticOverrideOff: '無効（個別設定）',
-    ctxSemanticHarness: 'ハーネス',
+    ctxSemanticCard: '資料整理用 AI の既定設定',
+    ctxSemanticDescOff: 'OFF（おすすめ：通常の整理はルールのみで AI 消費 0）',
+    ctxSemanticDescOn: 'ON',
+    ctxSemanticHint: '古い設計書の要否や矛盾など、ルールだけでは判断しにくい整理にのみ使います。普段は OFF がおすすめです。',
+    ctxSemanticEnabled: '整理時の AI 補助を使う',
+    ctxSemanticModeLabel: '整理時の AI 補助',
+    ctxSemanticInherit: '全体設定に従う',
+    ctxSemanticOverrideOn: 'このプロジェクトで使う',
+    ctxSemanticOverrideOff: '使わない',
+    ctxSemanticHarness: '実行ツール',
     ctxSemanticProvider: 'プロバイダー',
     ctxSemanticModel: 'モデル',
-    ctxSemanticCustomModel: 'カスタムモデルID',
-    ctxSemanticEffort: '推論強度',
-    ctxSemanticEffortFixed: '固定 / 非対応',
-    ctxSemanticMaxCalls: '最大AI呼出数 / 回 (1-50)',
-    ctxSemanticSave: '意味分類設定を保存',
+    ctxSemanticCustomModel: 'モデル ID を直接入力（任意）',
+    ctxSemanticEffort: '思考レベル (Effort)',
+    ctxSemanticEffortFixed: '固定（変更不可）',
+    ctxSemanticMaxCalls: '1回あたりの最大 AI 呼出数 (1〜50)',
+    ctxSemanticSave: '整理用 AI 設定を保存',
     ctxEffortFixedShort: '固定',
-    ctxSwitchUpstreamTitle: 'Orca 側の事前ブロック・アカウント制約 (Orca 1.4.322)',
+    ctxSwitchSectionCard: '司令塔の自動切替（利用枠連動）',
+    ctxSwitchSectionDesc: '利用枠が逼迫したときに、別のプロバイダ・モデルへ自動で切り替える機能です。',
+    ctxSwitchUpstreamTitle: '自動交代・自動切替は現在「安全保留中」です',
     ctxSwitchUpstreamBody:
-      'Claude Code・Codex・Antigravity のテレメトリ照合は隔離テストで実証済みですが、Orca 1.4.322 には Native Chat の事前ツール実行ブロック (bootstrap_preblock_unavailable)・起動単位の --account / --provider フラグ・ランタイムアカウント照合がありません。明示的なアカウント切替と本番自動切替はフォールバックせず fail-closed で保留されます。',
+      'コンテキスト計測・資料整理・引き継ぎ更新・交代判定は今すぐ利用できます。司令塔の自動交代・自動切替は Orca 本体の機能対応（Issue #83801：実行前のツール遮断・起動時アカウント指定）まで安全のため自動実行を保留しています。',
+    ctxSwitchUpstreamTechTitle: '技術的な制約とツール別対応状況（Orca 1.4.322 / #83801）',
+    ctxSwitchUpstreamTechBody:
+      'Claude Code・Codex・Antigravity のテレメトリ照合は隔離検証済みですが、Orca 1.4.322 では Native Chat の事前ツール遮断（bootstrap_preblock_unavailable）・起動ごとの --account / --provider 指定・実効アカウント照合が未提供のため、誤切替防止で fail-closed 保留しています。',
     ctxSwitchAccountHint:
-      'Orca 1.4.322 は起動単位の --account / --provider フラグとランタイムアカウント照合に非対応です。非アクティブな明示アカウント指定はフォールバックせず fail-closed で保留されます。',
-    ctxSwitchReady: '利用可能',
-    ctxSwitchBlockedUpstream: '上流制約で保留',
-    ctxSwitchRulesCard: '司令塔の自動切替ルール',
+      '現在の Orca では起動ごとのアカウント指定と実効アカウント照合が未対応のため、未選択アカウントへの切替は安全に保留されます。',
+    ctxSwitchReady: '利用可',
+    ctxSwitchBlockedUpstream: '上流対応待ち',
+    ctxSwitchRulesCard: '自動切替ルール',
+    ctxSwitchRulesDesc: '利用枠逼迫時の切替先候補や復帰条件を事前登録できます。',
     ctxSwitchNoRules: '自動切替ルールはまだ登録されていません。',
-    ctxSwitchAddRule: 'ルール追加',
+    ctxSwitchAddRule: 'ルールを追加',
     ctxSwitchEditRule: '編集',
     ctxSwitchToggleOn: '有効',
     ctxSwitchToggleOff: '無効',
@@ -700,59 +783,136 @@ const UI_TEXT = {
     ctxSwitchSaveRule: 'ルールを保存',
     ctxSwitchCancel: 'キャンセル',
     ctxSwitchRuleName: 'ルール名',
-    ctxSwitchRuleEnabled: '有効',
+    ctxSwitchRuleEnabled: 'ルールを有効化',
     ctxSwitchScope: '適用範囲',
-    ctxSwitchScopeGlobal: '全体',
-    ctxSwitchScopeProject: 'プロジェクト',
-    ctxSwitchProject: 'プロジェクト',
+    ctxSwitchScopeGlobal: '全プロジェクト共通',
+    ctxSwitchScopeProject: '特定のプロジェクト',
+    ctxSwitchProject: '対象プロジェクト',
     ctxSwitchSrcProvider: '切替元プロバイダー',
-    ctxSwitchSrcHarness: '切替元ハーネス',
+    ctxSwitchSrcHarness: '切替元ツール',
     ctxSwitchSrcModel: '切替元モデル',
     ctxSwitchSrcAccount: '切替元アカウント',
     ctxSwitchAny: '指定なし',
-    ctxSwitchTrigger: 'トリガー',
+    ctxSwitchTrigger: '切替のきっかけ',
     ctxSwitchTrigLabels: {
-      usage_threshold: '使用率 %',
-      quota_exhausted: 'クォータ枯渇',
-      schedule_stop: '時間帯停止',
-      quota_reset_return: 'リセット復帰',
-      context_pressure: 'コンテキスト圧迫',
-      manual: '手動',
+      usage_threshold: '利用枠のしきい値 (%)',
+      quota_exhausted: '利用枠の上限到達',
+      schedule_stop: '時間帯ルールによる停止',
+      quota_reset_return: 'リセット後の自動復帰',
+      context_pressure: 'コンテキスト肥大化',
+      manual: '手動切替',
     },
-    ctxSwitchQuotaWindow: '対象クォータ枠',
-    ctxSwitchThreshold: 'しきい値 (%)',
-    ctxSwitchCandidates: '優先候補リスト',
-    ctxSwitchAddCandidate: '候補を追加',
+    ctxSwitchQuotaWindow: '監視する利用枠',
+    ctxSwitchThreshold: '切替しきい値 (%)',
+    ctxSwitchCandidates: '切替先の優先候補',
+    ctxSwitchAddCandidate: '切替先を追加',
     ctxSwitchMoveUp: '上へ',
     ctxSwitchMoveDown: '下へ',
     ctxSwitchRemove: '削除',
-    ctxSwitchAccount: 'アカウント（任意）',
-    ctxSwitchMinHeadroom: '必要残量 (%)',
-    ctxSwitchAllowPayg: '従量課金(PAYG)を許可',
-    ctxSwitchAutoReturn: '回復後に元へ自動復帰',
-    ctxSwitchReturnMaxUsed: '復帰上限使用率 (%)',
-    ctxSwitchCooldownMin: 'クールダウン (分)',
-    ctxSwitchOriginBadge: '切替元あり',
-    ctxSwitchManualTitle: '手動切替',
+    ctxSwitchAccount: 'アカウント名（任意）',
+    ctxSwitchMinHeadroom: '切替先の最低空き残量 (%)',
+    ctxSwitchAllowPayg: '従量課金（API 課金）を許可',
+    ctxSwitchAutoReturn: '利用枠の回復後に元の司令塔へ戻す',
+    ctxSwitchReturnMaxUsed: '復帰を許可する最大使用率 (%)',
+    ctxSwitchCooldownMin: '再切替の待機時間 (分)',
+    ctxSwitchOriginBadge: '一時切替中',
+    ctxSwitchManualTitle: '手動で司令塔を切替',
     ctxSwitchManualBtn: '司令塔を切替',
-    ctxSwitchHistoryCard: '切替・交代履歴 / 保留理由',
+    ctxSwitchHistoryCard: '切替・交代の履歴',
     ctxSwitchHistoryEmpty: '切替・交代の履歴はまだありません。',
     ctxSwitchOutcomeLabels: {
       committed: '完了',
-      blocked: 'ブロック',
-      rolled_back: '巻戻し',
-      held: '保留',
+      blocked: '安全ブロック',
+      rolled_back: '元の司令塔へ復元',
+      held: '安全保留',
       failed: '失敗',
     },
     ctxSwitchVerifyLabels: {
-      verified: 'verified',
-      admitted_only: 'admitted_only',
-      configured_only: '設定意図のみ',
-      inferred_only: '推論のみ',
-      unverified: 'unverified',
+      verified: '実測確認済み',
+      admitted_only: '起動受理のみ',
+      configured_only: '設定値のみ',
+      inferred_only: '推測のみ',
+      unverified: '未確認',
     },
   },
 } as const;
+
+function formatCompactTokens(tokens: number | null | undefined): string {
+  if (tokens === null || tokens === undefined || !Number.isFinite(tokens)) return '—';
+  if (tokens >= 1_000_000) return `${(tokens / 1_000_000).toFixed(2)}M`;
+  if (tokens >= 1_000) return `${(tokens / 1_000).toFixed(1)}k`;
+  return String(Math.round(tokens));
+}
+
+function formatCacheConfidence(conf: string, lang: 'en' | 'ja'): string {
+  if (conf === 'measured') return lang === 'ja' ? '実測' : 'Measured';
+  if (conf === 'estimated') return lang === 'ja' ? '推定' : 'Estimated';
+  return lang === 'ja' ? '未取得' : 'Unknown';
+}
+
+function formatAdvisoryAction(
+  action: string,
+  lang: 'en' | 'ja',
+): { readonly label: string; readonly tone: 'success' | 'warning' | 'accent' | 'neutral' } {
+  switch (action) {
+    case 'continue':
+      return { label: lang === 'ja' ? '現在のセッションを継続' : 'Continue Current Session', tone: 'success' };
+    case 'rotate_at_boundary':
+      return {
+        label: lang === 'ja' ? '次の区切りで世代交代を推奨' : 'Rotate at Next Task Boundary',
+        tone: 'accent',
+      };
+    case 'rotate_now':
+      return { label: lang === 'ja' ? '世代交代を推奨' : 'Rotation Recommended', tone: 'warning' };
+    case 'insufficient_data':
+      return { label: lang === 'ja' ? 'データ収集中' : 'Collecting Data', tone: 'neutral' };
+    default:
+      return { label: action, tone: 'neutral' };
+  }
+}
+
+function formatAdvisoryReason(raw: string, lang: 'en' | 'ja'): string {
+  const parts = raw
+    .split(';')
+    .map((s) => s.trim())
+    .filter(Boolean);
+  const mapped: string[] = [];
+  for (const part of parts) {
+    if (part === 'not_at_task_boundary_wait_to_rotate') {
+      mapped.push(lang === 'ja' ? '作業途中のため区切り待ち' : 'Waiting for task boundary');
+    } else if (part === 'at_task_boundary_positive_net_benefit') {
+      mapped.push(lang === 'ja' ? '区切り到達・交代メリットあり' : 'At boundary with net benefit');
+    } else if (part === 'high_cache_hit_same_task_keep_session') {
+      mapped.push(lang === 'ja' ? '同一タスクでキャッシュ効率高' : 'High cache hit on same task');
+    } else if (part === 'cached_tokens_occupy_context_window') {
+      // Implicitly understood — skip clutter unless no other reason exists
+    } else if (part === 'harness_claude_provider_zai_glm_no_anthropic_assumptions') {
+      mapped.push('Z.ai GLM');
+    } else if (part.startsWith('prefix_invalidation_factors:')) {
+      const factors = part.slice('prefix_invalidation_factors:'.length);
+      if (factors.includes('compact_boundary')) {
+        mapped.push(lang === 'ja' ? '自動圧縮履歴あり' : 'Recent compaction');
+      }
+    } else if (part === 'insufficient_cost_telemetry') {
+      mapped.push(lang === 'ja' ? 'コスト算出データ待機中' : 'Awaiting cost telemetry');
+    } else if (part.length <= 48) {
+      mapped.push(part);
+    }
+  }
+  return mapped.length > 0 ? mapped.join(' · ') : raw;
+}
+
+function normalizeWorkspaceKey(raw: string | null | undefined): string {
+  if (!raw) return '';
+  let s = raw.trim();
+  const sep = s.indexOf('::');
+  if (sep >= 0) s = s.slice(sep + 2);
+  return s.replace(/\/+$/, '');
+}
+
+function isWorkerWorktreePath(projKey: string): boolean {
+  return projKey.includes('/worktree/') || projKey.includes('/.worktrees/');
+}
 
 function pickLang(snap: DashboardSnapshot | null): 'en' | 'ja' {
   const override = snap?.config.locale;
@@ -1140,13 +1300,37 @@ export default function UsageGuardPanel() {
       {errBanner ? <Callout tone="danger">{errBanner}</Callout> : null}
       {snap.lastError ? <Callout tone="danger">{snap.lastError}</Callout> : null}
 
-      <Tabs
-        label={L.title}
-        value={tab}
-        onChange={(next) => set(activeTabAtom, next)}
-      >
-        {/* TAB 1: OVERVIEW */}
-        <Tab value="overview" label={L.tabOverview}>
+      <Box background="muted" radius="md" padding="xs">
+        <Grid columns={3} gap="xs">
+          {(
+            [
+              { value: 'overview', label: L.tabOverview, icon: 'gauge' },
+              { value: 'usage', label: L.tabUsage, icon: 'bar-chart-3' },
+              { value: 'schedules', label: L.tabSchedules, icon: 'calendar' },
+              { value: 'context', label: L.tabContext, icon: 'layers' },
+              { value: 'matrix', label: L.tabMatrix, icon: 'check' },
+              { value: 'audit', label: L.tabAudit, icon: 'file-text' },
+            ] as const
+          ).map((item) => {
+            const active = tab === item.value;
+            return (
+              <Button
+                key={item.value}
+                size="xs"
+                icon={item.icon}
+                variant={active ? 'solid' : 'ghost'}
+                tone={active ? 'accent' : 'neutral'}
+                onPress={() => set(activeTabAtom, item.value)}
+              >
+                {item.label}
+              </Button>
+            );
+          })}
+        </Grid>
+      </Box>
+
+      {/* TAB 1: OVERVIEW */}
+      {tab === 'overview' ? (
           <Stack gap="sm">
             {snap.legacyConflict.active ? (
               <Callout tone="warning" title={L.conflictTitle}>
@@ -1705,10 +1889,10 @@ export default function UsageGuardPanel() {
               />
             </Collapsible>
           </Stack>
-        </Tab>
+      ) : null}
 
-        {/* TAB 2: DYNAMIC QUOTA RULES */}
-        <Tab value="usage" label={L.tabUsage}>
+      {/* TAB 2: DYNAMIC QUOTA RULES */}
+      {tab === 'usage' ? (
           <Stack gap="sm">
             <Text size="xs" muted>{L.quotaIntro}</Text>
 
@@ -1849,10 +2033,10 @@ export default function UsageGuardPanel() {
               </Stack>
             </Card>
           </Stack>
-        </Tab>
+      ) : null}
 
-        {/* TAB 3: SCHEDULES */}
-        <Tab value="schedules" label={L.tabSchedules}>
+      {/* TAB 3: SCHEDULES */}
+      {tab === 'schedules' ? (
           <Stack gap="sm">
             <Card title={editingScheduleId ? L.editScheduleCard : L.addScheduleCard}>
               <Stack gap="sm">
@@ -2052,11 +2236,11 @@ export default function UsageGuardPanel() {
               )}
             </Card>
           </Stack>
-        </Tab>
+      ) : null}
 
-        {/* TAB 4: CONTEXT GUARD */}
-        <Tab value="context" label={L.tabContext}>
-          {(() => {
+      {/* TAB 4: CONTEXT */}
+      {tab === 'context' ? (
+        (() => {
             const cg = snap.contextGuard;
             const cgCfg = cg?.config ?? {
               defaultMode: 'observe_only' as const,
@@ -2072,6 +2256,14 @@ export default function UsageGuardPanel() {
               { value: 'active', label: L.ctxModeActive },
               { value: 'paused', label: L.ctxModePaused },
             ];
+            const modeBadgeMeta = (
+              mode: string,
+            ): { readonly label: string; readonly tone: 'success' | 'accent' | 'neutral' | 'warning' } => {
+              if (mode === 'active') return { label: L.ctxModeBadgeActive, tone: 'success' };
+              if (mode === 'dry_run') return { label: L.ctxModeBadgeDryRun, tone: 'accent' };
+              if (mode === 'paused') return { label: L.ctxModeBadgePaused, tone: 'warning' };
+              return { label: L.ctxModeBadgeObserve, tone: 'neutral' };
+            };
             const harnessOptions = [
               { value: 'claude', label: 'Claude Code' },
               { value: 'antigravity', label: 'Antigravity' },
@@ -2170,7 +2362,26 @@ export default function UsageGuardPanel() {
                   .filter((b) => b.status !== 'retired')
                   .map((b) => b.projectId),
               ]),
-            ).sort();
+            ).sort((a, b) => {
+              const aActive = cgCfg.projectOverrides[a]?.mode === 'active' ? 0 : 1;
+              const bActive = cgCfg.projectOverrides[b]?.mode === 'active' ? 0 : 1;
+              if (aActive !== bActive) return aActive - bActive;
+              return a.localeCompare(b);
+            });
+            const primaryProjectKeys = allProjectKeys.filter(
+              (pk) =>
+                !isWorkerWorktreePath(pk) ||
+                Boolean(cgCfg.projectOverrides[pk]) ||
+                Boolean(migByRoot.get(pk)),
+            );
+            const tempWorktreeKeys = allProjectKeys.filter((pk) => !primaryProjectKeys.includes(pk));
+            const activeProjectCount = primaryProjectKeys.filter(
+              (pk) => (cgCfg.projectOverrides[pk]?.mode ?? cgCfg.defaultMode) === 'active',
+            ).length;
+            const totalEstSavings =
+              cg?.efficacy.estimatedMigrationSavingsTokens ||
+              (cg?.migrations ?? []).reduce((sum, m) => sum + (m.estimatedTokenSavings ?? 0), 0);
+
             const formatProjectDisplayLabel = (
               projKey: string,
               projName?: string | null,
@@ -2185,7 +2396,7 @@ export default function UsageGuardPanel() {
                 projKey.split('/').filter(Boolean).pop() ||
                 projKey;
               const ws = wsName?.trim() || disc?.workspaceName || meta?.workspaceName || null;
-              return ws && ws !== base ? `${base} (${ws})` : base;
+              return ws && ws !== base && ws !== 'main' ? `${base} (${ws})` : base;
             };
             const activeRotByProjectRun = new Map<
               string,
@@ -2198,11 +2409,37 @@ export default function UsageGuardPanel() {
                 activeRotByProjectRun.set(key, rot);
               }
             }
+            const advisoryByProjectRun = new Map(
+              (cg?.advisoryRecommendations ?? []).map((a) => [`${a.projectId}::${a.runId}`, a]),
+            );
+            const allObservations = cg?.observations ?? [];
             const obsBySession = new Map(
-              (cg?.observations ?? [])
+              allObservations
                 .filter((o) => Boolean(o.correlation.sessionId))
                 .map((o) => [o.correlation.sessionId!, o]),
             );
+            const resolveLiveObsForBinding = (
+              b: NonNullable<DashboardSnapshot['contextGuard']>['coordinatorBindings'][number],
+              adv: NonNullable<NonNullable<DashboardSnapshot['contextGuard']>['advisoryRecommendations']>[number] | null,
+            ) => {
+              if (b.coordinatorSessionId && obsBySession.has(b.coordinatorSessionId)) {
+                return obsBySession.get(b.coordinatorSessionId)!;
+              }
+              if (adv?.sessionId && obsBySession.has(adv.sessionId)) {
+                return obsBySession.get(adv.sessionId)!;
+              }
+              const targetWs = normalizeWorkspaceKey(b.worktreeId) || normalizeWorkspaceKey(b.projectId);
+              if (!targetWs) return null;
+              const matches = allObservations.filter((o) => {
+                if (o.correlation.model === '<synthetic>') return false;
+                const obsWs =
+                  normalizeWorkspaceKey(o.correlation.worktreeId) ||
+                  normalizeWorkspaceKey(o.correlation.projectId);
+                return obsWs === targetWs;
+              });
+              return matches.length === 1 ? matches[0]! : null;
+            };
+
             const switchRules = cg?.switchRules ?? [];
             const switchOrigins = cg?.switchOrigins ?? [];
             const switchOriginByKey = new Map(
@@ -2279,949 +2516,427 @@ export default function UsageGuardPanel() {
               swDraft.candidates.length > 0 &&
               swDraft.candidates.every((c) => c.harness.trim() && c.provider.trim() && c.model.trim());
 
-            return (
-              <Stack gap="sm">
-                <Callout tone="warning" title={L.ctxSwitchUpstreamTitle}>
+            const renderProjectCard = (projKey: string) => {
+              const mig = migByRoot.get(projKey);
+              const ov = cgCfg.projectOverrides[projKey];
+              const status = mig?.status ?? 'unscanned';
+              const statusTone =
+                status === 'migrated'
+                  ? 'success'
+                  : status === 'blocked'
+                    ? 'danger'
+                    : status === 'dry_run_ready'
+                      ? 'accent'
+                      : 'neutral';
+              const labelName = formatProjectDisplayLabel(projKey);
+              const projMode = ov?.mode ?? cgCfg.defaultMode;
+              const mBadge = modeBadgeMeta(projMode);
+              const canApply =
+                Boolean(mig) &&
+                status === 'dry_run_ready' &&
+                projMode === 'active' &&
+                ov?.approvedMigration === true &&
+                !snap.config.dryRun;
+              const applyHint =
+                status === 'migrated'
+                  ? null
+                  : snap.config.dryRun
+                    ? L.ctxApplyHintGlobalDryRun
+                    : status !== 'dry_run_ready'
+                      ? L.ctxApplyHintNeedDryRun
+                      : projMode !== 'active' || ov?.approvedMigration !== true
+                        ? L.ctxApplyHintNeedApprove
+                        : null;
+
+              const existingProjSc = ov?.semanticClassifier;
+              const pDraft = projScDrafts[projKey];
+              const pScMode: 'inherit' | 'enabled' | 'disabled' =
+                pDraft?.mode ??
+                (existingProjSc === undefined
+                  ? 'inherit'
+                  : existingProjSc.enabled
+                    ? 'enabled'
+                    : 'disabled');
+              const pHarness = pDraft?.harness ?? existingProjSc?.policy.harness ?? scHarness;
+              const pProvider =
+                pDraft?.provider ??
+                existingProjSc?.policy.provider ??
+                defaultProviderForHarness(pHarness);
+              const pModel = pDraft?.model ?? existingProjSc?.policy.model ?? scModel;
+              const pEffortUi = resolveEffortUi(pHarness, pModel);
+              const pEffortRaw =
+                pDraft?.effort ??
+                existingProjSc?.policy.effort ??
+                (pEffortUi.efforts[0] ?? 'low');
+              const pEffortValue =
+                pEffortUi.kind === 'fixed'
+                  ? null
+                  : pEffortUi.efforts.includes(pEffortRaw)
+                    ? pEffortRaw
+                    : (pEffortUi.efforts[0] ?? 'low');
+              const pMaxCalls = pDraft?.maxCalls ?? String(existingProjSc?.maxCallsPerRun ?? 5);
+
+              const setProjDraft = (
+                patch: Partial<{
+                  mode: 'inherit' | 'enabled' | 'disabled';
+                  harness: string;
+                  provider: string;
+                  model: string;
+                  effort: string;
+                  maxCalls: string;
+                }>,
+              ) => {
+                set(ctxProjScDraftsAtom, {
+                  ...read(ctxProjScDraftsAtom),
+                  [projKey]: {
+                    mode: pScMode,
+                    harness: pHarness,
+                    provider: pProvider,
+                    model: pModel,
+                    effort: pEffortRaw,
+                    maxCalls: pMaxCalls,
+                    ...patch,
+                  },
+                });
+              };
+
+              return (
+                <Box key={projKey} border radius="md" padding="sm">
                   <Stack gap="xs">
-                    <Text size="xs">{L.ctxSwitchUpstreamBody}</Text>
-                    {upstreamCaps.length > 0 ? (
+                    <Row justify="between" align="center" wrap>
+                      <Text weight="semibold" size="sm">{labelName}</Text>
                       <Row gap="xs" wrap>
-                        {upstreamCaps.map((cap) => (
-                          <Badge
-                            key={cap.harness}
-                            tone={cap.productionAutoSwitchStatus === 'ready' ? 'success' : 'warning'}
-                          >
-                            {`${cap.harness}: ${
-                              cap.productionAutoSwitchStatus === 'ready'
-                                ? L.ctxSwitchReady
-                                : L.ctxSwitchBlockedUpstream
-                            }`}
-                          </Badge>
-                        ))}
+                        <Badge tone={mBadge.tone}>{mBadge.label}</Badge>
+                        {status !== 'unscanned' ? (
+                          <Badge tone={statusTone}>{L.ctxMigStatus[status]}</Badge>
+                        ) : null}
+                      </Row>
+                    </Row>
+
+                    {mig ? (
+                      <Row gap="sm" wrap>
+                        <Text size="xs" muted>
+                          {`${L.ctxEstSavings}: ${formatCompactTokens(mig.estimatedTokenSavings)} ${L.ctxTokensUnit}`}
+                        </Text>
+                        <Text size="xs" muted>
+                          {`${L.ctxConflictsLabel}: ${mig.conflictsCount}`}
+                        </Text>
                       </Row>
                     ) : null}
-                  </Stack>
-                </Callout>
 
-                <Card title={L.ctxSwitchRulesCard}>
-                  <Stack gap="sm">
-                    {switchRules.length === 0 ? (
-                      <Text size="xs" muted>{L.ctxSwitchNoRules}</Text>
-                    ) : (
-                      switchRules.map((rule) => (
-                        <Box key={`${rule.scope}:${rule.projectKey ?? 'global'}:${rule.id}`} border radius="sm" padding="sm">
-                          <Stack gap="xs">
-                            <Row justify="between" align="center" wrap>
-                              <Text weight="semibold" size="xs">{rule.name}</Text>
-                              <Row gap="xs" wrap>
-                                <Badge tone="neutral">
-                                  {rule.scope === 'global'
-                                    ? L.ctxSwitchScopeGlobal
-                                    : formatProjectDisplayLabel(rule.projectKey ?? '')}
-                                </Badge>
-                                <Badge tone={rule.enabled ? 'success' : 'neutral'}>
-                                  {rule.enabled ? L.ctxSwitchToggleOn : L.ctxSwitchToggleOff}
-                                </Badge>
-                              </Row>
-                            </Row>
-                            <Text size="xs" muted>
-                              {`${rule.source.provider ?? L.ctxSwitchAny}${
-                                rule.source.harness ? `/${rule.source.harness}` : ''
-                              } → ${L.ctxSwitchTrigLabels[rule.triggerKind]}${
-                                rule.thresholdPercent !== null ? ` (${rule.thresholdPercent}%)` : ''
-                              } → ${rule.candidates.map((c) => `${c.provider}/${c.model}`).join(', ')}`}
-                            </Text>
-                            <Row justify="between" align="center" wrap>
-                              <Row gap="xs" wrap>
-                                {rule.autoReturnToOriginal ? (
-                                  <Badge tone="accent">{`${L.ctxSwitchAutoReturn} ≤${rule.returnMaxUsedPercent}%`}</Badge>
-                                ) : null}
-                                <Badge tone="neutral">{`${Math.round(rule.cooldownMs / 60_000)}m`}</Badge>
-                              </Row>
-                              <Row gap="xs" wrap>
-                                <Button
-                                  size="xs"
-                                  variant="outline"
-                                  disabled={busy}
-                                  onPress={() =>
-                                    void callWorker('context.saveSwitchRule', {
-                                      ...rule,
-                                      enabled: !rule.enabled,
-                                    })
-                                  }
-                                >
-                                  {rule.enabled ? L.ctxSwitchToggleOff : L.ctxSwitchToggleOn}
-                                </Button>
-                                <Button
-                                  size="xs"
-                                  variant="outline"
-                                  disabled={busy}
-                                  onPress={() => set(ctxSwitchRuleDraftAtom, loadRuleIntoDraft(rule))}
-                                >
-                                  {L.ctxSwitchEditRule}
-                                </Button>
-                                <Button
-                                  size="xs"
-                                  variant="ghost"
-                                  tone="danger"
-                                  disabled={busy}
-                                  onPress={() =>
-                                    void callWorker('context.deleteSwitchRule', {
-                                      ruleId: rule.id,
-                                      scope: rule.scope,
-                                      projectKey: rule.projectKey,
-                                    })
-                                  }
-                                >
-                                  {L.ctxSwitchDeleteRule}
-                                </Button>
-                              </Row>
-                            </Row>
-                          </Stack>
-                        </Box>
-                      ))
-                    )}
+                    {mig?.lastError ? (
+                      <Text size="xs" tone="warning">{mig.lastError}</Text>
+                    ) : null}
 
-                    {!swDraft.open ? (
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={busy}
-                        onPress={() =>
-                          set(ctxSwitchRuleDraftAtom, {
-                            ...EMPTY_SWITCH_RULE_DRAFT,
-                            open: true,
-                            projectKey: allProjectKeys[0] ?? '',
-                            candidates: [
-                              {
-                                ...DEFAULT_SWITCH_CANDIDATE,
-                                model: availableModels['codex']?.[0]?.id ?? '',
-                              },
-                            ],
-                          })
-                        }
-                      >
-                        {L.ctxSwitchAddRule}
-                      </Button>
-                    ) : (
-                      <Box border radius="sm" padding="sm">
-                        <Stack gap="xs">
-                          <Input
-                            label={L.ctxSwitchRuleName}
-                            value={swDraft.name}
-                            disabled={busy}
-                            onChange={(val) => setSwDraft({ name: val })}
-                          />
-                          <Switch
-                            label={L.ctxSwitchRuleEnabled}
-                            checked={swDraft.enabled}
-                            disabled={busy}
-                            onChange={(checked) => setSwDraft({ enabled: checked })}
-                          />
-                          <Select
-                            label={L.ctxSwitchScope}
-                            value={swDraft.scope}
-                            options={[
-                              { value: 'global', label: L.ctxSwitchScopeGlobal },
-                              { value: 'project', label: L.ctxSwitchScopeProject },
-                            ]}
-                            onChange={(val) =>
-                              setSwDraft({
-                                scope: val === 'project' ? 'project' : 'global',
-                                projectKey: swDraft.projectKey || allProjectKeys[0] || '',
-                              })
-                            }
-                          />
-                          {swDraft.scope === 'project' ? (
-                            <Select
-                              label={L.ctxSwitchProject}
-                              value={swDraft.projectKey}
-                              options={allProjectKeys.map((pk) => ({
-                                value: pk,
-                                label: formatProjectDisplayLabel(pk),
-                              }))}
-                              onChange={(val) => setSwDraft({ projectKey: val })}
-                            />
-                          ) : null}
-                          <Select
-                            label={L.ctxSwitchSrcProvider}
-                            value={swDraft.srcProvider}
-                            options={[
-                              { value: '', label: L.ctxSwitchAny },
-                              ...switchProviderOptions,
-                            ]}
-                            onChange={(val) => setSwDraft({ srcProvider: val })}
-                          />
-                          <Select
-                            label={L.ctxSwitchSrcHarness}
-                            value={swDraft.srcHarness}
-                            options={[{ value: '', label: L.ctxSwitchAny }, ...harnessOptions]}
-                            onChange={(val) => setSwDraft({ srcHarness: val })}
-                          />
-                          <Input
-                            label={L.ctxSwitchSrcModel}
-                            value={swDraft.srcModel}
-                            placeholder={L.ctxSwitchAny}
-                            disabled={busy}
-                            onChange={(val) => setSwDraft({ srcModel: val })}
-                          />
-                          <Input
-                            label={L.ctxSwitchSrcAccount}
-                            value={swDraft.srcAccount}
-                            placeholder={L.ctxSwitchAny}
-                            disabled={busy}
-                            onChange={(val) => setSwDraft({ srcAccount: val })}
-                          />
-                          <Select
-                            label={L.ctxSwitchTrigger}
-                            value={swDraft.triggerKind}
-                            options={triggerOptions}
-                            onChange={(val) =>
-                              setSwDraft({ triggerKind: val as SwitchTriggerKind })
-                            }
-                          />
-                          <Select
-                            label={L.ctxSwitchQuotaWindow}
-                            value={swDraft.quotaKey}
-                            options={[
-                              { value: '', label: L.ctxSwitchAny },
-                              ...liveQuotaWindowOptions,
-                            ]}
-                            onChange={(val) => setSwDraft({ quotaKey: val })}
-                          />
-                          {swDraft.triggerKind === 'usage_threshold' ||
-                          swDraft.triggerKind === 'context_pressure' ? (
-                            <Input
-                              label={L.ctxSwitchThreshold}
-                              value={swDraft.thresholdPercent}
-                              disabled={busy}
-                              onChange={(val) => setSwDraft({ thresholdPercent: val })}
-                            />
-                          ) : null}
-
-                          <Separator />
-                          <Text weight="semibold" size="xs">{L.ctxSwitchCandidates}</Text>
-                          {swDraft.candidates.map((cand, idx) => {
-                            const candEffortUi = resolveEffortUi(cand.harness, cand.model);
-                            const updateCand = (patch: Partial<SwitchCandidateDraft>) => {
-                              const next = swDraft.candidates.map((c, i) =>
-                                i === idx ? { ...c, ...patch } : c,
-                              );
-                              setSwDraft({ candidates: next });
-                            };
-                            const moveCand = (delta: number) => {
-                              const targetIdx = idx + delta;
-                              if (targetIdx < 0 || targetIdx >= swDraft.candidates.length) return;
-                              const next = [...swDraft.candidates];
-                              const [moved] = next.splice(idx, 1);
-                              if (!moved) return;
-                              next.splice(targetIdx, 0, moved);
-                              setSwDraft({ candidates: next });
-                            };
-                            return (
-                              <Box key={`cand-${idx}`} border radius="sm" padding="xs">
-                                <Stack gap="xs">
-                                  <Row justify="between" align="center" wrap>
-                                    <Badge tone="neutral">{`#${idx + 1}`}</Badge>
-                                    <Row gap="xs">
-                                      <Button
-                                        size="xs"
-                                        variant="ghost"
-                                        disabled={busy || idx === 0}
-                                        onPress={() => moveCand(-1)}
-                                      >
-                                        {L.ctxSwitchMoveUp}
-                                      </Button>
-                                      <Button
-                                        size="xs"
-                                        variant="ghost"
-                                        disabled={busy || idx === swDraft.candidates.length - 1}
-                                        onPress={() => moveCand(1)}
-                                      >
-                                        {L.ctxSwitchMoveDown}
-                                      </Button>
-                                      <Button
-                                        size="xs"
-                                        variant="ghost"
-                                        tone="danger"
-                                        disabled={busy || swDraft.candidates.length <= 1}
-                                        onPress={() =>
-                                          setSwDraft({
-                                            candidates: swDraft.candidates.filter((_, i) => i !== idx),
-                                          })
-                                        }
-                                      >
-                                        {L.ctxSwitchRemove}
-                                      </Button>
-                                    </Row>
-                                  </Row>
-                                  <Select
-                                    label={L.ctxSemanticHarness}
-                                    value={cand.harness}
-                                    options={harnessOptions}
-                                    onChange={(val) => {
-                                      const firstModel = availableModels[val]?.[0]?.id ?? '';
-                                      updateCand({
-                                        harness: val,
-                                        provider: defaultSwitchProviderForHarness(val),
-                                        model: firstModel,
-                                      });
-                                    }}
-                                  />
-                                  <Select
-                                    label={L.ctxSemanticProvider}
-                                    value={cand.provider}
-                                    options={
-                                      switchProviderOptions.some((o) => o.value === cand.provider)
-                                        ? switchProviderOptions
-                                        : [
-                                            { value: cand.provider, label: cand.provider },
-                                            ...switchProviderOptions,
-                                          ]
-                                    }
-                                    onChange={(val) => updateCand({ provider: val })}
-                                  />
-                                  <Select
-                                    label={L.ctxSemanticModel}
-                                    value={cand.model}
-                                    options={buildModelSelectOptions(cand.harness, cand.model)}
-                                    onChange={(val) => updateCand({ model: val })}
-                                  />
-                                  {candEffortUi.kind === 'fixed' ? (
-                                    <Row justify="between" align="center" wrap>
-                                      <Text size="xs" muted>{L.ctxSemanticEffort}</Text>
-                                      <Badge tone="neutral">{L.ctxSemanticEffortFixed}</Badge>
-                                    </Row>
-                                  ) : (
-                                    <Select
-                                      label={L.ctxSemanticEffort}
-                                      value={
-                                        candEffortUi.efforts.includes(cand.effort)
-                                          ? cand.effort
-                                          : (candEffortUi.efforts[0] ?? 'medium')
-                                      }
-                                      options={candEffortUi.efforts.map((e) => ({
-                                        value: e,
-                                        label: e,
-                                      }))}
-                                      onChange={(val) => updateCand({ effort: val })}
-                                    />
-                                  )}
-                                  <Input
-                                    label={L.ctxSwitchAccount}
-                                    value={cand.accountFingerprint}
-                                    disabled={busy}
-                                    onChange={(val) => updateCand({ accountFingerprint: val })}
-                                  />
-                                  <Text size="xs" muted>{L.ctxSwitchAccountHint}</Text>
-                                  <Input
-                                    label={L.ctxSwitchMinHeadroom}
-                                    value={cand.minAvailableHeadroomPercent}
-                                    disabled={busy}
-                                    onChange={(val) =>
-                                      updateCand({ minAvailableHeadroomPercent: val })
-                                    }
-                                  />
-                                  <Switch
-                                    label={L.ctxSwitchAllowPayg}
-                                    checked={cand.allowPayAsYouGo}
-                                    disabled={busy}
-                                    onChange={(checked) =>
-                                      updateCand({ allowPayAsYouGo: checked })
-                                    }
-                                  />
-                                </Stack>
-                              </Box>
-                            );
-                          })}
-                          <Button
-                            size="xs"
-                            variant="outline"
-                            disabled={busy}
-                            onPress={() =>
-                              setSwDraft({
-                                candidates: [
-                                  ...swDraft.candidates,
-                                  {
-                                    ...DEFAULT_SWITCH_CANDIDATE,
-                                    model: availableModels['codex']?.[0]?.id ?? '',
-                                  },
-                                ],
-                              })
-                            }
-                          >
-                            {L.ctxSwitchAddCandidate}
-                          </Button>
-
-                          <Separator />
-                          <Switch
-                            label={L.ctxSwitchAutoReturn}
-                            checked={swDraft.autoReturnToOriginal}
-                            disabled={busy}
-                            onChange={(checked) => setSwDraft({ autoReturnToOriginal: checked })}
-                          />
-                          <Input
-                            label={L.ctxSwitchReturnMaxUsed}
-                            value={swDraft.returnMaxUsedPercent}
-                            disabled={busy}
-                            onChange={(val) => setSwDraft({ returnMaxUsedPercent: val })}
-                          />
-                          <Input
-                            label={L.ctxSwitchCooldownMin}
-                            value={swDraft.cooldownMin}
-                            disabled={busy}
-                            onChange={(val) => setSwDraft({ cooldownMin: val })}
-                          />
-                          <Row gap="xs" wrap>
-                            <Button
-                              size="sm"
-                              tone="accent"
-                              disabled={busy || !canSaveSwitchRule}
-                              onPress={() => {
-                                const ruleId =
-                                  swDraft.id ?? `rule_${Date.now()}`;
-                                const threshold =
-                                  swDraft.triggerKind === 'usage_threshold' ||
-                                  swDraft.triggerKind === 'context_pressure'
-                                    ? Math.min(100, Math.max(1, Number(swDraft.thresholdPercent) || 80))
-                                    : null;
-                                const candidates: SwitchTargetProfile[] = swDraft.candidates.map(
-                                  (c) => {
-                                    const eUi = resolveEffortUi(c.harness, c.model);
-                                    const effort =
-                                      eUi.kind === 'fixed'
-                                        ? null
-                                        : eUi.efforts.includes(c.effort)
-                                          ? c.effort
-                                          : (eUi.efforts[0] ?? 'medium');
-                                    return {
-                                      harness: c.harness.trim(),
-                                      provider: c.provider.trim(),
-                                      accountFingerprint: c.accountFingerprint.trim() || null,
-                                      model: c.model.trim(),
-                                      effort,
-                                      minAvailableHeadroomPercent: Math.min(
-                                        100,
-                                        Math.max(0, Number(c.minAvailableHeadroomPercent) || 0),
-                                      ),
-                                      allowPayAsYouGo: c.allowPayAsYouGo,
-                                    };
-                                  },
-                                );
-                                const payload: CoordinatorSwitchRule = {
-                                  id: ruleId,
-                                  name: swDraft.name.trim(),
-                                  enabled: swDraft.enabled,
-                                  scope: swDraft.scope,
-                                  projectKey:
-                                    swDraft.scope === 'project'
-                                      ? swDraft.projectKey.trim() || null
-                                      : null,
-                                  source: {
-                                    provider: swDraft.srcProvider.trim() || null,
-                                    harness: swDraft.srcHarness.trim() || null,
-                                    model: swDraft.srcModel.trim() || null,
-                                    accountFingerprint: swDraft.srcAccount.trim() || null,
-                                  },
-                                  triggerKind: swDraft.triggerKind,
-                                  quotaKey: swDraft.quotaKey.trim() || null,
-                                  thresholdPercent: threshold,
-                                  candidates,
-                                  autoReturnToOriginal: swDraft.autoReturnToOriginal,
-                                  returnMaxUsedPercent: Math.min(
-                                    100,
-                                    Math.max(0, Number(swDraft.returnMaxUsedPercent) || 40),
-                                  ),
-                                  cooldownMs: Math.max(0, (Number(swDraft.cooldownMin) || 0) * 60_000),
-                                  maxConsecutiveFailures: 2,
-                                  maxSwitchesPerWindow: 4,
-                                };
-                                set(ctxSwitchRuleDraftAtom, EMPTY_SWITCH_RULE_DRAFT);
-                                void callWorker('context.saveSwitchRule', payload);
-                              }}
-                            >
-                              {L.ctxSwitchSaveRule}
-                            </Button>
-                            <Button
-                              size="sm"
-                              variant="ghost"
-                              disabled={busy}
-                              onPress={() => set(ctxSwitchRuleDraftAtom, EMPTY_SWITCH_RULE_DRAFT)}
-                            >
-                              {L.ctxSwitchCancel}
-                            </Button>
-                          </Row>
-                        </Stack>
-                      </Box>
-                    )}
-                  </Stack>
-                </Card>
-
-                <Card title={L.ctxConfigCard}>
-                  <Stack gap="sm">
                     <Select
-                      label={L.ctxModeLabel}
-                      value={cgCfg.defaultMode}
+                      label={L.ctxProjModeLabel}
+                      value={projMode}
                       options={modeOptions}
                       onChange={(val) =>
-                        void callWorker('context.setConfig', { defaultMode: val })
+                        void callWorker('context.setConfig', {
+                          projectId: projKey,
+                          mode: val,
+                        })
                       }
                     />
-                    <Row gap="xs" align="end">
-                      <Box grow>
-                        <Input
-                          label={L.ctxBudgetLabel}
-                          value={budgetDraft}
-                          disabled={busy}
-                          onChange={(val) => set(ctxBudgetDraftAtom, val)}
-                        />
-                      </Box>
+
+                    <Row gap="xs" wrap>
                       <Button
-                        size="sm"
+                        size="xs"
+                        icon="search"
                         variant="outline"
                         disabled={busy}
-                        onPress={() => {
-                          const parsed = Math.max(
-                            1_000,
-                            Math.round(Number(budgetDraft) || cgCfg.softHandoffTokenBudget),
-                          );
-                          set(ctxBudgetDraftAtom, String(parsed));
-                          void callWorker('context.setConfig', {
-                            softHandoffTokenBudget: parsed,
-                          });
-                        }}
-                      >
-                        {L.ctxSaveBudget}
-                      </Button>
-                    </Row>
-                  </Stack>
-                </Card>
-
-                <Card title={L.ctxSemanticCard}>
-                  <Stack gap="sm">
-                    <Switch
-                      label={L.ctxSemanticEnabled}
-                      checked={scEnabled}
-                      disabled={busy}
-                      onChange={(checked) => set(ctxScEnabledAtom, checked)}
-                    />
-                    <Select
-                      label={L.ctxSemanticHarness}
-                      value={scHarness}
-                      options={harnessOptions}
-                      onChange={(val) => {
-                        set(ctxScHarnessAtom, val);
-                        set(ctxScProviderAtom, defaultProviderForHarness(val));
-                        const firstModel = availableModels[val]?.[0]?.id ?? '';
-                        if (firstModel) set(ctxScModelAtom, firstModel);
-                      }}
-                    />
-                    <Input
-                      label={L.ctxSemanticProvider}
-                      value={scProvider}
-                      disabled={busy}
-                      onChange={(val) => set(ctxScProviderAtom, val)}
-                    />
-                    <Select
-                      label={L.ctxSemanticModel}
-                      value={scModel}
-                      options={buildModelSelectOptions(scHarness, scModel)}
-                      onChange={(val) => set(ctxScModelAtom, val)}
-                    />
-                    <Input
-                      label={L.ctxSemanticCustomModel}
-                      value={scModel}
-                      disabled={busy}
-                      onChange={(val) => set(ctxScModelAtom, val)}
-                    />
-                    {scEffortUi.kind === 'fixed' ? (
-                      <Row justify="between" align="center" wrap>
-                        <Text size="xs" muted>{L.ctxSemanticEffort}</Text>
-                        <Badge tone="neutral">{L.ctxSemanticEffortFixed}</Badge>
-                      </Row>
-                    ) : (
-                      <Select
-                        label={L.ctxSemanticEffort}
-                        value={scEffortValue ?? 'low'}
-                        options={scEffortUi.efforts.map((e) => ({ value: e, label: e }))}
-                        onChange={(val) => set(ctxScEffortAtom, val)}
-                      />
-                    )}
-                    <Input
-                      label={L.ctxSemanticMaxCalls}
-                      value={scMaxCallsDraft}
-                      disabled={busy}
-                      onChange={(val) => set(ctxScMaxCallsAtom, val)}
-                    />
-                    <Button
-                      size="sm"
-                      variant="outline"
-                      disabled={busy || !scModel.trim() || !scProvider.trim()}
-                      onPress={() => {
-                        const maxCalls = Math.max(
-                          1,
-                          Math.min(50, Math.round(Number(scMaxCallsDraft) || 5)),
-                        );
-                        set(ctxScMaxCallsAtom, String(maxCalls));
-                        void callWorker('context.setConfig', {
-                          semanticClassifier: {
-                            enabled: scEnabled,
-                            policy: {
-                              harness: scHarness,
-                              provider: scProvider.trim(),
-                              model: scModel.trim(),
-                              effort: scEffortUi.kind === 'fixed' ? null : (scEffortValue ?? 'low'),
-                            },
-                            maxCallsPerRun: maxCalls,
-                          },
-                        });
-                      }}
-                    >
-                      {L.ctxSemanticSave}
-                    </Button>
-                  </Stack>
-                </Card>
-
-                <Card title={L.ctxEfficacyCard}>
-                  <KeyValue
-                    items={[
-                      {
-                        label: L.ctxMonitoringAiCalls,
-                        value: String(cg?.efficacy.monitoringAiCalls ?? 0),
-                        tone: 'success',
-                      },
-                      {
-                        label: L.ctxZeroChangeSkips,
-                        value: String(cg?.efficacy.zeroChangeSkips ?? 0),
-                      },
-                      {
-                        label: L.ctxArchivedTasks,
-                        value: String(cg?.efficacy.archivedTasksCount ?? 0),
-                      },
-                      {
-                        label: L.ctxEstSavings,
-                        value: `${cg?.efficacy.estimatedMigrationSavingsTokens ?? 0} ${L.ctxTokensUnit}`,
-                      },
-                    ]}
-                  />
-                </Card>
-
-                <Card title={L.ctxMigrationCard}>
-                  <Stack gap="sm">
-                    <Row gap="xs" align="end">
-                      <Box grow>
-                        <Input
-                          label={L.ctxProjectPathLabel}
-                          value={projectPathDraft}
-                          placeholder="/path/to/project"
-                          disabled={busy}
-                          onChange={(val) => set(ctxProjectPathAtom, val)}
-                        />
-                      </Box>
-                      <Button
-                        size="sm"
-                        variant="outline"
-                        disabled={busy || !projectPathDraft.trim()}
                         onPress={() =>
                           void callWorker('context.runMigrationDryRun', {
-                            projectRoot: projectPathDraft.trim(),
+                            projectRoot: projKey,
                           })
                         }
                       >
                         {L.ctxDryRunBtn}
                       </Button>
+                      <Button
+                        size="xs"
+                        icon="play"
+                        variant={canApply ? 'solid' : 'outline'}
+                        tone="accent"
+                        disabled={busy || !canApply}
+                        onPress={() =>
+                          void callWorker('context.applyMigration', {
+                            projectRoot: projKey,
+                          })
+                        }
+                      >
+                        {L.ctxApplyBtn}
+                      </Button>
+                      {mig?.backupManifestPath ? (
+                        <Button
+                          size="xs"
+                          icon="refresh"
+                          variant="outline"
+                          tone="warning"
+                          disabled={busy}
+                          onPress={() =>
+                            void callWorker('context.rollbackMigration', {
+                              projectRoot: projKey,
+                            })
+                          }
+                        >
+                          {L.ctxRollbackBtn}
+                        </Button>
+                      ) : null}
                     </Row>
 
-                    {allProjectKeys.length === 0 ? (
-                      <Text size="xs" muted>{L.ctxNoMigrations}</Text>
-                    ) : (
-                      allProjectKeys.map((projKey) => {
-                        const mig = migByRoot.get(projKey);
-                        const ov = cgCfg.projectOverrides[projKey];
-                        const status = mig?.status ?? 'unscanned';
-                        const statusTone =
-                          status === 'migrated'
-                            ? 'success'
-                            : status === 'blocked'
-                              ? 'danger'
-                              : status === 'dry_run_ready'
-                                ? 'accent'
-                                : 'neutral';
-                        const labelName = formatProjectDisplayLabel(projKey);
-                        const projMode = ov?.mode ?? cgCfg.defaultMode;
-                        const canApply =
-                          Boolean(mig) &&
-                          status === 'dry_run_ready' &&
-                          projMode === 'active' &&
-                          ov?.approvedMigration === true &&
-                          !snap.config.dryRun;
+                    {applyHint && projMode !== 'observe_only' && projMode !== 'paused' ? (
+                      <Text size="xs" muted>{applyHint}</Text>
+                    ) : null}
 
-                        const existingProjSc = ov?.semanticClassifier;
-                        const pDraft = projScDrafts[projKey];
-                        const pScMode: 'inherit' | 'enabled' | 'disabled' =
-                          pDraft?.mode ??
-                          (existingProjSc === undefined
-                            ? 'inherit'
-                            : existingProjSc.enabled
-                              ? 'enabled'
-                              : 'disabled');
-                        const pHarness =
-                          pDraft?.harness ?? existingProjSc?.policy.harness ?? scHarness;
-                        const pProvider =
-                          pDraft?.provider ??
-                          existingProjSc?.policy.provider ??
-                          defaultProviderForHarness(pHarness);
-                        const pModel =
-                          pDraft?.model ?? existingProjSc?.policy.model ?? scModel;
-                        const pEffortUi = resolveEffortUi(pHarness, pModel);
-                        const pEffortRaw =
-                          pDraft?.effort ??
-                          existingProjSc?.policy.effort ??
-                          (pEffortUi.efforts[0] ?? 'low');
-                        const pEffortValue =
-                          pEffortUi.kind === 'fixed'
-                            ? null
-                            : pEffortUi.efforts.includes(pEffortRaw)
-                              ? pEffortRaw
-                              : (pEffortUi.efforts[0] ?? 'low');
-                        const pMaxCalls =
-                          pDraft?.maxCalls ?? String(existingProjSc?.maxCallsPerRun ?? 5);
-
-                        const setProjDraft = (
-                          patch: Partial<{
-                            mode: 'inherit' | 'enabled' | 'disabled';
-                            harness: string;
-                            provider: string;
-                            model: string;
-                            effort: string;
-                            maxCalls: string;
-                          }>,
-                        ) => {
-                          set(ctxProjScDraftsAtom, {
-                            ...read(ctxProjScDraftsAtom),
-                            [projKey]: {
-                              mode: pScMode,
-                              harness: pHarness,
-                              provider: pProvider,
-                              model: pModel,
-                              effort: pEffortRaw,
-                              maxCalls: pMaxCalls,
-                              ...patch,
-                            },
-                          });
-                        };
-
-                        return (
-                          <Box key={projKey} border radius="sm" padding="sm">
-                            <Stack gap="xs">
+                    <Collapsible title={L.ctxProjAdvancedTitle} defaultOpen={false}>
+                      <Stack gap="xs">
+                        <Text size="xs" muted>{projKey}</Text>
+                        <Stack gap="none">
+                          <Switch
+                            label={L.ctxApprovedMigration}
+                            checked={ov?.approvedMigration === true}
+                            disabled={busy}
+                            onChange={(checked) =>
+                              void callWorker('context.setConfig', {
+                                projectId: projKey,
+                                approvedMigration: checked,
+                              })
+                            }
+                          />
+                          <Text size="xs" muted>{L.ctxApprovedMigrationHint}</Text>
+                        </Stack>
+                        <Stack gap="none">
+                          <Switch
+                            label={L.ctxAllowAutoRotation}
+                            checked={ov?.allowAutoRotation === true}
+                            disabled={busy}
+                            onChange={(checked) =>
+                              void callWorker('context.setConfig', {
+                                projectId: projKey,
+                                allowAutoRotation: checked,
+                              })
+                            }
+                          />
+                          <Text size="xs" muted>{L.ctxAllowAutoRotationHint}</Text>
+                        </Stack>
+                        <Separator />
+                        <Select
+                          label={L.ctxSemanticModeLabel}
+                          value={pScMode}
+                          options={[
+                            { value: 'inherit', label: L.ctxSemanticInherit },
+                            { value: 'enabled', label: L.ctxSemanticOverrideOn },
+                            { value: 'disabled', label: L.ctxSemanticOverrideOff },
+                          ]}
+                          onChange={(val) => {
+                            const nextMode = val as 'inherit' | 'enabled' | 'disabled';
+                            setProjDraft({ mode: nextMode });
+                            if (nextMode === 'inherit') {
+                              void callWorker('context.setConfig', {
+                                projectId: projKey,
+                                semanticClassifier: null,
+                              });
+                            } else if (nextMode === 'disabled') {
+                              void callWorker('context.setConfig', {
+                                projectId: projKey,
+                                semanticClassifier: {
+                                  enabled: false,
+                                  policy: {
+                                    harness: pHarness,
+                                    provider: pProvider.trim(),
+                                    model: pModel.trim(),
+                                    effort:
+                                      pEffortUi.kind === 'fixed'
+                                        ? null
+                                        : (pEffortValue ?? 'low'),
+                                  },
+                                  maxCallsPerRun: Math.max(
+                                    1,
+                                    Math.min(50, Math.round(Number(pMaxCalls) || 5)),
+                                  ),
+                                },
+                              });
+                            }
+                          }}
+                        />
+                        {pScMode === 'enabled' ? (
+                          <Stack gap="xs">
+                            <Select
+                              label={L.ctxSemanticModel}
+                              value={pModel}
+                              options={buildModelSelectOptions(pHarness, pModel)}
+                              onChange={(val) => setProjDraft({ model: val })}
+                            />
+                            {pEffortUi.kind === 'fixed' ? (
                               <Row justify="between" align="center" wrap>
-                                <Text weight="semibold" size="xs">{labelName}</Text>
-                                <Badge tone={statusTone}>{L.ctxMigStatus[status]}</Badge>
+                                <Text size="xs" muted>{L.ctxSemanticEffort}</Text>
+                                <Badge tone="neutral">{L.ctxSemanticEffortFixed}</Badge>
                               </Row>
-                              <Text size="xs" muted>{projKey}</Text>
+                            ) : (
                               <Select
-                                label={L.ctxModeLabel}
-                                value={projMode}
-                                options={modeOptions}
-                                onChange={(val) =>
-                                  void callWorker('context.setConfig', {
-                                    projectId: projKey,
-                                    mode: val,
-                                  })
-                                }
+                                label={L.ctxSemanticEffort}
+                                value={pEffortValue ?? 'low'}
+                                options={pEffortUi.efforts.map((e) => ({
+                                  value: e,
+                                  label: e,
+                                }))}
+                                onChange={(val) => setProjDraft({ effort: val })}
                               />
-                              <Switch
-                                label={L.ctxApprovedMigration}
-                                checked={ov?.approvedMigration === true}
-                                disabled={busy}
-                                onChange={(checked) =>
-                                  void callWorker('context.setConfig', {
-                                    projectId: projKey,
-                                    approvedMigration: checked,
-                                  })
-                                }
-                              />
-                              <Switch
-                                label={L.ctxAllowAutoRotation}
-                                checked={ov?.allowAutoRotation === true}
-                                disabled={busy}
-                                onChange={(checked) =>
-                                  void callWorker('context.setConfig', {
-                                    projectId: projKey,
-                                    allowAutoRotation: checked,
-                                  })
-                                }
-                              />
-                              <Separator />
-                              <Select
-                                label={L.ctxSemanticModeLabel}
-                                value={pScMode}
-                                options={[
-                                  { value: 'inherit', label: L.ctxSemanticInherit },
-                                  { value: 'enabled', label: L.ctxSemanticOverrideOn },
-                                  { value: 'disabled', label: L.ctxSemanticOverrideOff },
-                                ]}
-                                onChange={(val) => {
-                                  const nextMode = val as 'inherit' | 'enabled' | 'disabled';
-                                  setProjDraft({ mode: nextMode });
-                                  if (nextMode === 'inherit') {
-                                    void callWorker('context.setConfig', {
-                                      projectId: projKey,
-                                      semanticClassifier: null,
-                                    });
-                                  } else if (nextMode === 'disabled') {
-                                    void callWorker('context.setConfig', {
-                                      projectId: projKey,
-                                      semanticClassifier: {
-                                        enabled: false,
-                                        policy: {
-                                          harness: pHarness,
-                                          provider: pProvider.trim(),
-                                          model: pModel.trim(),
-                                          effort:
-                                            pEffortUi.kind === 'fixed'
-                                              ? null
-                                              : (pEffortValue ?? 'low'),
-                                        },
-                                        maxCallsPerRun: Math.max(
-                                          1,
-                                          Math.min(50, Math.round(Number(pMaxCalls) || 5)),
-                                        ),
-                                      },
-                                    });
-                                  }
-                                }}
-                              />
-                              {pScMode === 'enabled' ? (
-                                <Stack gap="xs">
-                                  <Select
-                                    label={L.ctxSemanticModel}
-                                    value={pModel}
-                                    options={buildModelSelectOptions(pHarness, pModel)}
-                                    onChange={(val) => setProjDraft({ model: val })}
-                                  />
-                                  {pEffortUi.kind === 'fixed' ? (
-                                    <Row justify="between" align="center" wrap>
-                                      <Text size="xs" muted>{L.ctxSemanticEffort}</Text>
-                                      <Badge tone="neutral">{L.ctxSemanticEffortFixed}</Badge>
-                                    </Row>
-                                  ) : (
-                                    <Select
-                                      label={L.ctxSemanticEffort}
-                                      value={pEffortValue ?? 'low'}
-                                      options={pEffortUi.efforts.map((e) => ({
-                                        value: e,
-                                        label: e,
-                                      }))}
-                                      onChange={(val) => setProjDraft({ effort: val })}
-                                    />
-                                  )}
-                                  <Row gap="xs" align="end">
-                                    <Box grow>
-                                      <Input
-                                        label={L.ctxSemanticMaxCalls}
-                                        value={pMaxCalls}
-                                        disabled={busy}
-                                        onChange={(val) => setProjDraft({ maxCalls: val })}
-                                      />
-                                    </Box>
-                                    <Button
-                                      size="xs"
-                                      variant="outline"
-                                      disabled={busy || !pModel.trim()}
-                                      onPress={() => {
-                                        const maxCalls = Math.max(
-                                          1,
-                                          Math.min(50, Math.round(Number(pMaxCalls) || 5)),
-                                        );
-                                        setProjDraft({ maxCalls: String(maxCalls) });
-                                        void callWorker('context.setConfig', {
-                                          projectId: projKey,
-                                          semanticClassifier: {
-                                            enabled: true,
-                                            policy: {
-                                              harness: pHarness,
-                                              provider: pProvider.trim(),
-                                              model: pModel.trim(),
-                                              effort:
-                                                pEffortUi.kind === 'fixed'
-                                                  ? null
-                                                  : (pEffortValue ?? 'low'),
-                                            },
-                                            maxCallsPerRun: maxCalls,
-                                          },
-                                        });
-                                      }}
-                                    >
-                                      {L.ctxSaveBudget}
-                                    </Button>
-                                  </Row>
-                                </Stack>
-                              ) : null}
-                              {mig ? (
-                                <Row justify="between" align="center" wrap>
-                                  <Text size="xs" muted>
-                                    {L.ctxEstSavings}: {mig.estimatedTokenSavings ?? '—'}
-                                  </Text>
-                                  <Text size="xs" muted>
-                                    {L.ctxConflictsLabel}: {mig.conflictsCount}
-                                  </Text>
-                                </Row>
-                              ) : null}
-                              {mig?.lastError ? (
-                                <Text size="xs" tone="warning">{mig.lastError}</Text>
-                              ) : null}
-                              <Row gap="xs" wrap>
-                                <Button
-                                  size="xs"
-                                  variant="outline"
+                            )}
+                            <Row gap="xs" align="end">
+                              <Box grow>
+                                <Input
+                                  label={L.ctxSemanticMaxCalls}
+                                  value={pMaxCalls}
                                   disabled={busy}
-                                  onPress={() =>
-                                    void callWorker('context.runMigrationDryRun', {
-                                      projectRoot: projKey,
-                                    })
-                                  }
-                                >
-                                  {L.ctxDryRunBtn}
-                                </Button>
-                                <Button
-                                  size="xs"
-                                  variant="outline"
-                                  tone="accent"
-                                  disabled={busy || !canApply}
-                                  onPress={() =>
-                                    void callWorker('context.applyMigration', {
-                                      projectRoot: projKey,
-                                    })
-                                  }
-                                >
-                                  {L.ctxApplyBtn}
-                                </Button>
-                                {mig?.backupManifestPath ? (
-                                  <Button
-                                    size="xs"
-                                    variant="outline"
-                                    tone="warning"
-                                    disabled={busy}
-                                    onPress={() =>
-                                      void callWorker('context.rollbackMigration', {
-                                        projectRoot: projKey,
-                                      })
-                                    }
-                                  >
-                                    {L.ctxRollbackBtn}
-                                  </Button>
-                                ) : null}
-                              </Row>
-                            </Stack>
-                          </Box>
-                        );
-                      })
-                    )}
+                                  onChange={(val) => setProjDraft({ maxCalls: val })}
+                                />
+                              </Box>
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                disabled={busy || !pModel.trim()}
+                                onPress={() => {
+                                  const maxCalls = Math.max(
+                                    1,
+                                    Math.min(50, Math.round(Number(pMaxCalls) || 5)),
+                                  );
+                                  setProjDraft({ maxCalls: String(maxCalls) });
+                                  void callWorker('context.setConfig', {
+                                    projectId: projKey,
+                                    semanticClassifier: {
+                                      enabled: true,
+                                      policy: {
+                                        harness: pHarness,
+                                        provider: pProvider.trim(),
+                                        model: pModel.trim(),
+                                        effort:
+                                          pEffortUi.kind === 'fixed'
+                                            ? null
+                                            : (pEffortValue ?? 'low'),
+                                      },
+                                      maxCallsPerRun: maxCalls,
+                                    },
+                                  });
+                                }}
+                              >
+                                {L.ctxSaveBudget}
+                              </Button>
+                            </Row>
+                          </Stack>
+                        ) : null}
+                      </Stack>
+                    </Collapsible>
+                  </Stack>
+                </Box>
+              );
+            };
+
+            return (
+              <Stack gap="sm">
+                {/* 1. OVERVIEW & GUIDE + KPI SUMMARY */}
+                <Card title={L.ctxHeroTitle} description={L.ctxHeroDesc}>
+                  <Stack gap="sm">
+                    <Grid columns={2} gap="xs">
+                      <Box border radius="sm" padding="xs" background="muted">
+                        <Stack gap="none">
+                          <Text size="xs" muted>{L.ctxActiveProjectsKpi}</Text>
+                          <Text weight="semibold" size="sm">
+                            {`${activeProjectCount} / ${primaryProjectKeys.length}`}
+                          </Text>
+                        </Stack>
+                      </Box>
+                      <Box border radius="sm" padding="xs" background="muted">
+                        <Stack gap="none">
+                          <Text size="xs" muted>{L.ctxEstSavings}</Text>
+                          <Text weight="semibold" size="sm" tone={totalEstSavings > 0 ? 'accent' : 'neutral'}>
+                            {`${formatCompactTokens(totalEstSavings)} ${L.ctxTokensUnit}`}
+                          </Text>
+                        </Stack>
+                      </Box>
+                      <Box border radius="sm" padding="xs" background="muted">
+                        <Stack gap="none">
+                          <Text size="xs" muted>{L.ctxZeroChangeSkips}</Text>
+                          <Text weight="semibold" size="sm">
+                            {String(cg?.efficacy.zeroChangeSkips ?? 0)}
+                          </Text>
+                        </Stack>
+                      </Box>
+                      <Box border radius="sm" padding="xs" background="muted">
+                        <Stack gap="none">
+                          <Text size="xs" muted>{L.ctxMonitoringAiCalls}</Text>
+                          <Text weight="semibold" size="sm" tone="success">
+                            {`${cg?.efficacy.monitoringAiCalls ?? 0}`}
+                          </Text>
+                        </Stack>
+                      </Box>
+                    </Grid>
+
+                    <Collapsible
+                      title={L.ctxGuideTitle}
+                      defaultOpen={activeProjectCount === 0}
+                    >
+                      <Stack gap="xs">
+                        <Text size="xs">{L.ctxGuideObs}</Text>
+                        <Text size="xs">{L.ctxGuideDocs}</Text>
+                        <Text size="xs">{L.ctxGuideRot}</Text>
+                      </Stack>
+                    </Collapsible>
                   </Stack>
                 </Card>
 
-                <Card title={L.ctxCoordinatorsCard}>
+                {/* 2. PER-PROJECT DOC CLEANUP & OPT-IN (MAIN ACTION AREA) */}
+                <Card title={L.ctxMigrationCard} description={L.ctxMigrationDesc}>
+                  <Stack gap="sm">
+                    {primaryProjectKeys.length === 0 ? (
+                      <Text size="xs" muted>{L.ctxNoMigrations}</Text>
+                    ) : (
+                      primaryProjectKeys.map(renderProjectCard)
+                    )}
+
+                    {tempWorktreeKeys.length > 0 ? (
+                      <Collapsible
+                        title={`${L.ctxWorkerWorktreesTitle} (${tempWorktreeKeys.length})`}
+                        defaultOpen={false}
+                      >
+                        <Stack gap="xs">
+                          {tempWorktreeKeys.map(renderProjectCard)}
+                        </Stack>
+                      </Collapsible>
+                    ) : null}
+
+                    <Collapsible title={L.ctxOtherFolderTitle} defaultOpen={false}>
+                      <Row gap="xs" align="end">
+                        <Box grow>
+                          <Input
+                            label={L.ctxProjectPathLabel}
+                            value={projectPathDraft}
+                            placeholder="/Volumes/Development/..."
+                            disabled={busy}
+                            onChange={(val) => set(ctxProjectPathAtom, val)}
+                          />
+                        </Box>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={busy || !projectPathDraft.trim()}
+                          onPress={() =>
+                            void callWorker('context.runMigrationDryRun', {
+                              projectRoot: projectPathDraft.trim(),
+                            })
+                          }
+                        >
+                          {L.ctxDryRunBtn}
+                        </Button>
+                      </Row>
+                    </Collapsible>
+                  </Stack>
+                </Card>
+
+                {/* 3. ACTIVE COORDINATORS & LIVE CONTEXT METRICS */}
+                <Card title={L.ctxCoordinatorsCard} description={L.ctxCoordinatorsDesc}>
                   <Stack gap="xs">
                     {(cg?.coordinatorBindings?.length ?? 0) === 0 ? (
                       <Text size="xs" muted>{L.ctxNoCoordinators}</Text>
@@ -3229,20 +2944,31 @@ export default function UsageGuardPanel() {
                       (cg?.coordinatorBindings ?? []).map((b) => {
                         const key = `${b.projectId}::${b.runId}`;
                         const rot = activeRotByProjectRun.get(key) ?? null;
-                        const obs = b.coordinatorSessionId
-                          ? obsBySession.get(b.coordinatorSessionId) ?? null
-                          : null;
+                        const adv = advisoryByProjectRun.get(key) ?? null;
+                        const obs = resolveLiveObsForBinding(b, adv);
                         const coordView = snap.coordinators.find((c) => c.runId === b.runId);
                         const displayLabel = formatProjectDisplayLabel(
                           b.projectId,
                           b.projectName,
                           b.workspaceName,
                         );
+                        const liveTokens = obs?.currentContextTokens ?? adv?.contextTokens ?? null;
                         const occText =
                           obs?.occupancyRatio !== null && obs?.occupancyRatio !== undefined
-                            ? `${Math.round(obs.occupancyRatio * 100)}%`
-                            : '—';
-                        const cacheConf = obs?.cache.confidence ?? 'unknown';
+                            ? `${Math.round(obs.occupancyRatio * 100)}% (${formatCompactTokens(liveTokens)} ${L.ctxTokensUnit})`
+                            : liveTokens !== null
+                              ? `${formatCompactTokens(liveTokens)} ${L.ctxTokensUnit}`
+                              : '—';
+                        const liveCacheRatio = obs?.cache.cacheHitRatio ?? adv?.cacheHitRatio ?? null;
+                        const cacheConf = obs?.cache.confidence ?? (liveCacheRatio !== null ? 'measured' : 'unknown');
+                        const cacheText =
+                          liveCacheRatio !== null
+                            ? `${(liveCacheRatio * 100).toFixed(1)}% (${formatCacheConfidence(cacheConf, lang)})`
+                            : formatCacheConfidence(cacheConf, lang);
+                        const liveCompactions = obs?.compactionCount ?? adv?.compactionCount ?? null;
+                        const liveModel = b.model ?? obs?.correlation.model ?? null;
+                        const liveEffort = b.effort ?? obs?.correlation.effort ?? null;
+
                         const isActiveRot =
                           rot !== null &&
                           rot.phase !== 'committed' &&
@@ -3288,16 +3014,19 @@ export default function UsageGuardPanel() {
                             },
                           });
                         };
+                        const advBadge = adv ? formatAdvisoryAction(adv.action, lang) : null;
 
                         return (
-                          <Box key={key} border radius="sm" padding="sm">
+                          <Box key={key} border radius="md" padding="sm">
                             <Stack gap="xs">
                               <Row justify="between" align="center" wrap>
-                                <Text weight="semibold" size="xs">
+                                <Text weight="semibold" size="sm">
                                   {displayLabel}
                                 </Text>
                                 <Row gap="xs" align="center" wrap>
-                                  <Badge tone="neutral">{`Gen ${b.generation}`}</Badge>
+                                  <Badge tone="neutral">
+                                    {lang === 'ja' ? `第${b.generation}世代` : `Gen ${b.generation}`}
+                                  </Badge>
                                   {originRec ? (
                                     <Badge tone="accent">
                                       {`${L.ctxSwitchOriginBadge}: ${originRec.original.provider}/${originRec.original.model}`}
@@ -3316,184 +3045,215 @@ export default function UsageGuardPanel() {
                                   </Badge>
                                 </Row>
                               </Row>
+
                               <Text size="xs" muted>
                                 {formatProviderName(b.provider, lang)}
-                                {b.model ? ` · ${b.model}` : ''}
+                                {liveModel ? ` · ${liveModel}` : ''}
                                 {b.effortSupport === 'unsupported_fixed'
                                   ? ` (${L.ctxEffortFixedShort})`
-                                  : b.effort
-                                    ? ` (${b.effort})`
+                                  : liveEffort
+                                    ? ` (${liveEffort})`
                                     : ''}
-                                {b.accountFingerprint ? ` · ${b.accountFingerprint}` : ''}
-                                {` · ${coordView?.activeWorkerCount ?? 0} ${L.workerCountLabel}`}
+                                {` · ${L.workerCountLabel} ${coordView?.activeWorkerCount ?? 0}`}
                               </Text>
-                              <Row justify="between" align="center" wrap>
-                                <Text size="xs" muted>
-                                  {L.ctxOccupancyLabel}: {occText}
-                                </Text>
-                                <Badge
-                                  tone={
-                                    cacheConf === 'measured'
-                                      ? 'success'
-                                      : cacheConf === 'estimated'
-                                        ? 'accent'
-                                        : 'neutral'
-                                  }
-                                >
-                                  {`${L.ctxCacheLabel}: ${cacheConf}`}
-                                </Badge>
-                              </Row>
-                              {rot ? (
-                                <Stack gap="none">
-                                  <Row justify="between" align="center" wrap>
-                                    <Text size="xs" muted>
-                                      {`Rot: ${rot.phase}`}
+
+                              <Grid columns={2} gap="xs">
+                                <Box background="muted" radius="sm" padding="xs">
+                                  <Stack gap="none">
+                                    <Text size="xs" muted>{L.ctxOccupancyLabel}</Text>
+                                    <Text size="xs" weight="semibold">{occText}</Text>
+                                  </Stack>
+                                </Box>
+                                <Box background="muted" radius="sm" padding="xs">
+                                  <Stack gap="none">
+                                    <Text size="xs" muted>{L.ctxCacheLabel}</Text>
+                                    <Text
+                                      size="xs"
+                                      weight="semibold"
+                                      tone={cacheConf === 'measured' ? 'success' : 'neutral'}
+                                    >
+                                      {cacheText}
                                     </Text>
-                                    {rot.holdBothGenerations ? (
-                                      <Badge tone="warning">{L.ctxHoldBothWarning}</Badge>
+                                  </Stack>
+                                </Box>
+                              </Grid>
+
+                              {liveCompactions !== null || advBadge ? (
+                                <Row justify="between" align="center" wrap>
+                                  {advBadge ? (
+                                    <Badge tone={advBadge.tone}>{`${L.ctxAdviceLabel}: ${advBadge.label}`}</Badge>
+                                  ) : (
+                                    <Text size="xs" muted> </Text>
+                                  )}
+                                  {liveCompactions !== null ? (
+                                    <Text size="xs" muted>
+                                      {`${L.ctxCompactionsLabel}: ${liveCompactions}${lang === 'ja' ? '回' : ''}`}
+                                    </Text>
+                                  ) : null}
+                                </Row>
+                              ) : null}
+
+                              {adv?.reason ? (
+                                <Text size="xs" muted>{formatAdvisoryReason(adv.reason, lang)}</Text>
+                              ) : null}
+
+                              {rot ? (
+                                <Box border="warning" radius="sm" padding="xs">
+                                  <Stack gap="none">
+                                    <Row justify="between" align="center" wrap>
+                                      <Text size="xs" weight="medium">{`Phase: ${rot.phase}`}</Text>
+                                      {rot.holdBothGenerations ? (
+                                        <Badge tone="warning">{L.ctxHoldBothWarning}</Badge>
+                                      ) : null}
+                                    </Row>
+                                    {rot.blockReason ? (
+                                      <Text size="xs" tone="warning">{rot.blockReason}</Text>
+                                    ) : null}
+                                  </Stack>
+                                </Box>
+                              ) : null}
+
+                              <Collapsible title={L.ctxManualOpsTitle} defaultOpen={isActiveRot}>
+                                <Stack gap="xs">
+                                  <Row gap="xs" wrap>
+                                    {!isActiveRot ? (
+                                      <Button
+                                        size="xs"
+                                        variant="outline"
+                                        disabled={busy}
+                                        onPress={() =>
+                                          void callWorker('context.requestRotation', {
+                                            projectId: b.projectId,
+                                            runId: b.runId,
+                                          })
+                                        }
+                                      >
+                                        {L.ctxRequestRotation}
+                                      </Button>
+                                    ) : null}
+                                    {needsFenceConfirm && rot ? (
+                                      <Button
+                                        size="xs"
+                                        variant="outline"
+                                        tone="warning"
+                                        disabled={busy}
+                                        onPress={() =>
+                                          void callWorker('context.confirmOldFence', {
+                                            rotationId: rot.rotationId,
+                                          })
+                                        }
+                                      >
+                                        {L.ctxConfirmOldFence}
+                                      </Button>
+                                    ) : null}
+                                    {isActiveRot && rot ? (
+                                      <Button
+                                        size="xs"
+                                        variant="ghost"
+                                        tone="danger"
+                                        disabled={busy}
+                                        onPress={() =>
+                                          void callWorker('context.cancelRotation', {
+                                            rotationId: rot.rotationId,
+                                          })
+                                        }
+                                      >
+                                        {L.ctxCancelRotation}
+                                      </Button>
                                     ) : null}
                                   </Row>
-                                  {rot.blockReason ? (
-                                    <Text size="xs" tone="warning">{rot.blockReason}</Text>
+
+                                  {!isActiveRot && b.status === 'active' ? (
+                                    <Stack gap="xs">
+                                      <Separator />
+                                      <Text size="xs" weight="semibold">{L.ctxSwitchManualTitle}</Text>
+                                      <Select
+                                        label={L.ctxSemanticHarness}
+                                        value={mHarness}
+                                        options={harnessOptions}
+                                        onChange={(val) =>
+                                          setMSw({
+                                            harness: val,
+                                            provider: defaultSwitchProviderForHarness(val),
+                                            model: availableModels[val]?.[0]?.id ?? '',
+                                          })
+                                        }
+                                      />
+                                      <Select
+                                        label={L.ctxSemanticProvider}
+                                        value={mProvider}
+                                        options={
+                                          switchProviderOptions.some((o) => o.value === mProvider)
+                                            ? switchProviderOptions
+                                            : [
+                                                { value: mProvider, label: mProvider },
+                                                ...switchProviderOptions,
+                                              ]
+                                        }
+                                        onChange={(val) => setMSw({ provider: val })}
+                                      />
+                                      <Select
+                                        label={L.ctxSemanticModel}
+                                        value={mModel}
+                                        options={buildModelSelectOptions(mHarness, mModel)}
+                                        onChange={(val) => setMSw({ model: val })}
+                                      />
+                                      {mEffortUi.kind === 'fixed' ? (
+                                        <Row justify="between" align="center" wrap>
+                                          <Text size="xs" muted>{L.ctxSemanticEffort}</Text>
+                                          <Badge tone="neutral">{L.ctxSemanticEffortFixed}</Badge>
+                                        </Row>
+                                      ) : (
+                                        <Select
+                                          label={L.ctxSemanticEffort}
+                                          value={mEffort ?? 'medium'}
+                                          options={mEffortUi.efforts.map((e) => ({
+                                            value: e,
+                                            label: e,
+                                          }))}
+                                          onChange={(val) => setMSw({ effort: val })}
+                                        />
+                                      )}
+                                      <Input
+                                        label={L.ctxSwitchAccount}
+                                        value={mAccount}
+                                        disabled={busy}
+                                        onChange={(val) => setMSw({ accountFingerprint: val })}
+                                      />
+                                      <Text size="xs" muted>{L.ctxSwitchAccountHint}</Text>
+                                      <Switch
+                                        label={L.ctxSwitchAllowPayg}
+                                        checked={mAllowPayg}
+                                        disabled={busy}
+                                        onChange={(checked) => setMSw({ allowPayAsYouGo: checked })}
+                                      />
+                                      <Button
+                                        size="xs"
+                                        variant="outline"
+                                        tone="accent"
+                                        disabled={busy || !mModel.trim()}
+                                        onPress={() =>
+                                          void callWorker('context.requestSwitch', {
+                                            projectId: b.projectId,
+                                            runId: b.runId,
+                                            target: {
+                                              harness: mHarness,
+                                              provider: mProvider,
+                                              accountFingerprint: mAccount.trim() || null,
+                                              model: mModel.trim(),
+                                              effort: mEffort,
+                                              minAvailableHeadroomPercent: 0,
+                                              allowPayAsYouGo: mAllowPayg,
+                                            },
+                                          })
+                                        }
+                                      >
+                                        {L.ctxSwitchManualBtn}
+                                      </Button>
+                                    </Stack>
                                   ) : null}
                                 </Stack>
-                              ) : null}
-                              <Row gap="xs" wrap>
-                                {!isActiveRot ? (
-                                  <Button
-                                    size="xs"
-                                    variant="outline"
-                                    disabled={busy}
-                                    onPress={() =>
-                                      void callWorker('context.requestRotation', {
-                                        projectId: b.projectId,
-                                        runId: b.runId,
-                                      })
-                                    }
-                                  >
-                                    {L.ctxRequestRotation}
-                                  </Button>
-                                ) : null}
-                                {needsFenceConfirm && rot ? (
-                                  <Button
-                                    size="xs"
-                                    variant="outline"
-                                    tone="warning"
-                                    disabled={busy}
-                                    onPress={() =>
-                                      void callWorker('context.confirmOldFence', {
-                                        rotationId: rot.rotationId,
-                                      })
-                                    }
-                                  >
-                                    {L.ctxConfirmOldFence}
-                                  </Button>
-                                ) : null}
-                                {isActiveRot && rot ? (
-                                  <Button
-                                    size="xs"
-                                    variant="ghost"
-                                    tone="danger"
-                                    disabled={busy}
-                                    onPress={() =>
-                                      void callWorker('context.cancelRotation', {
-                                        rotationId: rot.rotationId,
-                                      })
-                                    }
-                                  >
-                                    {L.ctxCancelRotation}
-                                  </Button>
-                                ) : null}
-                              </Row>
-                              {!isActiveRot && b.status === 'active' ? (
-                                <Collapsible title={L.ctxSwitchManualTitle} defaultOpen={false}>
-                                  <Stack gap="xs">
-                                    <Select
-                                      label={L.ctxSemanticHarness}
-                                      value={mHarness}
-                                      options={harnessOptions}
-                                      onChange={(val) =>
-                                        setMSw({
-                                          harness: val,
-                                          provider: defaultSwitchProviderForHarness(val),
-                                          model: availableModels[val]?.[0]?.id ?? '',
-                                        })
-                                      }
-                                    />
-                                    <Select
-                                      label={L.ctxSemanticProvider}
-                                      value={mProvider}
-                                      options={
-                                        switchProviderOptions.some((o) => o.value === mProvider)
-                                          ? switchProviderOptions
-                                          : [
-                                              { value: mProvider, label: mProvider },
-                                              ...switchProviderOptions,
-                                            ]
-                                      }
-                                      onChange={(val) => setMSw({ provider: val })}
-                                    />
-                                    <Select
-                                      label={L.ctxSemanticModel}
-                                      value={mModel}
-                                      options={buildModelSelectOptions(mHarness, mModel)}
-                                      onChange={(val) => setMSw({ model: val })}
-                                    />
-                                    {mEffortUi.kind === 'fixed' ? (
-                                      <Row justify="between" align="center" wrap>
-                                        <Text size="xs" muted>{L.ctxSemanticEffort}</Text>
-                                        <Badge tone="neutral">{L.ctxSemanticEffortFixed}</Badge>
-                                      </Row>
-                                    ) : (
-                                      <Select
-                                        label={L.ctxSemanticEffort}
-                                        value={mEffort ?? 'medium'}
-                                        options={mEffortUi.efforts.map((e) => ({
-                                          value: e,
-                                          label: e,
-                                        }))}
-                                        onChange={(val) => setMSw({ effort: val })}
-                                      />
-                                    )}
-                                    <Input
-                                      label={L.ctxSwitchAccount}
-                                      value={mAccount}
-                                      disabled={busy}
-                                      onChange={(val) => setMSw({ accountFingerprint: val })}
-                                    />
-                                    <Text size="xs" muted>{L.ctxSwitchAccountHint}</Text>
-                                    <Switch
-                                      label={L.ctxSwitchAllowPayg}
-                                      checked={mAllowPayg}
-                                      disabled={busy}
-                                      onChange={(checked) => setMSw({ allowPayAsYouGo: checked })}
-                                    />
-                                    <Button
-                                      size="xs"
-                                      variant="outline"
-                                      tone="accent"
-                                      disabled={busy || !mModel.trim()}
-                                      onPress={() =>
-                                        void callWorker('context.requestSwitch', {
-                                          projectId: b.projectId,
-                                          runId: b.runId,
-                                          target: {
-                                            harness: mHarness,
-                                            provider: mProvider,
-                                            accountFingerprint: mAccount.trim() || null,
-                                            model: mModel.trim(),
-                                            effort: mEffort,
-                                            minAvailableHeadroomPercent: 0,
-                                            allowPayAsYouGo: mAllowPayg,
-                                          },
-                                        })
-                                      }
-                                    >
-                                      {L.ctxSwitchManualBtn}
-                                    </Button>
-                                  </Stack>
-                                </Collapsible>
-                              ) : null}
+                              </Collapsible>
                             </Stack>
                           </Box>
                         );
@@ -3502,64 +3262,704 @@ export default function UsageGuardPanel() {
                   </Stack>
                 </Card>
 
-                <Card title={L.ctxSwitchHistoryCard}>
-                  <Stack gap="xs">
-                    {switchHistoryNewest.length === 0 ? (
-                      <Text size="xs" muted>{L.ctxSwitchHistoryEmpty}</Text>
-                    ) : (
-                      switchHistoryNewest.map((entry, i) => {
-                        const outTone =
-                          entry.outcome === 'committed'
-                            ? 'success'
-                            : entry.outcome === 'failed' || entry.outcome === 'blocked'
-                              ? 'danger'
-                              : 'warning';
-                        return (
-                          <Box key={`sw-hist-${entry.at}-${i}`} border radius="sm" padding="xs">
-                            <Stack gap="none">
-                              <Row justify="between" align="center" wrap>
-                                <Row gap="xs" wrap>
-                                  <Badge tone="neutral">
-                                    {L.ctxSwitchTrigLabels[entry.triggerKind]}
-                                  </Badge>
-                                  <Badge tone={outTone}>
-                                    {L.ctxSwitchOutcomeLabels[entry.outcome]}
-                                  </Badge>
-                                  {entry.verificationLevel ? (
-                                    <Badge
-                                      tone={
-                                        entry.verificationLevel === 'verified'
-                                          ? 'success'
-                                          : entry.verificationLevel === 'inferred_only' ||
-                                              entry.verificationLevel === 'unverified'
-                                            ? 'danger'
-                                            : 'warning'
+                {/* 4. GLOBAL DEFAULTS & OPTIONAL CLEANUP AI */}
+                <Card title={L.ctxConfigCard} description={L.ctxConfigDesc}>
+                  <Stack gap="sm">
+                    <Field label={L.ctxModeLabel} description={L.ctxModeDesc}>
+                      <Select
+                        label={L.ctxModeLabel}
+                        labelHidden
+                        value={cgCfg.defaultMode}
+                        options={modeOptions}
+                        onChange={(val) =>
+                          void callWorker('context.setConfig', { defaultMode: val })
+                        }
+                      />
+                    </Field>
+
+                    <Field label={L.ctxBudgetLabel} description={L.ctxBudgetDesc}>
+                      <Row gap="xs" align="center">
+                        <Box grow>
+                          <Input
+                            label={L.ctxBudgetLabel}
+                            labelHidden
+                            value={budgetDraft}
+                            disabled={busy}
+                            onChange={(val) => set(ctxBudgetDraftAtom, val)}
+                          />
+                        </Box>
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={busy}
+                          onPress={() => {
+                            const parsed = Math.max(
+                              1_000,
+                              Math.round(Number(budgetDraft) || cgCfg.softHandoffTokenBudget),
+                            );
+                            set(ctxBudgetDraftAtom, String(parsed));
+                            void callWorker('context.setConfig', {
+                              softHandoffTokenBudget: parsed,
+                            });
+                          }}
+                        >
+                          {L.ctxSaveBudget}
+                        </Button>
+                      </Row>
+                    </Field>
+
+                    <Separator />
+
+                    <Collapsible
+                      title={L.ctxSemanticCard}
+                      description={
+                        scEnabled
+                          ? `${L.ctxSemanticDescOn} (${scModel})`
+                          : L.ctxSemanticDescOff
+                      }
+                      defaultOpen={false}
+                    >
+                      <Stack gap="sm">
+                        <Text size="xs" muted>{L.ctxSemanticHint}</Text>
+                        <Switch
+                          label={L.ctxSemanticEnabled}
+                          checked={scEnabled}
+                          disabled={busy}
+                          onChange={(checked) => set(ctxScEnabledAtom, checked)}
+                        />
+                        <Select
+                          label={L.ctxSemanticHarness}
+                          value={scHarness}
+                          options={harnessOptions}
+                          onChange={(val) => {
+                            set(ctxScHarnessAtom, val);
+                            set(ctxScProviderAtom, defaultProviderForHarness(val));
+                            const firstModel = availableModels[val]?.[0]?.id ?? '';
+                            if (firstModel) set(ctxScModelAtom, firstModel);
+                          }}
+                        />
+                        <Input
+                          label={L.ctxSemanticProvider}
+                          value={scProvider}
+                          disabled={busy}
+                          onChange={(val) => set(ctxScProviderAtom, val)}
+                        />
+                        <Select
+                          label={L.ctxSemanticModel}
+                          value={scModel}
+                          options={buildModelSelectOptions(scHarness, scModel)}
+                          onChange={(val) => set(ctxScModelAtom, val)}
+                        />
+                        <Input
+                          label={L.ctxSemanticCustomModel}
+                          value={scModel}
+                          disabled={busy}
+                          onChange={(val) => set(ctxScModelAtom, val)}
+                        />
+                        {scEffortUi.kind === 'fixed' ? (
+                          <Row justify="between" align="center" wrap>
+                            <Text size="xs" muted>{L.ctxSemanticEffort}</Text>
+                            <Badge tone="neutral">{L.ctxSemanticEffortFixed}</Badge>
+                          </Row>
+                        ) : (
+                          <Select
+                            label={L.ctxSemanticEffort}
+                            value={scEffortValue ?? 'low'}
+                            options={scEffortUi.efforts.map((e) => ({ value: e, label: e }))}
+                            onChange={(val) => set(ctxScEffortAtom, val)}
+                          />
+                        )}
+                        <Input
+                          label={L.ctxSemanticMaxCalls}
+                          value={scMaxCallsDraft}
+                          disabled={busy}
+                          onChange={(val) => set(ctxScMaxCallsAtom, val)}
+                        />
+                        <Button
+                          size="sm"
+                          variant="outline"
+                          disabled={busy || !scModel.trim() || !scProvider.trim()}
+                          onPress={() => {
+                            const maxCalls = Math.max(
+                              1,
+                              Math.min(50, Math.round(Number(scMaxCallsDraft) || 5)),
+                            );
+                            set(ctxScMaxCallsAtom, String(maxCalls));
+                            void callWorker('context.setConfig', {
+                              semanticClassifier: {
+                                enabled: scEnabled,
+                                policy: {
+                                  harness: scHarness,
+                                  provider: scProvider.trim(),
+                                  model: scModel.trim(),
+                                  effort: scEffortUi.kind === 'fixed' ? null : (scEffortValue ?? 'low'),
+                                },
+                                maxCallsPerRun: maxCalls,
+                              },
+                            });
+                          }}
+                        >
+                          {L.ctxSemanticSave}
+                        </Button>
+                      </Stack>
+                    </Collapsible>
+                  </Stack>
+                </Card>
+
+                {/* 5. COORDINATOR AUTO-SWITCHING (USAGE-LINKED, HONEST STATUS + COLLAPSIBLE RULES/HISTORY) */}
+                <Card title={L.ctxSwitchSectionCard} description={L.ctxSwitchSectionDesc}>
+                  <Stack gap="sm">
+                    <Callout tone="neutral" icon="info" title={L.ctxSwitchUpstreamTitle}>
+                      <Text size="xs">{L.ctxSwitchUpstreamBody}</Text>
+                    </Callout>
+
+                    <Collapsible title={L.ctxSwitchUpstreamTechTitle} defaultOpen={false}>
+                      <Stack gap="xs">
+                        <Text size="xs" muted>{L.ctxSwitchUpstreamTechBody}</Text>
+                        {upstreamCaps.length > 0 ? (
+                          <Row gap="xs" wrap>
+                            {upstreamCaps.map((cap) => (
+                              <Badge
+                                key={cap.harness}
+                                tone={cap.productionAutoSwitchStatus === 'ready' ? 'success' : 'warning'}
+                              >
+                                {`${cap.harness}: ${
+                                  cap.productionAutoSwitchStatus === 'ready'
+                                    ? L.ctxSwitchReady
+                                    : L.ctxSwitchBlockedUpstream
+                                }`}
+                              </Badge>
+                            ))}
+                          </Row>
+                        ) : null}
+                      </Stack>
+                    </Collapsible>
+
+                    <Separator />
+
+                    <Collapsible
+                      title={`${L.ctxSwitchRulesCard} (${switchRules.length})`}
+                      description={L.ctxSwitchRulesDesc}
+                      defaultOpen={switchRules.length > 0 || swDraft.open}
+                    >
+                      <Stack gap="sm">
+                        {switchRules.length === 0 ? (
+                          <Text size="xs" muted>{L.ctxSwitchNoRules}</Text>
+                        ) : (
+                          switchRules.map((rule) => (
+                            <Box key={`${rule.scope}:${rule.projectKey ?? 'global'}:${rule.id}`} border radius="sm" padding="sm">
+                              <Stack gap="xs">
+                                <Row justify="between" align="center" wrap>
+                                  <Text weight="semibold" size="xs">{rule.name}</Text>
+                                  <Row gap="xs" wrap>
+                                    <Badge tone="neutral">
+                                      {rule.scope === 'global'
+                                        ? L.ctxSwitchScopeGlobal
+                                        : formatProjectDisplayLabel(rule.projectKey ?? '')}
+                                    </Badge>
+                                    <Badge tone={rule.enabled ? 'success' : 'neutral'}>
+                                      {rule.enabled ? L.ctxSwitchToggleOn : L.ctxSwitchToggleOff}
+                                    </Badge>
+                                  </Row>
+                                </Row>
+                                <Text size="xs" muted>
+                                  {`${rule.source.provider ?? L.ctxSwitchAny}${
+                                    rule.source.harness ? `/${rule.source.harness}` : ''
+                                  } → ${L.ctxSwitchTrigLabels[rule.triggerKind]}${
+                                    rule.thresholdPercent !== null ? ` (${rule.thresholdPercent}%)` : ''
+                                  } → ${rule.candidates.map((c) => `${c.provider}/${c.model}`).join(', ')}`}
+                                </Text>
+                                <Row justify="between" align="center" wrap>
+                                  <Row gap="xs" wrap>
+                                    {rule.autoReturnToOriginal ? (
+                                      <Badge tone="accent">{`${L.ctxSwitchAutoReturn} ≤${rule.returnMaxUsedPercent}%`}</Badge>
+                                    ) : null}
+                                    <Badge tone="neutral">{`${Math.round(rule.cooldownMs / 60_000)}m`}</Badge>
+                                  </Row>
+                                  <Row gap="xs" wrap>
+                                    <Button
+                                      size="xs"
+                                      variant="outline"
+                                      disabled={busy}
+                                      onPress={() =>
+                                        void callWorker('context.saveSwitchRule', {
+                                          ...rule,
+                                          enabled: !rule.enabled,
+                                        })
                                       }
                                     >
-                                      {L.ctxSwitchVerifyLabels[entry.verificationLevel]}
-                                    </Badge>
-                                  ) : null}
+                                      {rule.enabled ? L.ctxSwitchToggleOff : L.ctxSwitchToggleOn}
+                                    </Button>
+                                    <Button
+                                      size="xs"
+                                      variant="outline"
+                                      disabled={busy}
+                                      onPress={() => set(ctxSwitchRuleDraftAtom, loadRuleIntoDraft(rule))}
+                                    >
+                                      {L.ctxSwitchEditRule}
+                                    </Button>
+                                    <Button
+                                      size="xs"
+                                      variant="ghost"
+                                      tone="danger"
+                                      disabled={busy}
+                                      onPress={() =>
+                                        void callWorker('context.deleteSwitchRule', {
+                                          ruleId: rule.id,
+                                          scope: rule.scope,
+                                          projectKey: rule.projectKey,
+                                        })
+                                      }
+                                    >
+                                      {L.ctxSwitchDeleteRule}
+                                    </Button>
+                                  </Row>
                                 </Row>
-                                <Text size="xs" muted>{formatDateTime(entry.at)}</Text>
+                              </Stack>
+                            </Box>
+                          ))
+                        )}
+
+                        {!swDraft.open ? (
+                          <Button
+                            size="sm"
+                            icon="add"
+                            variant="outline"
+                            disabled={busy}
+                            onPress={() =>
+                              set(ctxSwitchRuleDraftAtom, {
+                                ...EMPTY_SWITCH_RULE_DRAFT,
+                                open: true,
+                                projectKey: primaryProjectKeys[0] ?? allProjectKeys[0] ?? '',
+                                candidates: [
+                                  {
+                                    ...DEFAULT_SWITCH_CANDIDATE,
+                                    model: availableModels['codex']?.[0]?.id ?? '',
+                                  },
+                                ],
+                              })
+                            }
+                          >
+                            {L.ctxSwitchAddRule}
+                          </Button>
+                        ) : (
+                          <Box border radius="sm" padding="sm">
+                            <Stack gap="xs">
+                              <Input
+                                label={L.ctxSwitchRuleName}
+                                value={swDraft.name}
+                                disabled={busy}
+                                onChange={(val) => setSwDraft({ name: val })}
+                              />
+                              <Switch
+                                label={L.ctxSwitchRuleEnabled}
+                                checked={swDraft.enabled}
+                                disabled={busy}
+                                onChange={(checked) => setSwDraft({ enabled: checked })}
+                              />
+                              <Select
+                                label={L.ctxSwitchScope}
+                                value={swDraft.scope}
+                                options={[
+                                  { value: 'global', label: L.ctxSwitchScopeGlobal },
+                                  { value: 'project', label: L.ctxSwitchScopeProject },
+                                ]}
+                                onChange={(val) =>
+                                  setSwDraft({
+                                    scope: val === 'project' ? 'project' : 'global',
+                                    projectKey: swDraft.projectKey || primaryProjectKeys[0] || '',
+                                  })
+                                }
+                              />
+                              {swDraft.scope === 'project' ? (
+                                <Select
+                                  label={L.ctxSwitchProject}
+                                  value={swDraft.projectKey}
+                                  options={allProjectKeys.map((pk) => ({
+                                    value: pk,
+                                    label: formatProjectDisplayLabel(pk),
+                                  }))}
+                                  onChange={(val) => setSwDraft({ projectKey: val })}
+                                />
+                              ) : null}
+                              <Select
+                                label={L.ctxSwitchSrcProvider}
+                                value={swDraft.srcProvider}
+                                options={[
+                                  { value: '', label: L.ctxSwitchAny },
+                                  ...switchProviderOptions,
+                                ]}
+                                onChange={(val) => setSwDraft({ srcProvider: val })}
+                              />
+                              <Select
+                                label={L.ctxSwitchSrcHarness}
+                                value={swDraft.srcHarness}
+                                options={[{ value: '', label: L.ctxSwitchAny }, ...harnessOptions]}
+                                onChange={(val) => setSwDraft({ srcHarness: val })}
+                              />
+                              <Input
+                                label={L.ctxSwitchSrcModel}
+                                value={swDraft.srcModel}
+                                placeholder={L.ctxSwitchAny}
+                                disabled={busy}
+                                onChange={(val) => setSwDraft({ srcModel: val })}
+                              />
+                              <Input
+                                label={L.ctxSwitchSrcAccount}
+                                value={swDraft.srcAccount}
+                                placeholder={L.ctxSwitchAny}
+                                disabled={busy}
+                                onChange={(val) => setSwDraft({ srcAccount: val })}
+                              />
+                              <Select
+                                label={L.ctxSwitchTrigger}
+                                value={swDraft.triggerKind}
+                                options={triggerOptions}
+                                onChange={(val) =>
+                                  setSwDraft({ triggerKind: val as SwitchTriggerKind })
+                                }
+                              />
+                              <Select
+                                label={L.ctxSwitchQuotaWindow}
+                                value={swDraft.quotaKey}
+                                options={[
+                                  { value: '', label: L.ctxSwitchAny },
+                                  ...liveQuotaWindowOptions,
+                                ]}
+                                onChange={(val) => setSwDraft({ quotaKey: val })}
+                              />
+                              {swDraft.triggerKind === 'usage_threshold' ||
+                              swDraft.triggerKind === 'context_pressure' ? (
+                                <Input
+                                  label={L.ctxSwitchThreshold}
+                                  value={swDraft.thresholdPercent}
+                                  disabled={busy}
+                                  onChange={(val) => setSwDraft({ thresholdPercent: val })}
+                                />
+                              ) : null}
+
+                              <Separator />
+                              <Text weight="semibold" size="xs">{L.ctxSwitchCandidates}</Text>
+                              {swDraft.candidates.map((cand, idx) => {
+                                const candEffortUi = resolveEffortUi(cand.harness, cand.model);
+                                const updateCand = (patch: Partial<SwitchCandidateDraft>) => {
+                                  const next = swDraft.candidates.map((c, i) =>
+                                    i === idx ? { ...c, ...patch } : c,
+                                  );
+                                  setSwDraft({ candidates: next });
+                                };
+                                const moveCand = (delta: number) => {
+                                  const targetIdx = idx + delta;
+                                  if (targetIdx < 0 || targetIdx >= swDraft.candidates.length) return;
+                                  const next = [...swDraft.candidates];
+                                  const [moved] = next.splice(idx, 1);
+                                  if (!moved) return;
+                                  next.splice(targetIdx, 0, moved);
+                                  setSwDraft({ candidates: next });
+                                };
+                                return (
+                                  <Box key={`cand-${idx}`} border radius="sm" padding="xs">
+                                    <Stack gap="xs">
+                                      <Row justify="between" align="center" wrap>
+                                        <Badge tone="neutral">{`#${idx + 1}`}</Badge>
+                                        <Row gap="xs">
+                                          <Button
+                                            size="xs"
+                                            variant="ghost"
+                                            disabled={busy || idx === 0}
+                                            onPress={() => moveCand(-1)}
+                                          >
+                                            {L.ctxSwitchMoveUp}
+                                          </Button>
+                                          <Button
+                                            size="xs"
+                                            variant="ghost"
+                                            disabled={busy || idx === swDraft.candidates.length - 1}
+                                            onPress={() => moveCand(1)}
+                                          >
+                                            {L.ctxSwitchMoveDown}
+                                          </Button>
+                                          <Button
+                                            size="xs"
+                                            variant="ghost"
+                                            tone="danger"
+                                            disabled={busy || swDraft.candidates.length <= 1}
+                                            onPress={() =>
+                                              setSwDraft({
+                                                candidates: swDraft.candidates.filter((_, i) => i !== idx),
+                                              })
+                                            }
+                                          >
+                                            {L.ctxSwitchRemove}
+                                          </Button>
+                                        </Row>
+                                      </Row>
+                                      <Select
+                                        label={L.ctxSemanticHarness}
+                                        value={cand.harness}
+                                        options={harnessOptions}
+                                        onChange={(val) => {
+                                          const firstModel = availableModels[val]?.[0]?.id ?? '';
+                                          updateCand({
+                                            harness: val,
+                                            provider: defaultSwitchProviderForHarness(val),
+                                            model: firstModel,
+                                          });
+                                        }}
+                                      />
+                                      <Select
+                                        label={L.ctxSemanticProvider}
+                                        value={cand.provider}
+                                        options={
+                                          switchProviderOptions.some((o) => o.value === cand.provider)
+                                            ? switchProviderOptions
+                                            : [
+                                                { value: cand.provider, label: cand.provider },
+                                                ...switchProviderOptions,
+                                              ]
+                                        }
+                                        onChange={(val) => updateCand({ provider: val })}
+                                      />
+                                      <Select
+                                        label={L.ctxSemanticModel}
+                                        value={cand.model}
+                                        options={buildModelSelectOptions(cand.harness, cand.model)}
+                                        onChange={(val) => updateCand({ model: val })}
+                                      />
+                                      {candEffortUi.kind === 'fixed' ? (
+                                        <Row justify="between" align="center" wrap>
+                                          <Text size="xs" muted>{L.ctxSemanticEffort}</Text>
+                                          <Badge tone="neutral">{L.ctxSemanticEffortFixed}</Badge>
+                                        </Row>
+                                      ) : (
+                                        <Select
+                                          label={L.ctxSemanticEffort}
+                                          value={
+                                            candEffortUi.efforts.includes(cand.effort)
+                                              ? cand.effort
+                                              : (candEffortUi.efforts[0] ?? 'medium')
+                                          }
+                                          options={candEffortUi.efforts.map((e) => ({
+                                            value: e,
+                                            label: e,
+                                          }))}
+                                          onChange={(val) => updateCand({ effort: val })}
+                                        />
+                                      )}
+                                      <Input
+                                        label={L.ctxSwitchAccount}
+                                        value={cand.accountFingerprint}
+                                        disabled={busy}
+                                        onChange={(val) => updateCand({ accountFingerprint: val })}
+                                      />
+                                      <Text size="xs" muted>{L.ctxSwitchAccountHint}</Text>
+                                      <Input
+                                        label={L.ctxSwitchMinHeadroom}
+                                        value={cand.minAvailableHeadroomPercent}
+                                        disabled={busy}
+                                        onChange={(val) =>
+                                          updateCand({ minAvailableHeadroomPercent: val })
+                                        }
+                                      />
+                                      <Switch
+                                        label={L.ctxSwitchAllowPayg}
+                                        checked={cand.allowPayAsYouGo}
+                                        disabled={busy}
+                                        onChange={(checked) =>
+                                          updateCand({ allowPayAsYouGo: checked })
+                                        }
+                                      />
+                                    </Stack>
+                                  </Box>
+                                );
+                              })}
+                              <Button
+                                size="xs"
+                                variant="outline"
+                                disabled={busy}
+                                onPress={() =>
+                                  setSwDraft({
+                                    candidates: [
+                                      ...swDraft.candidates,
+                                      {
+                                        ...DEFAULT_SWITCH_CANDIDATE,
+                                        model: availableModels['codex']?.[0]?.id ?? '',
+                                      },
+                                    ],
+                                  })
+                                }
+                              >
+                                {L.ctxSwitchAddCandidate}
+                              </Button>
+
+                              <Separator />
+                              <Switch
+                                label={L.ctxSwitchAutoReturn}
+                                checked={swDraft.autoReturnToOriginal}
+                                disabled={busy}
+                                onChange={(checked) => setSwDraft({ autoReturnToOriginal: checked })}
+                              />
+                              <Input
+                                label={L.ctxSwitchReturnMaxUsed}
+                                value={swDraft.returnMaxUsedPercent}
+                                disabled={busy}
+                                onChange={(val) => setSwDraft({ returnMaxUsedPercent: val })}
+                              />
+                              <Input
+                                label={L.ctxSwitchCooldownMin}
+                                value={swDraft.cooldownMin}
+                                disabled={busy}
+                                onChange={(val) => setSwDraft({ cooldownMin: val })}
+                              />
+                              <Row gap="xs" wrap>
+                                <Button
+                                  size="sm"
+                                  tone="accent"
+                                  disabled={busy || !canSaveSwitchRule}
+                                  onPress={() => {
+                                    const ruleId = swDraft.id ?? `rule_${Date.now()}`;
+                                    const threshold =
+                                      swDraft.triggerKind === 'usage_threshold' ||
+                                      swDraft.triggerKind === 'context_pressure'
+                                        ? Math.min(100, Math.max(1, Number(swDraft.thresholdPercent) || 80))
+                                        : null;
+                                    const candidates: SwitchTargetProfile[] = swDraft.candidates.map(
+                                      (c) => {
+                                        const eUi = resolveEffortUi(c.harness, c.model);
+                                        const effort =
+                                          eUi.kind === 'fixed'
+                                            ? null
+                                            : eUi.efforts.includes(c.effort)
+                                              ? c.effort
+                                              : (eUi.efforts[0] ?? 'medium');
+                                        return {
+                                          harness: c.harness.trim(),
+                                          provider: c.provider.trim(),
+                                          accountFingerprint: c.accountFingerprint.trim() || null,
+                                          model: c.model.trim(),
+                                          effort,
+                                          minAvailableHeadroomPercent: Math.min(
+                                            100,
+                                            Math.max(0, Number(c.minAvailableHeadroomPercent) || 0),
+                                          ),
+                                          allowPayAsYouGo: c.allowPayAsYouGo,
+                                        };
+                                      },
+                                    );
+                                    const payload: CoordinatorSwitchRule = {
+                                      id: ruleId,
+                                      name: swDraft.name.trim(),
+                                      enabled: swDraft.enabled,
+                                      scope: swDraft.scope,
+                                      projectKey:
+                                        swDraft.scope === 'project'
+                                          ? swDraft.projectKey.trim() || null
+                                          : null,
+                                      source: {
+                                        provider: swDraft.srcProvider.trim() || null,
+                                        harness: swDraft.srcHarness.trim() || null,
+                                        model: swDraft.srcModel.trim() || null,
+                                        accountFingerprint: swDraft.srcAccount.trim() || null,
+                                      },
+                                      triggerKind: swDraft.triggerKind,
+                                      quotaKey: swDraft.quotaKey.trim() || null,
+                                      thresholdPercent: threshold,
+                                      candidates,
+                                      autoReturnToOriginal: swDraft.autoReturnToOriginal,
+                                      returnMaxUsedPercent: Math.min(
+                                        100,
+                                        Math.max(0, Number(swDraft.returnMaxUsedPercent) || 40),
+                                      ),
+                                      cooldownMs: Math.max(0, (Number(swDraft.cooldownMin) || 0) * 60_000),
+                                      maxConsecutiveFailures: 2,
+                                      maxSwitchesPerWindow: 4,
+                                    };
+                                    set(ctxSwitchRuleDraftAtom, EMPTY_SWITCH_RULE_DRAFT);
+                                    void callWorker('context.saveSwitchRule', payload);
+                                  }}
+                                >
+                                  {L.ctxSwitchSaveRule}
+                                </Button>
+                                <Button
+                                  size="sm"
+                                  variant="ghost"
+                                  disabled={busy}
+                                  onPress={() => set(ctxSwitchRuleDraftAtom, EMPTY_SWITCH_RULE_DRAFT)}
+                                >
+                                  {L.ctxSwitchCancel}
+                                </Button>
                               </Row>
-                              <Text size="xs">
-                                {`${entry.fromTarget.provider}/${entry.fromTarget.model ?? '—'} → ${entry.toTarget.provider}/${entry.toTarget.model ?? '—'}`}
-                              </Text>
-                              <Text size="xs" muted>{entry.reason}</Text>
                             </Stack>
                           </Box>
-                        );
-                      })
-                    )}
+                        )}
+                      </Stack>
+                    </Collapsible>
+
+                    <Separator />
+
+                    <Collapsible
+                      title={`${L.ctxSwitchHistoryCard} (${switchHistoryNewest.length})`}
+                      defaultOpen={false}
+                    >
+                      <Stack gap="xs">
+                        {switchHistoryNewest.length === 0 ? (
+                          <Text size="xs" muted>{L.ctxSwitchHistoryEmpty}</Text>
+                        ) : (
+                          switchHistoryNewest.map((entry, i) => {
+                            const outTone =
+                              entry.outcome === 'committed'
+                                ? 'success'
+                                : entry.outcome === 'failed' || entry.outcome === 'blocked'
+                                  ? 'danger'
+                                  : 'warning';
+                            return (
+                              <Box key={`sw-hist-${entry.at}-${i}`} border radius="sm" padding="xs">
+                                <Stack gap="none">
+                                  <Row justify="between" align="center" wrap>
+                                    <Row gap="xs" wrap>
+                                      <Badge tone="neutral">
+                                        {L.ctxSwitchTrigLabels[entry.triggerKind]}
+                                      </Badge>
+                                      <Badge tone={outTone}>
+                                        {L.ctxSwitchOutcomeLabels[entry.outcome]}
+                                      </Badge>
+                                      {entry.verificationLevel ? (
+                                        <Badge
+                                          tone={
+                                            entry.verificationLevel === 'verified'
+                                              ? 'success'
+                                              : entry.verificationLevel === 'inferred_only' ||
+                                                  entry.verificationLevel === 'unverified'
+                                                ? 'danger'
+                                                : 'warning'
+                                          }
+                                        >
+                                          {L.ctxSwitchVerifyLabels[entry.verificationLevel]}
+                                        </Badge>
+                                      ) : null}
+                                    </Row>
+                                    <Text size="xs" muted>{formatDateTime(entry.at)}</Text>
+                                  </Row>
+                                  <Text size="xs">
+                                    {`${entry.fromTarget.provider}/${entry.fromTarget.model ?? '—'} → ${entry.toTarget.provider}/${entry.toTarget.model ?? '—'}`}
+                                  </Text>
+                                  <Text size="xs" muted>{entry.reason}</Text>
+                                </Stack>
+                              </Box>
+                            );
+                          })
+                        )}
+                      </Stack>
+                    </Collapsible>
                   </Stack>
                 </Card>
               </Stack>
             );
-          })()}
-        </Tab>
+          })()
+      ) : null}
 
-        {/* TAB 5: RESPONSIVE SUPPORT MATRIX (NO CLIPPING AT 250px) */}
-        <Tab value="matrix" label={L.tabMatrix}>
+      {/* TAB 5: RESPONSIVE SUPPORT MATRIX (NO CLIPPING AT 250px) */}
+      {tab === 'matrix' ? (
           <Stack gap="sm">
             <Callout tone="neutral">{L.matrixNote}</Callout>
             <Stack gap="xs">
@@ -3631,10 +4031,10 @@ export default function UsageGuardPanel() {
               ))}
             </Stack>
           </Stack>
-        </Tab>
+      ) : null}
 
-        {/* TAB 5: AUDIT LOG */}
-        <Tab value="audit" label={L.tabAudit}>
+      {/* TAB 6: AUDIT LOG */}
+      {tab === 'audit' ? (
           <Stack gap="sm">
             <Row justify="between" align="center">
               <Text weight="semibold" size="sm">{L.auditCard}</Text>
@@ -3695,8 +4095,7 @@ export default function UsageGuardPanel() {
               </Stack>
             )}
           </Stack>
-        </Tab>
-      </Tabs>
+      ) : null}
     </Stack>
   );
 }
