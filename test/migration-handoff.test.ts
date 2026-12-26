@@ -1370,3 +1370,47 @@ test('P1 Bug 1d: PHASE1_VALIDATION.md (>24KB, 10 dated sections) archives oldest
     await rm(base, { recursive: true, force: true });
   }
 });
+
+test('Pilot Bug #5 & #6: migration ignores pre-existing managed docs/HANDOFF.md and renderCoordinatorHandoff bounds 371 archived links under soft budget', async () => {
+  // Bug #6: 371 archived completed tasks stay well under 8,000-token soft budget
+  const bigState = makeBaseState(371);
+  const rendered = renderCoordinatorHandoff(bigState, { maxCompletedInline: 0 });
+  assert.equal(rendered.archivedCompletedItems.length, 371);
+  assert.equal(rendered.overBudget, false);
+  assert.ok(rendered.approxTokens < 3_000, `Expected compact handoff (<3000 tokens), got ${rendered.approxTokens}`);
+  assert.match(rendered.content, /\.\.\.and 356 earlier archived item\(s\) preserved in \[docs\/archive\/completed-tasks\.md\]/);
+  assert.match(rendered.content, /Completed Task 371/);
+
+  // Bug #5: Pre-existing Usage Guard-managed docs/HANDOFF.md does not cause conflicting duplicate writes during migration
+  const base = await mkdtemp(path.join(os.tmpdir(), 'ug-mig-pilot-bug5-'));
+  try {
+    await mkdir(path.join(base, 'docs'), { recursive: true });
+    await writeFile(
+      path.join(base, 'docs', 'HANDOFF.md'),
+      `<!-- usage-guard:generated-handoff -->\n${rendered.content}`,
+      'utf8',
+    );
+    await writeFile(
+      path.join(base, 'docs', 'NOTES.md'),
+      '# Notes\n\n## [x] Completed Legacy Setup\n' + 'Legacy setup log line '.repeat(80) + '\n',
+      'utf8',
+    );
+
+    const inv = await scanProjectInventory(base);
+    const plan = await buildMigrationDryRunPlan(inv);
+    // Live Usage Guard-managed docs/HANDOFF.md must be preserved untouched (0 conflicting writes!)
+    const handoffWrites = plan.actions.filter(
+      (a) => a.targetPath === 'docs/HANDOFF.md' && a.plannedContent !== undefined,
+    );
+    assert.equal(handoffWrites.length, 0);
+
+    const applied = await applyMigrationPlan(plan, { approved: true });
+    assert.equal(applied.ok, true);
+    assert.equal(
+      await readFile(path.join(base, 'docs', 'HANDOFF.md'), 'utf8'),
+      `<!-- usage-guard:generated-handoff -->\n${rendered.content}`,
+    );
+  } finally {
+    await rm(base, { recursive: true, force: true });
+  }
+});

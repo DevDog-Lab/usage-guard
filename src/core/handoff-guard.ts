@@ -265,11 +265,23 @@ function composeDynamicCoordinatorBody(
       : ['- (none inline)']),
   ];
 
+const MAX_INLINE_ARCHIVED_POINTERS = 15;
+
   if (archivedCompleted.length > 0) {
     lines.push('');
     lines.push(`### Archived Completed Items (${archivedCompleted.length})`);
     const target = archivePath ?? state.archivePath ?? 'docs/archive/completed-tasks.md';
-    for (const item of archivedCompleted) {
+    const visibleArchived =
+      archivedCompleted.length > MAX_INLINE_ARCHIVED_POINTERS
+        ? archivedCompleted.slice(-MAX_INLINE_ARCHIVED_POINTERS)
+        : archivedCompleted;
+    const omittedArchivedCount = archivedCompleted.length - visibleArchived.length;
+    if (omittedArchivedCount > 0) {
+      lines.push(
+        `- ...and ${omittedArchivedCount} earlier archived item(s) preserved in [${target}](${target}).`,
+      );
+    }
+    for (const item of visibleArchived) {
       const commitSuffix = item.commit ? ` (${item.commit})` : '';
       lines.push(`- [${item.title}](${target}#${slugifyHeading(item.id + ' ' + item.title)})${commitSuffix}`);
     }

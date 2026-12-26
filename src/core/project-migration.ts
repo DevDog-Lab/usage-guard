@@ -2079,8 +2079,27 @@ export async function buildMigrationDryRunPlan(
     }
   };
 
+  const requestedHandoffPath = handoffPath;
   indexPath = await checkOwnedTarget(indexPath, GENERATED_INDEX_MARKER, 'docs/USAGE_GUARD_DOC_INDEX.md', 'index');
   handoffPath = await checkOwnedTarget(handoffPath, GENERATED_HANDOFF_MARKER, 'docs/USAGE_GUARD_HANDOFF.md', 'handoff');
+  const existingOwnedHandoffOnDisk =
+    handoffPath === requestedHandoffPath && expectedFiles[handoffPath]?.exists === true;
+  if (existingOwnedHandoffOnDisk) {
+    preservedExistingConventions.push(`Preserved live Usage Guard-managed handoff: ${handoffPath}`);
+  }
+
+  const isGeneratedManagedSource = (relPath: string, content?: string | null): boolean => {
+    if (relPath === indexPath || relPath === handoffPath) return true;
+    if (
+      content &&
+      (content.includes(GENERATED_HANDOFF_MARKER) ||
+        content.includes(GENERATED_INDEX_MARKER) ||
+        content.includes(GENERATED_ARCHIVE_MARKER))
+    ) {
+      return true;
+    }
+    return false;
+  };
 
   // Record symlink warnings transparently
   for (const w of inventory.warnings) {
@@ -2099,12 +2118,12 @@ export async function buildMigrationDryRunPlan(
   // 1. Archive completed sections from non-instruction bloated docs (write archive file + schedule source compaction)
   const completedArchivedRangesByPath = new Map<string, { startLine: number; endLine: number }[]>();
   for (const f of inventory.files) {
-    if (f.category === 'archive' || isProtectedInstructionFile(f)) continue;
+    if (f.category === 'archive' || isProtectedInstructionFile(f) || isGeneratedManagedSource(f.path)) continue;
     const completedTokens = f.completedSections.reduce((s, sec) => s + sec.approxTokens, 0);
     if (f.completedSections.length === 0 || completedTokens < minArchiveTokens) continue;
 
     const originalContent = await getFileContent(f.path);
-    if (originalContent === null) continue;
+    if (originalContent === null || isGeneratedManagedSource(f.path, originalContent)) continue;
     const archiveName = makeArchiveFileName(f.path);
     const archiveTarget = path.posix.join(archiveDir, archiveName);
 
@@ -2137,13 +2156,18 @@ export async function buildMigrationDryRunPlan(
 
   // 1d. Archive older dated historical log sections from bloated validation/progress/status/log ledgers (>24KB, >=8 dated sections, keep newest 5)
   for (const f of inventory.files) {
-    if (f.category === 'archive' || isProtectedInstructionFile(f) || isBundledCopyPath(f.path)) {
+    if (
+      f.category === 'archive' ||
+      isProtectedInstructionFile(f) ||
+      isBundledCopyPath(f.path) ||
+      isGeneratedManagedSource(f.path)
+    ) {
       continue;
     }
     if (f.bytes < HISTORICAL_LOG_MIN_BYTES) continue;
 
     const originalContent = await getFileContent(f.path);
-    if (originalContent === null) continue;
+    if (originalContent === null || isGeneratedManagedSource(f.path, originalContent)) continue;
     const archiveName = makeHistoryArchiveFileName(f.path);
     const archiveTarget = path.posix.join(archiveDir, archiveName);
     const excludedRanges = completedArchivedRangesByPath.get(f.path) ?? [];
@@ -2249,11 +2273,15 @@ export async function buildMigrationDryRunPlan(
         .join('\n')
         .trim();
 
-      // NEVER modify boot/instruction files or archive files.
-      if (isProtectedInstructionFile(secFile) || secFile.category === 'archive') {
+      // NEVER modify boot/instruction files, archive files, or Usage Guard-managed generated docs.
+      if (
+        isProtectedInstructionFile(secFile) ||
+        secFile.category === 'archive' ||
+        isGeneratedManagedSource(secFile.path, secContent)
+      ) {
         ambiguousLocations.push({
           loc,
-          reason: `Protected or archive document (${secFile.path}) cannot be auto-deduplicated`,
+          reason: `Protected, archive, or managed generated document (${secFile.path}) cannot be auto-deduplicated`,
           blockText,
         });
         continue;
@@ -2515,7 +2543,7 @@ export async function buildMigrationDryRunPlan(
 
   for (const relPath of [...modifiedSourceTargets].sort()) {
     const file = filesByPath.get(relPath);
-    if (!file || isProtectedInstructionFile(file) || file.category === 'archive') continue;
+    if (!file || isProtectedInstructionFile(file) || file.category === 'archive' || isGeneratedManagedSource(relPath)) continue;
     const originalContent = await getFileContent(relPath);
     if (originalContent === null) continue;
 
@@ -2608,21 +2636,23 @@ export async function buildMigrationDryRunPlan(
     plannedContent: renderIndexMarkdown(inventory, allowedTargets),
   });
 
-  // Generate concise startup handoff
-  actions.push({
-    id: 'generate_handoff',
-    kind: 'generate_handoff',
-    sourcePaths: inventory.files.map((f) => f.path),
-    targetPath: handoffPath,
-    reason: 'Generate concise startup handoff with stable static prefix and links to critical sections.',
-    estimatedTokenSavings: 0,
-    reversible: true,
-    preservesOriginals: true,
-    referencesToPreserve: inventory.files.flatMap((f) =>
-      f.criticalSections.map((h) => `${f.path}#${slugifyHeading(h)}`),
-    ),
-    plannedContent: renderStartupHandoffMarkdown(inventory, archiveTargetPaths, conflicts, allowedTargets, indexPath),
-  });
+  // Generate concise startup handoff ONLY when a live Usage Guard-managed handoff is not already present
+  if (!existingOwnedHandoffOnDisk) {
+    actions.push({
+      id: 'generate_handoff',
+      kind: 'generate_handoff',
+      sourcePaths: inventory.files.map((f) => f.path),
+      targetPath: handoffPath,
+      reason: 'Generate concise startup handoff with stable static prefix and links to critical sections.',
+      estimatedTokenSavings: 0,
+      reversible: true,
+      preservesOriginals: true,
+      referencesToPreserve: inventory.files.flatMap((f) =>
+        f.criticalSections.map((h) => `${f.path}#${slugifyHeading(h)}`),
+      ),
+      plannedContent: renderStartupHandoffMarkdown(inventory, archiveTargetPaths, conflicts, allowedTargets, indexPath),
+    });
+  }
 
   // Record explicit presence + SHA-256 preconditions for ALL target paths (including absent files!)
   for (const targetRel of [indexPath, handoffPath, ...archiveTargetPaths]) {
@@ -2921,7 +2951,13 @@ export async function applyMigrationPlan(
     }
 
     // 2b. Verify critical section preservation BEFORE staging or swapping any modified source file
+    const generatedOnlyTargets = new Set(
+      plan.actions
+        .filter((a) => a.kind === 'generate_index' || a.kind === 'generate_handoff')
+        .map((a) => a.targetPath),
+    );
     for (const [relTarget, plannedContent] of plannedWrites) {
+      if (generatedOnlyTargets.has(relTarget)) continue;
       const invFile = invFilesByPath.get(relTarget);
       if (!invFile || invFile.category === 'archive') continue;
       const targetAbs = validatedTargets.get(relTarget)!;
