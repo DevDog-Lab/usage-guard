@@ -144,7 +144,9 @@ import { evaluateQuotaLatch } from './core/quota-latch.ts';
 import { findNextScheduleTransition, validateScheduleRule } from './core/schedule.ts';
 import {
   isEligibleStandaloneChat,
+  isWaitingForUsageGuardResume,
   reconcileStandaloneChats,
+  STANDALONE_RESUME_PROMPT,
   STANDALONE_STOP_PROMPT,
   type TrackedStandaloneChat,
 } from './core/standalone-chat.ts';
@@ -7320,6 +7322,33 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         }
         const res = await orchBridge.sendAgentMessage(sessionId, STANDALONE_STOP_PROMPT, { now: true });
         const label = (typeof req.projectName === 'string' && req.projectName) || sessionId;
+        if (res.ok) {
+          const now = Date.now();
+          const meta = latestStandaloneChats.find((c) => c.sessionId === sessionId);
+          const prev = (state.trackedStandaloneChats ?? {})[sessionId];
+          state = {
+            ...state,
+            trackedStandaloneChats: {
+              ...(state.trackedStandaloneChats ?? {}),
+              [sessionId]: {
+                sessionId,
+                repo: meta?.projectName ?? prev?.repo ?? (typeof req.projectName === 'string' ? req.projectName : null),
+                workspace: meta?.workspaceName ?? prev?.workspace ?? null,
+                worktreeId: meta?.worktreeId ?? prev?.worktreeId ?? null,
+                title: meta?.threadTitle ?? prev?.title ?? null,
+                agent: meta?.agent ?? prev?.agent ?? null,
+                stopSentAt: prev?.stopSentAt ?? now,
+                stopConfirmedAt: meta?.state === 'done' ? now : null,
+                stopAttempts: (prev?.stopAttempts ?? 0) + 1,
+                lastStopAttemptAt: now,
+                resumeAttempts: prev?.resumeAttempts ?? 0,
+                lastResumeAttemptAt: prev?.lastResumeAttemptAt ?? null,
+                holdReason: 'manual_standalone_stop_now',
+                lastError: null,
+              },
+            },
+          };
+        }
         audit.record({
           eventKind: 'interrupt',
           targetRef: label,
@@ -7381,6 +7410,11 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
               autoResume: state.config.autoResume,
             });
           }
+        }
+
+        // 1b. Lift any active manual pause targets so Force Restart & Resume truly resumes stopped projects
+        if (state.manualPausedTargets.length > 0) {
+          state = { ...state, manualPausedTargets: [] };
         }
 
         // 2. Force-refresh usage & reconcile tracked workers (prunes finished tasks/runs first)
@@ -7475,11 +7509,81 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         }
         state = { ...state, trackedOrchestration: nextTrackedAfterWake };
 
+        // 3b. Also resume any tracked standalone chats still in standby AND any recently updated
+        //     `done` non-retired chat explicitly waiting for Usage Guard's resume prompt.
+        const fencedOrRetiredSessions = collectFencedOrRetiredSessionIds(rotationEngine);
+        const liveSessionsRes = await orchBridge.listAgentSessionMetadataStrict().catch(() => null);
+        const liveSessionsMap = liveSessionsRes?.ok ? liveSessionsRes.sessions : new Map();
+        const standaloneResumeTargets = new Map<
+          string,
+          { label: string; worktreeId: string | null; agent: string | null }
+        >();
+        const nextStandaloneAfterResume: Record<string, TrackedStandaloneChat> = {
+          ...(state.trackedStandaloneChats ?? {}),
+        };
+        for (const [sid, rec] of Object.entries(nextStandaloneAfterResume)) {
+          if (fencedOrRetiredSessions.has(sid)) continue;
+          const live = liveSessionsMap.get(sid);
+          if (live && live.state !== 'done' && live.state !== 'idle') continue;
+          standaloneResumeTargets.set(sid, {
+            label: rec.repo ?? sid,
+            worktreeId: rec.worktreeId,
+            agent: rec.agent,
+          });
+        }
+        const ORPHAN_LOOKBACK_MS = 48 * 60 * 60_000;
+        for (const meta of liveSessionsMap.values()) {
+          const sid = meta.orcaSessionId;
+          if (standaloneResumeTargets.has(sid)) continue;
+          if (fencedOrRetiredSessions.has(sid)) continue;
+          if (meta.kind !== 'chat') continue;
+          if (meta.state !== 'done' && meta.state !== 'idle') continue;
+          if (meta.repo && meta.repo.toLowerCase() === 'usage-guard') continue;
+          if (meta.updatedAt !== null && now - meta.updatedAt > ORPHAN_LOOKBACK_MS) continue;
+          if (!isWaitingForUsageGuardResume(meta.lastAssistantMessage)) continue;
+          standaloneResumeTargets.set(sid, {
+            label: meta.repo ?? sid,
+            worktreeId: meta.worktreeId,
+            agent: meta.agent,
+          });
+        }
+
+        let resumedStandalone = 0;
+        const failedStandalone: string[] = [];
+        for (const [sid, target] of standaloneResumeTargets) {
+          const identity = inferOrchestrationWorkerIdentity(target.agent, null, claudeRoutedToZai);
+          const policy = evaluateProviderPolicy(identity.provider, identity.harness, sid, identity, now);
+          if (policy.shouldStop) {
+            failedStandalone.push(`${target.label}(policy_stopped)`);
+            continue;
+          }
+          if (collectFencedOrRetiredSessionIds(rotationEngine).has(sid)) {
+            continue;
+          }
+          const sent = await orchBridge.sendAgentMessage(sid, STANDALONE_RESUME_PROMPT, {
+            now: false,
+          });
+          if (sent.ok) {
+            resumedStandalone += 1;
+            delete nextStandaloneAfterResume[sid];
+            audit.record({
+              eventKind: 'orchestration_resume',
+              targetRef: sid,
+              reasonCodes: ['force_restart_standalone_resumed'],
+              outcome: `Resumed waiting standalone chat ${target.label} via Force Restart & Resume`,
+              dryRun: state.config.dryRun,
+            });
+          } else {
+            failedStandalone.push(target.label);
+          }
+        }
+        state = { ...state, trackedStandaloneChats: nextStandaloneAfterResume };
+
         audit.record({
           eventKind: 'system',
           targetRef: 'worker',
           reasonCodes: ['manual_force_restart_and_resume'],
-          outcome: `Manual force restart triggered (wokeRuns=${wokeRuns}/${wakeByRun.size}${failedRuns.length > 0 ? `, failed=${failedRuns.join(',')}` : ''}); reloading plugin`,
+          outcome: `Manual force restart triggered (wokeRuns=${wokeRuns}/${wakeByRun.size}, resumedStandalone=${resumedStandalone}/${standaloneResumeTargets.size}${failedRuns.length > 0 ? `, failedRuns=${failedRuns.join(',')}` : ''}${failedStandalone.length > 0 ? `, failedStandalone=${failedStandalone.join(',')}` : ''}); reloading plugin`,
           dryRun: state.config.dryRun,
         });
         await persistState(now);

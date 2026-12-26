@@ -53,6 +53,24 @@ const MAX_STOP_ATTEMPTS = 2;
 const STOP_RETRY_GAP_MS = 60_000;
 const MAX_RESUME_ATTEMPTS = 3;
 const RESUME_RETRY_GAP_MS = 120_000;
+export const PENDING_STOP_SETTLE_GRACE_MS = 5 * 60_000;
+
+/**
+ * Strictly detects whether an idle (`done`) session's latest assistant message explicitly states
+ * it is still paused waiting for a Usage Guard resume instruction (used only by explicit user
+ * Force Restart & Resume recovery for sessions orphaned across restarts/race windows).
+ */
+export function isWaitingForUsageGuardResume(lastAssistantMessage: string | null | undefined): boolean {
+  if (!lastAssistantMessage) return false;
+  const text = lastAssistantMessage.trim();
+  if (!text) return false;
+  if (!/usage\s*guard/i.test(text)) return false;
+  return (
+    /停止したまま|再開指示.{0,16}(?:まだ|来|待|届)|一時停止.{0,24}待機|停止.{0,24}待機|waiting for.{0,24}resume|paused by usage guard/i.test(
+      text,
+    )
+  );
+}
 
 export function isEligibleStandaloneChat(
   session: StandaloneChatSession,
@@ -203,8 +221,23 @@ export async function reconcileStandaloneChats(params: {
       continue;
     }
 
-    // Policy cleared! If it never stopped (still working), simply drop from tracking.
+    // Policy cleared! If a --now stop was recently sent and the chat is still finishing its
+    // turn to obey that stop (`stopConfirmedAt === null && live.state === 'working'`), keep
+    // tracking it through the settle grace window so the moment it transitions to `done` we
+    // auto-resume it instead of leaving it stranded waiting for Usage Guard.
     if (current.stopConfirmedAt === null || live.state !== 'done') {
+      const refAt = current.lastStopAttemptAt ?? current.stopSentAt;
+      if (
+        current.stopConfirmedAt === null &&
+        live.state === 'working' &&
+        params.now - refAt < PENDING_STOP_SETTLE_GRACE_MS
+      ) {
+        nextTracked.set(sessionId, {
+          ...current,
+          holdReason: 'awaiting_stop_settle_before_resume',
+        });
+        continue;
+      }
       nextTracked.delete(sessionId);
       continue;
     }

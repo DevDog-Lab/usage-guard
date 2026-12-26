@@ -1,6 +1,8 @@
 import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
 import {
+  isWaitingForUsageGuardResume,
+  PENDING_STOP_SETTLE_GRACE_MS,
   reconcileStandaloneChats,
   STANDALONE_RESUME_PROMPT,
   STANDALONE_STOP_PROMPT,
@@ -206,5 +208,117 @@ describe('reconcileStandaloneChats', () => {
     assert.equal(sent.length, 0);
     assert.equal(r.nextTracked.size, 0);
     assert.ok(r.events.some((e) => e.kind === 'standalone_superseded'));
+  });
+
+  it('keeps tracking an in-flight --now stop during settle grace window when policy clears early, then auto-resumes once done', async () => {
+    const sent: Array<{ sessionId: string; text: string; now: boolean | undefined }> = [];
+    const sendMessage = async (
+      sessionId: string,
+      text: string,
+      opts?: { readonly now?: boolean },
+    ) => {
+      sent.push({ sessionId, text, now: opts?.now });
+      return { ok: true };
+    };
+    const t0 = 1_700_000_000_000;
+    const workingSession: StandaloneChatSession = {
+      orcaSessionId: 'sess_devdog_mail',
+      kind: 'chat',
+      repo: 'devdog-news-pipeline',
+      workspace: 'main',
+      title: 'WEBメール構築',
+      worktreeId: 'wt_devdog',
+      agent: 'claude',
+      state: 'working',
+    };
+
+    // Tick 1: manual pause sends --now stop while still working (stopConfirmedAt = null)
+    const r1 = await reconcileStandaloneChats({
+      sessions: [workingSession],
+      excludedSessionIds: new Set(),
+      tracked: new Map(),
+      policyForSession: () => STOP_POLICY,
+      policyForTracked: () => STOP_POLICY,
+      sendMessage,
+      dryRun: false,
+      autoResume: true,
+      legacySkillActive: false,
+      now: t0,
+    });
+    assert.equal(sent.length, 1);
+    assert.equal(r1.nextTracked.size, 1);
+
+    // Tick 2 (10s later): pause cleared BEFORE chat finished obeying --now stop -> MUST keep tracking!
+    const r2 = await reconcileStandaloneChats({
+      sessions: [workingSession],
+      excludedSessionIds: new Set(),
+      tracked: r1.nextTracked,
+      policyForSession: () => CLEAR_POLICY,
+      policyForTracked: () => CLEAR_POLICY,
+      sendMessage,
+      dryRun: false,
+      autoResume: true,
+      legacySkillActive: false,
+      now: t0 + 10_000,
+    });
+    assert.equal(sent.length, 1);
+    assert.equal(r2.nextTracked.size, 1);
+    assert.equal(
+      r2.nextTracked.get('sess_devdog_mail')?.holdReason,
+      'awaiting_stop_settle_before_resume',
+    );
+
+    // Tick 3 (25s later): chat finishes obeying stop and hits state === 'done' -> confirms & auto-resumes immediately!
+    const r3 = await reconcileStandaloneChats({
+      sessions: [{ ...workingSession, state: 'done' }],
+      excludedSessionIds: new Set(),
+      tracked: r2.nextTracked,
+      policyForSession: () => CLEAR_POLICY,
+      policyForTracked: () => CLEAR_POLICY,
+      sendMessage,
+      dryRun: false,
+      autoResume: true,
+      legacySkillActive: false,
+      now: t0 + 25_000,
+    });
+    assert.equal(sent.length, 2);
+    assert.equal(sent[1]?.sessionId, 'sess_devdog_mail');
+    assert.equal(sent[1]?.text, STANDALONE_RESUME_PROMPT);
+    assert.equal(r3.nextTracked.size, 0);
+
+    // After grace window expires while STILL working -> drops cleanly without duplicate resume
+    const rExpired = await reconcileStandaloneChats({
+      sessions: [workingSession],
+      excludedSessionIds: new Set(),
+      tracked: r1.nextTracked,
+      policyForSession: () => CLEAR_POLICY,
+      policyForTracked: () => CLEAR_POLICY,
+      sendMessage,
+      dryRun: false,
+      autoResume: true,
+      legacySkillActive: false,
+      now: t0 + PENDING_STOP_SETTLE_GRACE_MS + 1_000,
+    });
+    assert.equal(rExpired.nextTracked.size, 0);
+  });
+
+  it('isWaitingForUsageGuardResume matches only explicit Usage Guard pause-wait messages', () => {
+    assert.equal(
+      isWaitingForUsageGuardResume(
+        '停止したまま待機します。Usage Guard の再開指示はまだ来ていません。',
+      ),
+      true,
+    );
+    assert.equal(
+      isWaitingForUsageGuardResume(
+        '画像 19 枚の読み取りを完了し、worker_done を送りました。以降は待機します。',
+      ),
+      false,
+    );
+    assert.equal(
+      isWaitingForUsageGuardResume('Task 5b-1 と修正 1 を main に取り込んで push しました。'),
+      false,
+    );
+    assert.equal(isWaitingForUsageGuardResume(null), false);
   });
 });
