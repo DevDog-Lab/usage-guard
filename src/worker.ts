@@ -151,6 +151,7 @@ import {
 import { createUnknownIdentity, resolveLaunchIdentity } from './core/identity.ts';
 import { pruneExpiredOverrides } from './core/overrides.ts';
 import {
+  DEFAULT_PILOT_METRICS_DIR,
   PilotTelemetryRecorder,
   type CoordinatorAttribution,
   type PilotTelemetryProviderUsage,
@@ -2456,12 +2457,14 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     }
   }
   const modelCatalogCache = new Map<string, readonly AgentModelDescriptor[]>();
-  const pilotRecorder = new PilotTelemetryRecorder({
-    ...(deps.pilotMetricsDir !== undefined ? { dir: deps.pilotMetricsDir } : {}),
-    ...(deps.pilotMetricsMinIntervalMs !== undefined
-      ? { minWriteIntervalMs: deps.pilotMetricsMinIntervalMs }
-      : {}),
-  });
+  const pilotRecorder = deps.pilotMetricsDir
+    ? new PilotTelemetryRecorder({
+        dir: deps.pilotMetricsDir,
+        ...(deps.pilotMetricsMinIntervalMs !== undefined
+          ? { minWriteIntervalMs: deps.pilotMetricsMinIntervalMs }
+          : {}),
+      })
+    : null;
   const lastHandoffSyncDurationByRoot = new Map<string, number>();
   const docOrgAiCallsByRoot = new Map<string, number>();
   let handoffReconcileInFlight = false;
@@ -6126,7 +6129,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
               resetsAt: w.resetsAt,
             })),
           }));
-          pilotRecorder.record({
+          pilotRecorder?.record({
             timestamp: now,
             projectId: canonicalRoot,
             attribution: resolution.attribution,
@@ -8193,6 +8196,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
   }
 
   const contextGuardRuntime = createContextGuardRuntime({
+    pilotMetricsDir: DEFAULT_PILOT_METRICS_DIR,
     getState: () => state,
     setState: (next) => {
       state = next;
