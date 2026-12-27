@@ -4,8 +4,12 @@ import type { UsageSnapshot } from '../src/core/types.ts';
 import {
   buildDynamicQuotaGroups,
   formatProviderName,
+  formatRotationBlockReasonLabel,
+  formatRotationPhaseLabel,
+  formatStopReasonLabel,
   formatVerificationTier,
   formatWindowName,
+  formatWorkerStateLabel,
 } from '../src/ui/labels.ts';
 import { buildStatusBarPayload } from '../src/ui/status-bar.ts';
 
@@ -122,5 +126,56 @@ describe('Dynamic Human-Readable UI Labels & Quota Groups', () => {
 
     const detailed = buildStatusBarPayload({ ...base, displayMode: 'detailed' });
     assert.ok(detailed.text.includes('codex 49%'));
+  });
+
+  it('humanizes worker states, stop/hold reasons, rotation phases, and block reasons in JA and EN', () => {
+    const workingJa = formatWorkerStateLabel(
+      { state: 'in_progress (working)', stopConfirmed: false, resumeUncertain: false },
+      'ja',
+    );
+    assert.equal(workingJa.label, '処理中');
+    assert.equal(workingJa.tone, 'accent');
+
+    const idleEn = formatWorkerStateLabel(
+      { state: 'in_progress (done)', stopConfirmed: false, resumeUncertain: false },
+      'en',
+    );
+    assert.equal(idleEn.label, 'Idle');
+
+    const pausedJa = formatWorkerStateLabel(
+      { state: 'in_progress (done)', stopConfirmed: true, resumeUncertain: false },
+      'ja',
+    );
+    assert.equal(pausedJa.label, '一時停止中');
+    assert.equal(pausedJa.tone, 'warning');
+
+    const uncertainJa = formatWorkerStateLabel(
+      { state: 'in_progress (done)', stopConfirmed: true, resumeUncertain: true },
+      'ja',
+    );
+    assert.equal(uncertainJa.label, '再開未確認');
+    assert.equal(uncertainJa.tone, 'danger');
+
+    assert.equal(
+      formatStopReasonLabel('quota:zai-glm:default:session', 'ja'),
+      '利用枠上限 (Z.ai GLM · 5時間枠)',
+    );
+    assert.equal(
+      formatStopReasonLabel('hold:waiting_reset', 'ja'),
+      '利用枠リセット待機中',
+    );
+    assert.equal(
+      formatStopReasonLabel('schedule:weekday-peak', 'en'),
+      'Schedule window stop',
+    );
+
+    assert.equal(formatRotationPhaseLabel('draining', 'ja'), '進行中タスクの完了待ち');
+    assert.equal(formatRotationPhaseLabel('blocked', 'en'), 'Safely held');
+    assert.ok(
+      formatRotationBlockReasonLabel('bootstrap_preblock_unavailable', 'ja').includes('#83801'),
+    );
+    assert.ok(
+      formatRotationBlockReasonLabel('post_launch_settings_mismatch', 'en').includes('mismatched'),
+    );
   });
 });

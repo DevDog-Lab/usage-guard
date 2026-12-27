@@ -166,3 +166,141 @@ export function buildDynamicQuotaGroups(
     items: [...items].sort((a, b) => sortWeight(a.rule.quotaKey) - sortWeight(b.rule.quotaKey)),
   }));
 }
+
+export function formatWorkerStateLabel(
+  params: {
+    readonly state: string;
+    readonly stopConfirmed: boolean;
+    readonly resumeUncertain: boolean;
+  },
+  locale: SupportedLocale,
+): { readonly label: string; readonly tone: 'accent' | 'warning' | 'danger' | 'success' | 'neutral' } {
+  if (params.resumeUncertain) {
+    return { label: locale === 'ja' ? '再開未確認' : 'Uncertain', tone: 'danger' };
+  }
+  if (params.stopConfirmed) {
+    return { label: locale === 'ja' ? '一時停止中' : 'Paused', tone: 'warning' };
+  }
+  const s = params.state.toLowerCase();
+  if (s.includes('working') || s.includes('running')) {
+    return { label: locale === 'ja' ? '処理中' : 'Working', tone: 'accent' };
+  }
+  if (s.includes('done') || s.includes('idle') || s.includes('waiting')) {
+    return { label: locale === 'ja' ? '待機中' : 'Idle', tone: 'neutral' };
+  }
+  if (s.includes('succeeded') || s.includes('completed')) {
+    return { label: locale === 'ja' ? '完了' : 'Done', tone: 'success' };
+  }
+  if (s.includes('failed') || s.includes('error')) {
+    return { label: locale === 'ja' ? '失敗' : 'Failed', tone: 'danger' };
+  }
+  if (s.includes('stopped') || s.includes('cancelled') || s.includes('canceled')) {
+    return { label: locale === 'ja' ? '停止済み' : 'Stopped', tone: 'neutral' };
+  }
+  return { label: params.state, tone: 'neutral' };
+}
+
+export function formatStopReasonLabel(code: string, locale: SupportedLocale): string {
+  const trimmed = code.trim();
+  if (!trimmed) return '';
+  if (trimmed.startsWith('quota:')) {
+    const parts = trimmed.slice('quota:'.length).split(':');
+    const provider = formatProviderName(parts[0] ?? 'unknown', locale);
+    const windowName = formatWindowName(trimmed.slice('quota:'.length), undefined, undefined, locale);
+    return locale === 'ja'
+      ? `利用枠上限 (${provider} · ${windowName})`
+      : `Quota limit (${provider} · ${windowName})`;
+  }
+  if (trimmed.startsWith('schedule:')) {
+    return locale === 'ja' ? '時間帯ルールによる停止' : 'Schedule window stop';
+  }
+  if (trimmed.startsWith('manual_pause:')) {
+    return locale === 'ja' ? '手動停止中' : 'Manually paused';
+  }
+  if (trimmed.startsWith('stale_safety:')) {
+    return locale === 'ja' ? 'Usage鮮度不足による安全停止' : 'Fail-safe stop (stale usage cache)';
+  }
+  const holdKey = trimmed.startsWith('hold:') ? trimmed.slice('hold:'.length) : trimmed;
+  switch (holdKey) {
+    case 'waiting_reset':
+      return locale === 'ja' ? '利用枠リセット待機中' : 'Waiting for quota reset';
+    case 'coordinator_woken':
+      return locale === 'ja' ? '司令塔へ再開通知済み' : 'Coordinator notified to resume';
+    case 'manual_standalone_stop_now':
+      return locale === 'ja' ? '手動停止中（自動再開待機）' : 'Manually stopped (standby)';
+    case 'manual_pause':
+      return locale === 'ja' ? '手動停止中' : 'Manually paused';
+    case 'stale_cache':
+      return locale === 'ja' ? 'Usage鮮度不足のため再開保留' : 'Resume held (stale cache)';
+    case 'schedule_active':
+      return locale === 'ja' ? '停止時間帯のため待機中' : 'Waiting for schedule window to end';
+    case 'auto_resume_disabled':
+      return locale === 'ja' ? '自動再開が OFF のため待機中' : 'Auto-resume disabled';
+    case 'legacy_conflict':
+      return locale === 'ja' ? '既存 Skill と競合のため保留' : 'Held (legacy skill active)';
+    default:
+      return trimmed;
+  }
+}
+
+export function formatRotationPhaseLabel(phase: string, locale: SupportedLocale): string {
+  switch (phase) {
+    case 'observing':
+      return locale === 'ja' ? '観測中' : 'Observing';
+    case 'requested':
+      return locale === 'ja' ? '交代要求済み' : 'Requested';
+    case 'draining':
+      return locale === 'ja' ? '進行中タスクの完了待ち' : 'Draining active tasks';
+    case 'checkpoint_verified':
+      return locale === 'ja' ? '引き継ぎ検証済み' : 'Checkpoint verified';
+    case 'candidate_prepared':
+      return locale === 'ja' ? '新世代の準備完了' : 'Candidate prepared';
+    case 'old_fenced':
+      return locale === 'ja' ? '旧司令塔を停止保護済み' : 'Old coordinator fenced';
+    case 'new_active':
+      return locale === 'ja' ? '新司令塔を起動済み' : 'New coordinator active';
+    case 'cleanup_pending':
+      return locale === 'ja' ? '後処理待ち' : 'Cleanup pending';
+    case 'committed':
+      return locale === 'ja' ? '交代完了' : 'Committed';
+    case 'blocked':
+      return locale === 'ja' ? '安全保留中' : 'Safely held';
+    case 'rolled_back':
+      return locale === 'ja' ? '元の司令塔へ復元済み' : 'Rolled back';
+    default:
+      return phase;
+  }
+}
+
+export function formatRotationBlockReasonLabel(reason: string, locale: SupportedLocale): string {
+  switch (reason) {
+    case 'bootstrap_preblock_unavailable':
+      return locale === 'ja'
+        ? 'Orca 本体の事前ツール遮断が未対応のため安全保留（Issue #83801）'
+        : 'Safely held pending Orca pre-execution tool blocking (Issue #83801)';
+    case 'native_chat_hard_fence_unavailable':
+      return locale === 'ja'
+        ? '旧 Native Chat の停止確認待ち（二重稼働防止）'
+        : 'Awaiting confirmation that the old Native Chat has stopped';
+    case 'post_launch_settings_unverified':
+      return locale === 'ja'
+        ? '新司令塔の設定を実測確認できなかったため安全保留'
+        : 'Held: new coordinator settings could not be verified at runtime';
+    case 'post_launch_settings_mismatch':
+      return locale === 'ja'
+        ? '新司令塔の設定が指定と一致しなかったため安全ブロック'
+        : 'Blocked: new coordinator runtime settings mismatched expected profile';
+    case 'quota_latched':
+      return locale === 'ja' ? '利用枠上限による停止中のため保留' : 'Held while quota stop is active';
+    case 'schedule_stopped':
+      return locale === 'ja' ? '停止時間帯のため保留' : 'Held during scheduled stop window';
+    case 'manual_paused':
+      return locale === 'ja' ? '手動停止中のため保留' : 'Held while manually paused';
+    case 'dry_run_active':
+      return locale === 'ja' ? 'Dry-Run モード有効のため保留' : 'Held while Dry-Run mode is active';
+    case 'legacy_conflict':
+      return locale === 'ja' ? '既存 Skill 競合のため保留' : 'Held due to legacy skill conflict';
+    default:
+      return reason;
+  }
+}

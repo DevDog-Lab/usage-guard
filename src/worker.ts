@@ -173,7 +173,11 @@ import {
   type MigrationDryRunPlan,
 } from './core/project-migration.ts';
 import { evaluateQuotaLatch } from './core/quota-latch.ts';
-import { findNextScheduleTransition, validateScheduleRule } from './core/schedule.ts';
+import {
+  findNextScheduleTransition,
+  isScheduleRuleActive,
+  validateScheduleRule,
+} from './core/schedule.ts';
 import {
   isEligibleStandaloneChat,
   isWaitingForUsageGuardResume,
@@ -565,7 +569,8 @@ export function buildSuccessorBootPrompt(input: {
   ].join('\n');
 }
 
-const MAX_JSONL_FILES_PER_TICK = 10;
+const MAX_CLAUDE_JSONL_FILES_PER_TICK = 24;
+const MAX_CODEX_JSONL_FILES_PER_TICK = 12;
 
 export const GENERATED_ARCHIVE_MARKER = '<!-- usage-guard:generated-archive -->';
 
@@ -3267,6 +3272,12 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         backupManifestPath: latestMig?.backupManifestPath ?? null,
         lastHandoffHash: syncRes.written ? syncRes.contentHash : (latestMig?.lastHandoffHash ?? syncRes.contentHash),
         managedHandoffPath: absHandoffCheck.normalizedRel,
+        ...(latestMig?.estimatedTokenSavings !== undefined
+          ? { estimatedTokenSavings: latestMig.estimatedTokenSavings }
+          : {}),
+        ...(latestMig?.conflictsCount !== undefined
+          ? { conflictsCount: latestMig.conflictsCount }
+          : {}),
         status: latestMig?.status ?? 'migrated',
         lastError: latestMig?.status === 'blocked' ? latestMig.lastError : null,
       });
@@ -3852,7 +3863,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       // Fail softly if directory does not exist or is unreadable
     }
 
-    let filesRead = 0;
+    let claudeFilesRead = 0;
     const seenJsonlRealPaths = new Set<string>();
 
     // 2. Claude Code incremental JSONL (exact sessionId matches + newest active workspace files)
@@ -3860,7 +3871,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     if (knownWorkspacePaths.length > 0 && existsSync(claudeRoot)) {
       const claudeProvider = claudeRoutedToZai ? 'zai-glm' : 'unknown';
       for (const wsPath of knownWorkspacePaths) {
-        if (filesRead >= MAX_JSONL_FILES_PER_TICK) break;
+        if (claudeFilesRead >= MAX_CLAUDE_JSONL_FILES_PER_TICK) break;
         const canonicalWs = normalizeObservationPath(wsPath);
         const candidateProjDirs = Array.from(
           new Set([
@@ -3870,7 +3881,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         );
 
         for (const projDir of candidateProjDirs) {
-          if (filesRead >= MAX_JSONL_FILES_PER_TICK) break;
+          if (claudeFilesRead >= MAX_CLAUDE_JSONL_FILES_PER_TICK) break;
           if (!existsSync(projDir)) continue;
           let projDirReal: string;
           try {
@@ -3883,7 +3894,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
 
           // 2a. Exact ${sid}.jsonl matches (preserves existing deterministic lookups)
           for (const sid of knownSessionIds) {
-            if (filesRead >= MAX_JSONL_FILES_PER_TICK) break;
+            if (claudeFilesRead >= MAX_CLAUDE_JSONL_FILES_PER_TICK) break;
             if (!sid || sid.includes('/') || sid.includes('..') || isSecretFilename(sid)) continue;
             const filePath = join(projDir, `${sid}.jsonl`);
             if (!existsSync(filePath)) continue;
@@ -3900,7 +3911,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
               claudeCursors.set(filePath, { cursor: res.cursor, state: res.state });
               seenJsonlRealPaths.add(safe.realPath);
               observations.push(attachWorkspaceCorrelation(res.observation, canonicalWs || wsPath, res.state.cwd));
-              filesRead += 1;
+              claudeFilesRead += 1;
             } catch {
               // Never block tick on I/O errors
             }
@@ -3926,7 +3937,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
 
           let activeReadForWs = 0;
           for (const item of recentFiles) {
-            if (filesRead >= MAX_JSONL_FILES_PER_TICK) break;
+            if (claudeFilesRead >= MAX_CLAUDE_JSONL_FILES_PER_TICK) break;
             if (activeReadForWs >= MAX_ACTIVE_CLAUDE_FILES_PER_WS) break;
             if (seenJsonlRealPaths.has(item.realPath)) continue;
             try {
@@ -3940,7 +3951,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
               claudeCursors.set(item.filePath, { cursor: res.cursor, state: res.state });
               seenJsonlRealPaths.add(item.realPath);
               observations.push(attachWorkspaceCorrelation(res.observation, canonicalWs || wsPath, res.state.cwd));
-              filesRead += 1;
+              claudeFilesRead += 1;
               activeReadForWs += 1;
             } catch {
               // Never block tick on I/O errors
@@ -3950,10 +3961,11 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       }
     }
 
-    // 3. Codex incremental JSONL (bounded to today/yesterday day dirs, known sessions & active workspace-matched files)
+    // 3. Codex incremental JSONL (independent per-tick cap so Claude worktrees never starve Codex sessions)
+    let codexFilesRead = 0;
     const codexRoot = deps.codexSessionsDir ?? join(homedir(), '.codex', 'sessions');
     if (
-      filesRead < MAX_JSONL_FILES_PER_TICK &&
+      codexFilesRead < MAX_CODEX_JSONL_FILES_PER_TICK &&
       (knownSessionIds.size > 0 || knownWorkspacePaths.length > 0) &&
       existsSync(codexRoot)
     ) {
@@ -3970,7 +3982,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       const fallbackCandidates: { filePath: string; realPath: string; mtimeMs: number }[] = [];
 
       for (const dir of dateDirs) {
-        if (filesRead >= MAX_JSONL_FILES_PER_TICK) break;
+        if (codexFilesRead >= MAX_CODEX_JSONL_FILES_PER_TICK) break;
         let dirReal: string;
         try {
           const dirLs = lstatSync(dir);
@@ -3986,7 +3998,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           continue;
         }
         for (const name of entries) {
-          if (filesRead >= MAX_JSONL_FILES_PER_TICK) break;
+          if (codexFilesRead >= MAX_CODEX_JSONL_FILES_PER_TICK) break;
           if (!name.endsWith('.jsonl') || name.startsWith('.') || isSecretFilename(name)) continue;
           const filePath = join(dir, name);
           const safe = inspectSafeJsonl(dirReal, filePath);
@@ -4012,7 +4024,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
             codexCursors.set(filePath, { cursor: res.cursor, state: res.state });
             seenJsonlRealPaths.add(safe.realPath);
             observations.push(attachWorkspaceCorrelation(res.observation, '', res.state.cwd));
-            filesRead += 1;
+            codexFilesRead += 1;
           } catch {
             // Never block tick on I/O errors
           }
@@ -4020,10 +4032,10 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       }
 
       // 3b. Read remaining recent Codex JSONLs and include only those matching a known workspace path
-      if (filesRead < MAX_JSONL_FILES_PER_TICK && fallbackCandidates.length > 0) {
+      if (codexFilesRead < MAX_CODEX_JSONL_FILES_PER_TICK && fallbackCandidates.length > 0) {
         fallbackCandidates.sort((a, b) => b.mtimeMs - a.mtimeMs);
         for (const item of fallbackCandidates) {
-          if (filesRead >= MAX_JSONL_FILES_PER_TICK) break;
+          if (codexFilesRead >= MAX_CODEX_JSONL_FILES_PER_TICK) break;
           if (seenJsonlRealPaths.has(item.realPath)) continue;
           try {
             const prior = codexCursors.get(item.filePath);
@@ -4034,7 +4046,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
               prior?.state,
             );
             seenJsonlRealPaths.add(item.realPath);
-            filesRead += 1;
+            codexFilesRead += 1;
             const obsWs = normalizeObservationPath(res.state.cwd);
             if (obsWs && canonicalWorkspacePaths.has(obsWs)) {
               codexCursors.set(item.filePath, { cursor: res.cursor, state: res.state });
@@ -4058,15 +4070,23 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     const migrationRecords = state.projectMigrations ?? {};
     const migrations: ProjectMigrationSummaryView[] = Object.values(migrationRecords).map((rec) => {
       const stats = cachedMigrationStats.get(rec.projectRoot);
+      const estSavings =
+        stats?.estimatedTokenSavings ??
+        (rec.estimatedTokenSavings !== undefined ? rec.estimatedTokenSavings : null);
+      const conflicts =
+        stats?.conflictsCount ??
+        (typeof rec.conflictsCount === 'number' && Number.isFinite(rec.conflictsCount)
+          ? rec.conflictsCount
+          : 0);
       return {
         projectRoot: rec.projectRoot,
         status: rec.status,
         lastDryRunAt: rec.lastDryRunAt,
         lastAppliedAt: rec.lastAppliedAt,
         backupManifestPath: rec.backupManifestPath,
-        estimatedTokenSavings: stats?.estimatedTokenSavings ?? null,
+        estimatedTokenSavings: estSavings,
         lastError: rec.lastError,
-        conflictsCount: stats?.conflictsCount ?? 0,
+        conflictsCount: conflicts,
       };
     });
 
@@ -6972,6 +6992,8 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       backupManifestPath: prev?.backupManifestPath ?? null,
       lastHandoffHash: prev?.lastHandoffHash ?? null,
       managedHandoffPath: handoffAction?.targetPath ?? prev?.managedHandoffPath ?? null,
+      estimatedTokenSavings: plan.estimatedTokenSavings,
+      conflictsCount: plan.conflictsOrAmbiguous.length,
       status: 'dry_run_ready',
       lastError: null,
     });
@@ -7093,6 +7115,8 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       managedHandoffPath: result.ok
         ? (handoffAction?.targetPath ?? prev?.managedHandoffPath ?? null)
         : (prev?.managedHandoffPath ?? null),
+      estimatedTokenSavings: plan.estimatedTokenSavings,
+      conflictsCount: plan.conflictsOrAmbiguous.length,
       status: result.ok ? 'migrated' : 'blocked',
       lastError: result.ok ? null : (result.error ?? result.status),
     });
@@ -8310,6 +8334,9 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       .map((target) => findNextScheduleTransition(state.config.scheduleRules, target, now, 168))
       .filter((ts): ts is number => ts !== null);
     const nextTransitionAt = transitions.length > 0 ? Math.min(...transitions) : null;
+    const activeScheduleRuleIds = state.config.scheduleRules
+      .filter((r) => r.enabled && validateScheduleRule(r).valid && isScheduleRuleActive(r, now))
+      .map((r) => r.id);
 
     const monitor = state.healthMonitor ?? createDefaultHealthMonitorState();
     const nextResetTarget = getNextResetHealthCheckTarget(monitor, now);
@@ -8364,6 +8391,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       overrides: state.overrides,
       manualPausedTargets: state.manualPausedTargets,
       nextTransitionAt,
+      ...(activeScheduleRuleIds.length > 0 ? { activeScheduleRuleIds } : {}),
       supportMatrix: AGENT_CAPABILITY_MATRIX,
       auditEntries: audit.list().slice(-PANEL_DASHBOARD_MAX_AUDIT_ENTRIES),
       lastError: effectiveError,
@@ -8507,7 +8535,41 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
   }
 
   function getKnownWorkspaceRoots(): readonly string[] {
+    // Prioritize active coordinators, non-retired bindings, and standalone chats BEFORE
+    // worker worktrees and general Orca projects so active coordinators are never starved
+    // by per-tick incremental telemetry caps.
     const roots = new Set<string>();
+    for (const c of latestCoordinators) {
+      const p = extractWorkspacePathFromWorktreeId(c.worktreeId);
+      if (p) roots.add(p);
+    }
+    for (const b of rotationEngine.listCoordinatorBindings()) {
+      if (b.status === 'retired') continue;
+      const p = extractWorkspacePathFromWorktreeId(b.worktreeId);
+      if (p) roots.add(p);
+    }
+    for (const s of latestStandaloneChats) {
+      const p = extractWorkspacePathFromWorktreeId(s.worktreeId);
+      if (p) roots.add(p);
+    }
+    for (const p of buildManualPinnedPathSet()) {
+      roots.add(p);
+    }
+    // Main workspaces next (non-worker-worktrees)
+    for (const ws of latestOrcaWorkspaces) {
+      if (ws.hostId && ws.hostId !== 'local') continue;
+      if (ws.path && !ws.path.includes('/worktree/')) roots.add(ws.path);
+    }
+    for (const proj of latestOrcaProjects) {
+      if (proj.hostId && proj.hostId !== 'local') continue;
+      if (proj.path && !proj.path.includes('/worktree/')) roots.add(proj.path);
+    }
+    // Active workers and worker worktrees last
+    for (const w of latestWorkers) {
+      if (!isRelevantWorker(w)) continue;
+      const p = extractWorkspacePathFromWorktreeId(w.worktreeId);
+      if (p) roots.add(p);
+    }
     for (const ws of latestOrcaWorkspaces) {
       if (ws.hostId && ws.hostId !== 'local') continue;
       if (ws.path) roots.add(ws.path);
@@ -8515,26 +8577,6 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     for (const proj of latestOrcaProjects) {
       if (proj.hostId && proj.hostId !== 'local') continue;
       if (proj.path) roots.add(proj.path);
-    }
-    for (const p of buildManualPinnedPathSet()) {
-      roots.add(p);
-    }
-    for (const c of latestCoordinators) {
-      const p = extractWorkspacePathFromWorktreeId(c.worktreeId);
-      if (p) roots.add(p);
-    }
-    for (const s of latestStandaloneChats) {
-      const p = extractWorkspacePathFromWorktreeId(s.worktreeId);
-      if (p) roots.add(p);
-    }
-    for (const b of rotationEngine.listCoordinatorBindings()) {
-      const p = extractWorkspacePathFromWorktreeId(b.worktreeId);
-      if (p) roots.add(p);
-    }
-    for (const w of latestWorkers) {
-      if (!isRelevantWorker(w)) continue;
-      const p = extractWorkspacePathFromWorktreeId(w.worktreeId);
-      if (p) roots.add(p);
     }
     // NEVER seed allowed roots from unverified projectOverrides or projectMigrations keys!
     return [...roots];
@@ -10712,7 +10754,18 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         return buildDashboard(Date.now());
       }),
       orca.panels.handle('quota.upsert', async (input) => {
-        const rule = input as QuotaRule;
+        const rawRule = input as Partial<QuotaRule> | null;
+        if (!rawRule || typeof rawRule.id !== 'string' || !rawRule.id.trim() || typeof rawRule.quotaKey !== 'string' || !rawRule.quotaKey.trim()) {
+          throw new Error('Invalid quota rule: id and quotaKey are required');
+        }
+        const pct = Number(rawRule.stopThresholdPercent);
+        const boundedPct = Number.isFinite(pct) ? Math.max(10, Math.min(100, Math.round(pct))) : 90;
+        const rule: QuotaRule = {
+          id: rawRule.id.trim(),
+          enabled: rawRule.enabled !== false,
+          quotaKey: rawRule.quotaKey.trim(),
+          stopThresholdPercent: boundedPct,
+        };
         const filtered = state.config.quotaRules.filter((r) => r.id !== rule.id);
         state = {
           ...state,

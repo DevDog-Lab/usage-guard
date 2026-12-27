@@ -70,6 +70,8 @@ export interface PersistedProjectMigrationRecord {
   readonly backupManifestPath: string | null;
   readonly lastHandoffHash: string | null;
   readonly managedHandoffPath?: string | null;
+  readonly estimatedTokenSavings?: number | null;
+  readonly conflictsCount?: number | null;
   readonly status: ProjectMigrationStatus;
   readonly lastError: string | null;
 }
@@ -443,6 +445,20 @@ function hydrateProjectMigrations(raw: unknown): Record<string, PersistedProject
         typeof value['lastHandoffHash'] === 'string' ? value['lastHandoffHash'] : null,
       managedHandoffPath:
         typeof value['managedHandoffPath'] === 'string' ? value['managedHandoffPath'] : null,
+      ...(typeof value['estimatedTokenSavings'] === 'number' &&
+      Number.isFinite(value['estimatedTokenSavings']) &&
+      value['estimatedTokenSavings'] >= 0
+        ? { estimatedTokenSavings: value['estimatedTokenSavings'] }
+        : value['estimatedTokenSavings'] === null
+          ? { estimatedTokenSavings: null }
+          : {}),
+      ...(typeof value['conflictsCount'] === 'number' &&
+      Number.isFinite(value['conflictsCount']) &&
+      value['conflictsCount'] >= 0
+        ? { conflictsCount: Math.round(value['conflictsCount']) }
+        : value['conflictsCount'] === null
+          ? { conflictsCount: null }
+          : {}),
       status: isProjectMigrationStatus(value['status']) ? value['status'] : 'unscanned',
       lastError: typeof value['lastError'] === 'string' ? value['lastError'] : null,
     };
@@ -496,6 +512,20 @@ function isValidProjectMigrationRecord(value: unknown): boolean {
     value['managedHandoffPath'] !== undefined &&
     value['managedHandoffPath'] !== null &&
     typeof value['managedHandoffPath'] !== 'string'
+  ) {
+    return false;
+  }
+  if (
+    value['estimatedTokenSavings'] !== undefined &&
+    value['estimatedTokenSavings'] !== null &&
+    !isFiniteNumber(value['estimatedTokenSavings'])
+  ) {
+    return false;
+  }
+  if (
+    value['conflictsCount'] !== undefined &&
+    value['conflictsCount'] !== null &&
+    !isFiniteNumber(value['conflictsCount'])
   ) {
     return false;
   }

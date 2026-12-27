@@ -58,6 +58,29 @@ describe('PersistentGuardStore & Restart Hydration', () => {
     assert.equal(fallback.config.dryRun, true);
     assert.equal(fallback.config.autoResume, false);
     assert.deepEqual(fallback.trackedOrchestration, createDefaultPersistedState().trackedOrchestration);
+
+    // Persisted projectMigrations preserve estimatedTokenSavings & conflictsCount across reload
+    const withMig = {
+      ...reloaded,
+      projectMigrations: {
+        '/tmp/demo-proj': {
+          projectRoot: '/tmp/demo-proj',
+          lastDryRunAt: 1_800_000_000_000,
+          lastAppliedAt: 1_800_000_001_000,
+          backupManifestPath: '/tmp/demo-proj/.usage-guard/backups/m1/manifest.json',
+          lastHandoffHash: 'abc123',
+          managedHandoffPath: 'docs/HANDOFF.md',
+          estimatedTokenSavings: 4250,
+          conflictsCount: 1,
+          status: 'migrated' as const,
+          lastError: null,
+        },
+      },
+    };
+    await store.save(withMig);
+    const reloadedMig = await store.load();
+    assert.equal(reloadedMig.projectMigrations?.['/tmp/demo-proj']?.estimatedTokenSavings, 4250);
+    assert.equal(reloadedMig.projectMigrations?.['/tmp/demo-proj']?.conflictsCount, 1);
   });
 });
 

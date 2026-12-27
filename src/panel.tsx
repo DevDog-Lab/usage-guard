@@ -45,18 +45,29 @@ import type { ScheduleRule, Weekday } from './core/types.ts';
 import {
   buildDynamicQuotaGroups,
   formatProviderName,
+  formatRotationBlockReasonLabel,
+  formatRotationPhaseLabel,
+  formatStopReasonLabel,
   formatVerificationTier,
   formatWindowName,
+  formatWorkerStateLabel,
 } from './ui/labels.ts';
 
 const dashboardAtom = atom<DashboardSnapshot | null>(null);
 const activeTabAtom = atom<string>('overview');
 const auditFilterAtom = atom<'all' | 'health' | 'control' | 'errors'>('all');
+const auditSearchAtom = atom<string>('');
 const errorBannerAtom = atom<string | null>(null);
+const noticeBannerAtom = atom<{ readonly text: string; readonly tone: 'success' | 'accent' } | null>(
+  null,
+);
+const confirmActionAtom = atom<string | null>(null);
 const busyAtom = atom<boolean>(false);
 
 // Schedule form atoms (supports both Create & Edit)
+const schedFormOpenAtom = atom<boolean>(false);
 const schedEditIdAtom = atom<string | null>(null);
+const schedEditEnabledAtom = atom<boolean>(true);
 const schedNameAtom = atom<string>('Weekday Peak');
 const schedProviderAtom = atom<string>('zai-glm');
 const schedTzAtom = atom<string>('Asia/Tokyo');
@@ -181,6 +192,11 @@ const UI_TEXT = {
   en: {
     title: 'Usage Guard',
     refresh: 'Refresh',
+    syncing: 'Syncing…',
+    dismiss: 'Dismiss',
+    confirmPrompt: 'Confirm?',
+    cancelBtn: 'Cancel',
+    applyBtn: 'Apply',
     tabOverview: 'Overview',
     tabUsage: 'Quotas',
     tabSchedules: 'Schedule',
@@ -192,7 +208,24 @@ const UI_TEXT = {
     conflictBody: 'Live control is paused while the legacy LaunchAgent runs.',
     dryRunTitle: 'Dry-Run Active',
     dryRunBody: 'Evaluating and logging only; no live agents are stopped.',
+    manualPausedTitle: 'Manual Pause Active',
+    manualPausedBody: 'Supported orchestration workers and standalone chats are paused.',
+    activeLatchesTitle: 'Quota Limit Stop Active',
+    activeLatchesBody: 'Waiting for verified quota reset before resuming:',
+    activeSchedulesTitle: 'Schedule Stop Active',
+    activeOverridesTitle: 'Temporary Override Active',
+    overrideUntil: 'Until',
     techDetails: 'Technical Details',
+    techStatus: 'Status',
+    techLegacySkill: 'Legacy Skill',
+    techLegacyInactive: 'Inactive',
+    techLegacyStopResume: 'Legacy Stop / Resume',
+    techLastResetSummary: 'Last Reset Check',
+    techLastError: 'Last Error',
+    techOn: 'On',
+    techOff: 'Off',
+    techNone: 'None',
+    recoverySectionTitle: 'Recovery & Maintenance',
     masterCard: 'Controls',
     enabledLabel: 'Enable Usage Guard',
     dryRunLabel: 'Dry-Run Mode',
@@ -217,7 +250,7 @@ const UI_TEXT = {
     unavailableProviders: 'Unavailable Providers',
     workersCard: 'Monitored Workers',
     noWorkers: 'No active orchestration workers.',
-    coordinatorsCard: 'Active Coordinators (Read-only)',
+    coordinatorsCard: 'Active Coordinators',
     standaloneChatsCard: 'Standalone Chats (Interrupt & Auto-Resume)',
     standaloneStateWaiting: 'Waiting Reset',
     workerCountLabel: 'workers',
@@ -227,17 +260,26 @@ const UI_TEXT = {
     openWorkspace: 'Open',
     dismissWorker: 'Dismiss',
     stopCoordinator: 'Stop',
+    confirmStopCoordinator: 'Stop Now?',
     freshnessCard: 'Cache Freshness & Safety',
+    freshnessHint:
+      'Protects against stale quota caches: prevents unsafe auto-resume or fails safe when usage stops updating.',
     staleMinutes: 'Stale After (min)',
     staleAction: 'When Cache Is Stale',
     staleWarn: 'Warn & Block Auto-Resume',
     staleStop: 'Fail-Safe Stop Workers',
-    quotaIntro: 'Thresholds are generated dynamically from detected quota windows.',
+    quotaIntro:
+      'Configure stop thresholds (%) per detected quota window. When reached, Usage Guard stops supported agents and auto-resumes after a verified reset.',
     noQuotaWindows: 'No quota windows detected yet.',
-    thresholdLabel: 'Stop at %',
+    thresholdLabel: 'Stop at % (10–100)',
     currentUsage: 'Now',
-    addScheduleCard: 'Schedule Rule',
+    quotaLatchedBadge: 'Stopped · Waiting Reset',
+    quotaResetLatchBtn: 'Clear Latch',
+    quotaConfirmResetLatch: 'Clear Latch?',
+    quotaDisabledHint: 'Monitoring disabled for this window.',
+    addScheduleCard: 'New Schedule Rule',
     editScheduleCard: 'Edit Schedule Rule',
+    addScheduleBtn: 'Add Schedule Rule',
     ruleName: 'Name',
     targetProvider: 'Provider',
     allProviders: 'All Providers',
@@ -257,14 +299,26 @@ const UI_TEXT = {
     cancelEdit: 'Cancel',
     savedSchedules: 'Saved Schedules',
     noSchedules: 'No schedule rules configured.',
+    scheduleActiveBadge: 'Active Now',
+    scheduleDisabledBadge: 'Off',
+    nextScheduleChange: 'Next schedule change:',
+    schedErrNoDays: 'Select at least one weekday or enter a specific date (YYYY-MM-DD).',
+    schedErrBadDate: 'Specific date must be a valid YYYY-MM-DD calendar date.',
+    schedErrBadTime: 'Start and End time must use 24-hour HH:MM format (00:00–23:59).',
+    schedErrSameTime: 'Start and End time cannot be equal (use All-Day Stop instead).',
+    schedErrBadTz: 'Invalid IANA timezone (e.g. Asia/Tokyo, UTC).',
     edit: 'Edit',
     delete: 'Delete',
     matrixNote:
-      'Usage acquisition and execution control are tracked separately. Standalone & Coordinator Native Chat stop is read-only (Orca API gap).',
+      'Usage reading and execution control are tracked separately. Cooperative stop & verified-reset auto-resume work for Workers and Standalone Chats (plus manual Coordinator stop). Hard pre-execution tool blocking and per-launch account selection await Orca Issue #83801.',
+    matrixCoreSection: 'Core Providers & Native Chat',
+    matrixOtherSection: 'Other Providers (Schema / Unverified)',
     usageLabel: 'Usage',
     controlLabel: 'Control',
     auditCard: 'Logs',
+    auditSearchPlaceholder: 'Filter by project, reason, or keyword...',
     clearAudit: 'Clear',
+    confirmClearAudit: 'Clear All Logs?',
     noAudit: 'No log events recorded.',
     noFilteredAudit: 'No matching log events.',
     filterAll: 'All',
@@ -281,7 +335,26 @@ const UI_TEXT = {
     notRunYet: 'Waiting for next reset',
     unusedReset: 'Unused (reset)',
     forceRestartBtn: 'Force Restart & Resume Projects',
+    confirmForceRestartBtn: 'Run Force Restart?',
     forceRestartHint: 'Reloads Usage Guard and wakes coordinators for stopped projects.',
+    noticeRefreshed: 'Refreshed live usage and status.',
+    noticeSaved: 'Settings saved.',
+    noticeScheduleSaved: 'Schedule rule saved.',
+    noticeScheduleDeleted: 'Schedule rule deleted.',
+    noticeOverrideApplied: 'Temporary override applied.',
+    noticeOverrideRevoked: 'Temporary override revoked.',
+    noticeManualPauseToggled: 'Updated manual pause state.',
+    noticeCoordinatorStopped: 'Sent immediate stop request to coordinator.',
+    noticeStandaloneStopped: 'Sent immediate stop request to standalone chat.',
+    noticeForceRestarted: 'Reload triggered and stopped projects woken.',
+    noticeLogsCleared: 'Logs cleared.',
+    noticeLatchCleared: 'Quota latch cleared.',
+    noticeProjectAdded: 'Added project to Context list.',
+    noticeProjectRemoved: 'Removed project from Context list.',
+    noticeMigrationApplied: 'Applied doc cleanup successfully.',
+    noticeMigrationRolledBack: 'Restored original files from backup.',
+    confirmRollbackBtn: 'Restore Backup?',
+    ctxPhaseLabel: 'Status',
     healthOk: 'OK',
     healthWarn: 'Warn',
     healthError: 'Error',
@@ -516,6 +589,11 @@ const UI_TEXT = {
   ja: {
     title: 'Usage Guard',
     refresh: '更新',
+    syncing: '同期中…',
+    dismiss: '閉じる',
+    confirmPrompt: '実行しますか？',
+    cancelBtn: 'キャンセル',
+    applyBtn: '適用',
     tabOverview: '概要',
     tabUsage: '利用枠',
     tabSchedules: '時間帯',
@@ -527,7 +605,24 @@ const UI_TEXT = {
     conflictBody: '競合防止のため実制御を停止しています。',
     dryRunTitle: 'Dry-Run 有効',
     dryRunBody: '判定とログ記録のみ行い、実停止は行いません。',
+    manualPausedTitle: '手動停止が有効です',
+    manualPausedBody: '対応する Worker・単独チャットを一時停止しています。',
+    activeLatchesTitle: '利用枠の上限により停止中',
+    activeLatchesBody: 'リセットを確認するまで再開を待機しています：',
+    activeSchedulesTitle: '時間帯ルールによる停止中',
+    activeOverridesTitle: '一時的な制限解除が有効です',
+    overrideUntil: '終了時刻',
     techDetails: '詳細な技術情報',
+    techStatus: '状態',
+    techLegacySkill: '既存 Skill',
+    techLegacyInactive: '非稼働',
+    techLegacyStopResume: '既存 停止 / 再開',
+    techLastResetSummary: '直近リセット点検',
+    techLastError: '直近のエラー',
+    techOn: '有効',
+    techOff: '無効',
+    techNone: 'なし',
+    recoverySectionTitle: '復旧・メンテナンス',
     masterCard: '基本設定',
     enabledLabel: 'Usage Guard を有効化',
     dryRunLabel: 'Dry-Run モード',
@@ -552,7 +647,7 @@ const UI_TEXT = {
     unavailableProviders: '未契約・利用不能',
     workersCard: '監視対象 Worker',
     noWorkers: '稼働中のオーケストレーション Worker はありません。',
-    coordinatorsCard: '稼働中の司令塔（読み取り専用）',
+    coordinatorsCard: '稼働中の司令塔',
     standaloneChatsCard: '単独チャット（自動停止＆再開対象）',
     standaloneStateWaiting: '再開待機中',
     workerCountLabel: 'Worker',
@@ -562,17 +657,26 @@ const UI_TEXT = {
     openWorkspace: '開く',
     dismissWorker: '削除',
     stopCoordinator: '停止',
+    confirmStopCoordinator: '本当に停止？',
     freshnessCard: 'キャッシュ鮮度と安全停止',
+    freshnessHint:
+      'Usage の取得が止まった際に誤って再開しないよう保護します。指定分数を超えると「古い」と判定します。',
     staleMinutes: '鮮度切れ判定（分）',
     staleAction: '鮮度不足時の動作',
     staleWarn: '警告＆自動再開を禁止',
     staleStop: '稼働中 Worker を安全停止',
-    quotaIntro: '取得できたすべての利用枠ごとに停止閾値を個別設定できます。',
+    quotaIntro:
+      '検出された利用枠ごとに停止閾値 (%) を設定できます。上限に達すると対応エージェントを停止し、リセット確認後に自動再開します。',
     noQuotaWindows: '利用枠がまだ検出されていません。',
-    thresholdLabel: '停止閾値 %',
+    thresholdLabel: '停止閾値 % (10〜100)',
     currentUsage: '現在',
+    quotaLatchedBadge: '停止中・リセット待機',
+    quotaResetLatchBtn: 'ラッチ解除',
+    quotaConfirmResetLatch: '本当に解除？',
+    quotaDisabledHint: 'この枠の自動停止は OFF です。',
     addScheduleCard: '時間帯ルールの追加',
     editScheduleCard: '時間帯ルールの編集',
+    addScheduleBtn: '時間帯ルールを追加',
     ruleName: 'ルール名',
     targetProvider: '対象',
     allProviders: 'すべてのプロバイダー',
@@ -592,14 +696,26 @@ const UI_TEXT = {
     cancelEdit: 'キャンセル',
     savedSchedules: '登録済みルール',
     noSchedules: '時間帯ルールはまだありません。',
+    scheduleActiveBadge: '適用中',
+    scheduleDisabledBadge: '無効',
+    nextScheduleChange: '次回切替：',
+    schedErrNoDays: '曜日を1つ以上選択するか、特定日付（YYYY-MM-DD）を入力してください。',
+    schedErrBadDate: '特定日付は実在する YYYY-MM-DD 形式で入力してください。',
+    schedErrBadTime: '開始・終了時刻は 24時間表記の HH:MM（00:00〜23:59）で入力してください。',
+    schedErrSameTime: '開始と終了が同じ時刻です。終日停止を使う場合は「終日停止」を ON にしてください。',
+    schedErrBadTz: 'タイムゾーン名が不正です（例: Asia/Tokyo、UTC）。',
     edit: '編集',
     delete: '削除',
     matrixNote:
-      'Usage取得と実行制御の対応は別管理です。司令塔・独立 Native Chat の直接停止は Orca 公式 API 未提供のため読み取り専用です。',
+      'Usage取得と実行制御は別管理です。Worker・単独チャットの協調停止とリセット後自動再開、および司令塔の手動停止に対応しています。Native Chat の事前ツール遮断や起動ごとのアカウント指定は Orca Issue #83801 の対応待ちです。',
+    matrixCoreSection: '主要ツール・チャット（運用対象）',
+    matrixOtherSection: 'その他のプロバイダー（未検証・スキーマ定義）',
     usageLabel: 'Usage取得',
     controlLabel: '実行制御',
     auditCard: 'ログ履歴（機密マスク済み）',
+    auditSearchPlaceholder: 'プロジェクト名・理由・キーワードで検索...',
     clearAudit: '消去',
+    confirmClearAudit: '本当に全消去？',
     noAudit: 'ログはまだありません。',
     noFilteredAudit: '該当するログはありません。',
     filterAll: 'すべて',
@@ -616,7 +732,26 @@ const UI_TEXT = {
     notRunYet: 'リセット待ち',
     unusedReset: '未使用（リセット済み）',
     forceRestartBtn: '強制リスタート＆全プロジェクト再開',
+    confirmForceRestartBtn: '本当に再起動＆再開？',
     forceRestartHint: 'プラグインを再起動し、停止中プロジェクトの司令塔を起床させます。',
+    noticeRefreshed: '最新の Usage と状態を更新しました。',
+    noticeSaved: '設定を保存しました。',
+    noticeScheduleSaved: '時間帯ルールを保存しました。',
+    noticeScheduleDeleted: '時間帯ルールを削除しました。',
+    noticeOverrideApplied: '一時的な制限解除を適用しました。',
+    noticeOverrideRevoked: '一時的な制限解除を取り消しました。',
+    noticeManualPauseToggled: '手動停止の状態を更新しました。',
+    noticeCoordinatorStopped: '司令塔へ即時停止を送信しました。',
+    noticeStandaloneStopped: '単独チャットへ即時停止を送信しました。',
+    noticeForceRestarted: 'プラグイン再起動と停止中プロジェクトの起床を実行しました。',
+    noticeLogsCleared: 'ログ履歴を消去しました。',
+    noticeLatchCleared: '利用枠の停止ラッチを解除しました。',
+    noticeProjectAdded: 'プロジェクトを一覧に追加しました。',
+    noticeProjectRemoved: 'プロジェクトを一覧から外しました。',
+    noticeMigrationApplied: '資料整理を適用しました。',
+    noticeMigrationRolledBack: 'バックアップから元の資料を復元しました。',
+    confirmRollbackBtn: '本当に復元？',
+    ctxPhaseLabel: '進行状況',
     healthOk: '正常',
     healthWarn: '注意',
     healthError: '異常',
@@ -1150,23 +1285,116 @@ function isErrorAuditEntry(e: DashboardSnapshot['auditEntries'][number]): boolea
   );
 }
 
+function isHealthAuditEntry(e: DashboardSnapshot['auditEntries'][number]): boolean {
+  return e.eventKind === 'health_check' || e.eventKind === 'system' || e.eventKind === 'reconcile';
+}
+
+function isControlAuditEntry(e: DashboardSnapshot['auditEntries'][number]): boolean {
+  return (
+    e.eventKind === 'orchestration_stop' ||
+    e.eventKind === 'orchestration_resume' ||
+    e.eventKind === 'hook_deny' ||
+    e.eventKind === 'hook_allow' ||
+    e.eventKind === 'conflict_guard' ||
+    e.eventKind === 'override' ||
+    e.eventKind === 'interrupt' ||
+    e.eventKind === 'restore' ||
+    e.eventKind === 'continue'
+  );
+}
+
 function auditBadgeTone(
   e: DashboardSnapshot['auditEntries'][number],
 ): 'success' | 'warning' | 'danger' | 'neutral' | 'accent' {
   if (isErrorAuditEntry(e)) return 'danger';
   if (e.eventKind === 'health_check') return 'success';
-  if (e.eventKind === 'orchestration_stop' || e.eventKind === 'hook_deny' || e.eventKind === 'conflict_guard') {
+  if (
+    e.eventKind === 'orchestration_stop' ||
+    e.eventKind === 'hook_deny' ||
+    e.eventKind === 'conflict_guard' ||
+    e.eventKind === 'interrupt'
+  ) {
     return 'warning';
   }
-  if (e.eventKind === 'orchestration_resume') return 'accent';
+  if (
+    e.eventKind === 'orchestration_resume' ||
+    e.eventKind === 'restore' ||
+    e.eventKind === 'continue'
+  ) {
+    return 'accent';
+  }
   return 'neutral';
 }
 
-async function callWorker(name: string, input?: unknown): Promise<void> {
+const CORE_MATRIX_IDS = new Set([
+  'codex',
+  'claude-zai-glm',
+  'antigravity',
+  'claude-anthropic',
+  'native-chat',
+]);
+
+function validateScheduleDraft(
+  params: {
+    readonly timezone: string;
+    readonly weekdays: readonly Weekday[];
+    readonly specificDate: string;
+    readonly allDay: boolean;
+    readonly startTime: string;
+    readonly endTime: string;
+  },
+  L: (typeof UI_TEXT)['en'] | (typeof UI_TEXT)['ja'],
+): string | null {
+  try {
+    new Intl.DateTimeFormat('en-US', { timeZone: params.timezone }).format(new Date());
+  } catch {
+    return L.schedErrBadTz;
+  }
+  if (!params.specificDate && params.weekdays.length === 0) {
+    return L.schedErrNoDays;
+  }
+  if (params.specificDate) {
+    if (!/^\d{4}-\d{2}-\d{2}$/.test(params.specificDate)) {
+      return L.schedErrBadDate;
+    }
+    const [y, m, d] = params.specificDate.split('-').map(Number);
+    const dt = new Date(Date.UTC(y!, m! - 1, d!));
+    if (
+      dt.getUTCFullYear() !== y ||
+      dt.getUTCMonth() + 1 !== m ||
+      dt.getUTCDate() !== d
+    ) {
+      return L.schedErrBadDate;
+    }
+  }
+  if (!params.allDay) {
+    const timeRe = /^([01]\d|2[0-3]):([0-5]\d)$/;
+    if (!timeRe.test(params.startTime) || !timeRe.test(params.endTime)) {
+      return L.schedErrBadTime;
+    }
+    if (params.startTime === params.endTime) {
+      return L.schedErrSameTime;
+    }
+  }
+  return null;
+}
+
+interface CallWorkerOptions {
+  readonly successNotice?: string | ((raw: Record<string, unknown>) => string | null);
+  readonly noticeTone?: 'success' | 'accent';
+}
+
+async function callWorker(
+  name: string,
+  input?: unknown,
+  options?: CallWorkerOptions,
+): Promise<boolean> {
   set(busyAtom, true);
   set(errorBannerAtom, null);
+  set(confirmActionAtom, null);
   try {
     const raw = (await plugin.request(name, input as never)) as unknown;
+    let failed = false;
     if (raw && typeof raw === 'object') {
       const obj = raw as Record<string, unknown>;
       if (obj['dashboard'] && typeof obj['dashboard'] === 'object') {
@@ -1180,12 +1408,36 @@ async function callWorker(name: string, input?: unknown): Promise<void> {
           : null;
       if (nestedResult && nestedResult['ok'] === false && typeof nestedResult['error'] === 'string') {
         set(errorBannerAtom, nestedResult['error']);
+        set(noticeBannerAtom, null);
+        failed = true;
+      } else if (
+        nestedResult &&
+        nestedResult['ok'] === false &&
+        Array.isArray(nestedResult['errors']) &&
+        nestedResult['errors'].length > 0
+      ) {
+        set(errorBannerAtom, String(nestedResult['errors'][0]));
+        set(noticeBannerAtom, null);
+        failed = true;
       } else if (obj['ok'] === false && typeof obj['reason'] === 'string') {
         set(errorBannerAtom, obj['reason']);
+        set(noticeBannerAtom, null);
+        failed = true;
+      } else if (options?.successNotice) {
+        const msg =
+          typeof options.successNotice === 'function'
+            ? options.successNotice(obj)
+            : options.successNotice;
+        if (msg) {
+          set(noticeBannerAtom, { text: msg, tone: options.noticeTone ?? 'success' });
+        }
       }
     }
+    return !failed;
   } catch (err) {
     set(errorBannerAtom, err instanceof Error ? err.message : String(err));
+    set(noticeBannerAtom, null);
+    return false;
   } finally {
     set(busyAtom, false);
   }
@@ -1206,7 +1458,10 @@ export default function UsageGuardPanel() {
   const snap = read(dashboardAtom);
   const tab = read(activeTabAtom);
   const auditFilter = read(auditFilterAtom);
+  const auditSearch = read(auditSearchAtom);
   const errBanner = read(errorBannerAtom);
+  const noticeBanner = read(noticeBannerAtom);
+  const confirmKey = read(confirmActionAtom);
   const busy = read(busyAtom);
   const lang = pickLang(snap);
   const L = UI_TEXT[lang];
@@ -1223,16 +1478,25 @@ export default function UsageGuardPanel() {
   const isManuallyPausedAll = snap.manualPausedTargets.includes('*');
   const activeUsage = snap.usage.filter((u) => u.snapshot.status === 'ok');
   const unavailableUsage = snap.usage.filter((u) => u.snapshot.status !== 'ok');
+  const usageGroups = buildUsageDisplayGroups(activeUsage, lang);
   const quotaGroups = buildDynamicQuotaGroups(
     snap.usage.map((u) => u.snapshot),
     snap.config.quotaRules,
     lang,
   );
+  const ruleByQuotaKey = new Map(snap.config.quotaRules.map((r) => [r.quotaKey, r]));
+  const latchByQuotaKey = new Map(snap.latches.map((l) => [l.quotaKey, l]));
+  const activeLatches = snap.latches.filter((l) => l.latched);
+  const activeScheduleIdSet = new Set(snap.activeScheduleRuleIds ?? []);
+  const activeScheduleRules = snap.config.scheduleRules.filter((r) => activeScheduleIdSet.has(r.id));
   const quotaDrafts = read(quotaDraftsAtom);
   const editingScheduleId = read(schedEditIdAtom);
+  const schedFormOpen = read(schedFormOpenAtom);
 
   const resetScheduleForm = () => {
     set(schedEditIdAtom, null);
+    set(schedEditEnabledAtom, true);
+    set(schedFormOpenAtom, false);
     set(schedNameAtom, lang === 'ja' ? '平日ピーク停止' : 'Weekday Peak');
     set(schedProviderAtom, 'zai-glm');
     set(schedTzAtom, 'Asia/Tokyo');
@@ -1245,6 +1509,8 @@ export default function UsageGuardPanel() {
 
   const loadScheduleForEdit = (rule: ScheduleRule) => {
     set(schedEditIdAtom, rule.id);
+    set(schedEditEnabledAtom, rule.enabled);
+    set(schedFormOpenAtom, true);
     set(schedNameAtom, rule.name);
     set(schedProviderAtom, rule.targetProviders?.[0] ?? '*');
     set(schedTzAtom, rule.timezone);
@@ -1269,21 +1535,25 @@ export default function UsageGuardPanel() {
   const nextCheckByQuotaKey = new Map(
     (snap.health?.scheduledResetChecks ?? []).map((item) => [item.quotaKey, item.nextCheckAt]),
   );
-  const filteredAuditEntries = [...snap.auditEntries]
-    .reverse()
+
+  const allAuditNewest = [...snap.auditEntries].reverse();
+  const auditCounts = {
+    all: allAuditNewest.length,
+    health: allAuditNewest.filter(isHealthAuditEntry).length,
+    control: allAuditNewest.filter(isControlAuditEntry).length,
+    errors: allAuditNewest.filter(isErrorAuditEntry).length,
+  };
+  const searchNeedle = auditSearch.trim().toLowerCase();
+  const filteredAuditEntries = allAuditNewest
     .filter((e) => {
-      if (auditFilter === 'all') return true;
-      if (auditFilter === 'errors') return isErrorAuditEntry(e);
-      if (auditFilter === 'health') {
-        return e.eventKind === 'health_check' || e.eventKind === 'system' || e.eventKind === 'reconcile';
+      if (auditFilter === 'errors' && !isErrorAuditEntry(e)) return false;
+      if (auditFilter === 'health' && !isHealthAuditEntry(e)) return false;
+      if (auditFilter === 'control' && !isControlAuditEntry(e)) return false;
+      if (searchNeedle) {
+        const hay = `${e.targetRef} ${e.outcome} ${e.eventKind} ${e.reasonCodes.join(' ')}`.toLowerCase();
+        if (!hay.includes(searchNeedle)) return false;
       }
-      return (
-        e.eventKind === 'orchestration_stop' ||
-        e.eventKind === 'orchestration_resume' ||
-        e.eventKind === 'hook_deny' ||
-        e.eventKind === 'conflict_guard' ||
-        e.eventKind === 'override'
-      );
+      return true;
     })
     .slice(0, 100);
 
@@ -1297,9 +1567,9 @@ export default function UsageGuardPanel() {
             variant="outline"
             icon="refresh"
             disabled={busy}
-            onPress={() => void callWorker('refresh.now')}
+            onPress={() => void callWorker('refresh.now', undefined, { successNotice: L.noticeRefreshed })}
           >
-            {L.refresh}
+            {busy ? L.syncing : L.refresh}
           </Button>
         </Row>
         <Row justify="between" align="center" wrap>
@@ -1310,7 +1580,35 @@ export default function UsageGuardPanel() {
         </Row>
       </Stack>
 
-      {errBanner ? <Callout tone="danger">{errBanner}</Callout> : null}
+      {noticeBanner ? (
+        <Callout tone={noticeBanner.tone}>
+          <Row justify="between" align="center" wrap>
+            <Text size="xs">{noticeBanner.text}</Text>
+            <Button
+              size="xs"
+              variant="ghost"
+              onPress={() => set(noticeBannerAtom, null)}
+            >
+              {L.dismiss}
+            </Button>
+          </Row>
+        </Callout>
+      ) : null}
+
+      {errBanner ? (
+        <Callout tone="danger">
+          <Row justify="between" align="center" wrap>
+            <Text size="xs">{errBanner}</Text>
+            <Button
+              size="xs"
+              variant="ghost"
+              onPress={() => set(errorBannerAtom, null)}
+            >
+              {L.dismiss}
+            </Button>
+          </Row>
+        </Callout>
+      ) : null}
       {snap.lastError ? <Callout tone="danger">{snap.lastError}</Callout> : null}
 
       <Box background="muted" radius="md" padding="xs">
@@ -1326,14 +1624,21 @@ export default function UsageGuardPanel() {
             ] as const
           ).map((item) => {
             const active = tab === item.value;
+            const inactiveTone =
+              item.value === 'audit' && auditCounts.errors > 0 ? 'warning' : 'neutral';
             return (
               <Button
                 key={item.value}
                 size="xs"
                 icon={item.icon}
                 variant={active ? 'solid' : 'ghost'}
-                tone={active ? 'accent' : 'neutral'}
-                onPress={() => set(activeTabAtom, item.value)}
+                tone={active ? 'accent' : inactiveTone}
+                onPress={() => {
+                  set(activeTabAtom, item.value);
+                  set(confirmActionAtom, null);
+                  set(noticeBannerAtom, null);
+                  set(errorBannerAtom, null);
+                }}
               >
                 {item.label}
               </Button>
@@ -1357,82 +1662,197 @@ export default function UsageGuardPanel() {
               </Callout>
             ) : null}
 
+            {isManuallyPausedAll ? (
+              <Callout tone="warning" title={L.manualPausedTitle}>
+                <Stack gap="xs">
+                  <Text size="xs">{L.manualPausedBody}</Text>
+                  <Button
+                    size="xs"
+                    variant="outline"
+                    tone="success"
+                    disabled={busy}
+                    onPress={() =>
+                      void callWorker('manual.togglePause', '*', {
+                        successNotice: L.noticeManualPauseToggled,
+                      })
+                    }
+                  >
+                    {L.manualResumeAll}
+                  </Button>
+                </Stack>
+              </Callout>
+            ) : null}
+
+            {activeLatches.length > 0 ? (
+              <Callout tone="warning" title={L.activeLatchesTitle}>
+                <Stack gap="xs">
+                  <Text size="xs">{L.activeLatchesBody}</Text>
+                  {activeLatches.map((l) => {
+                    const providerName = formatProviderName(
+                      l.provider ?? l.quotaKey.split(':')[0] ?? 'unknown',
+                      lang,
+                    );
+                    const winName = formatWindowName(l.quotaKey, undefined, undefined, lang);
+                    const resetCd = formatCountdown(l.expectedResetsAt, snap.generatedAt, lang);
+                    return (
+                      <Row key={l.quotaKey} justify="between" align="center" wrap>
+                        <Text size="xs" weight="medium">
+                          {`${providerName} · ${winName}`}
+                        </Text>
+                        {l.expectedResetsAt ? (
+                          <Text size="xs" muted>{resetCd.text}</Text>
+                        ) : null}
+                      </Row>
+                    );
+                  })}
+                </Stack>
+              </Callout>
+            ) : null}
+
+            {activeScheduleRules.length > 0 ? (
+              <Callout tone="warning" title={L.activeSchedulesTitle}>
+                <Stack gap="xs">
+                  {activeScheduleRules.map((r) => (
+                    <Text key={r.id} size="xs">
+                      {`${r.name} (${r.allDay ? L.allDay : `${r.startTime}–${r.endTime}`})`}
+                    </Text>
+                  ))}
+                  {snap.nextTransitionAt ? (
+                    <Text size="xs" muted>
+                      {`${L.nextScheduleChange}${formatDateTime(snap.nextTransitionAt)}`}
+                    </Text>
+                  ) : null}
+                </Stack>
+              </Callout>
+            ) : null}
+
+            {snap.overrides.length > 0 ? (
+              <Callout tone="accent" title={L.activeOverridesTitle}>
+                <Stack gap="xs">
+                  {snap.overrides.map((ov) => (
+                    <Row key={ov.id} justify="between" align="center" wrap>
+                      <Text size="xs">
+                        {`${L.overrideUntil} ${formatDateTime(ov.expiresAt)} · ${ov.reason}`}
+                      </Text>
+                      <Button
+                        size="xs"
+                        variant="ghost"
+                        tone="danger"
+                        disabled={busy}
+                        onPress={() =>
+                          void callWorker('override.revoke', ov.id, {
+                            successNotice: L.noticeOverrideRevoked,
+                          })
+                        }
+                      >
+                        {L.overrideRevoke}
+                      </Button>
+                    </Row>
+                  ))}
+                </Stack>
+              </Callout>
+            ) : null}
+
             <Card title={L.usageCard}>
               <Stack gap="sm">
                 {activeUsage.length === 0 ? (
                   <Text muted size="sm">{L.noActiveUsage}</Text>
                 ) : (
-                  buildUsageDisplayGroups(activeUsage, lang).map((group) => (
-                    <Stack key={group.key} gap="xs">
-                      <Row justify="between" align="center" wrap>
-                        <Text weight="semibold" size="sm">
-                          {group.label}
-                        </Text>
-                        <Badge
-                          tone={
-                            group.freshnessState === 'fresh'
-                              ? 'success'
-                              : group.freshnessState === 'stale'
-                                ? 'warning'
-                                : 'neutral'
-                          }
-                        >
-                          {freshnessLabel(group.freshnessState, L)}
-                        </Badge>
-                      </Row>
-                      {sortUsageWindows(group.windows).map((w) => {
-                        const winLabel = formatWindowName(
-                          w.quotaKey,
-                          w.windowKind,
-                          w.windowMinutes,
-                          lang,
-                        );
-                        const pctText = w.usedPercent !== null ? `${Math.round(w.usedPercent)}%` : '—';
-                        const period = windowPeriodLabel(w.windowKind, lang);
-                        const scheduledAt =
-                          nextCheckByQuotaKey.get(w.quotaKey) ??
-                          (w.resetsAt !== null && w.resetsAt > 0
-                            ? w.resetsAt + 60_000
-                            : null);
-                        const countdown = formatCountdown(scheduledAt, snap.generatedAt, lang);
-                        return (
-                          <Row key={w.quotaKey} gap="xs" align="center" wrap={false}>
-                            <Box width={22}>
-                              <Text size="xs" weight="medium" tone={period.tone}>{period.label}</Text>
-                            </Box>
-                            <Box grow>
-                              <Progress label={winLabel} labelHidden value={w.usedPercent ?? 0} />
-                            </Box>
-                            <Box width={32}>
-                              <Text size="xs" weight="medium" tone={period.tone}>{pctText}</Text>
-                            </Box>
-                            <Box width={58}>
-                              <Text
-                                size="xs"
-                                tone={countdown.overdue ? 'danger' : undefined}
-                                muted={!countdown.overdue}
-                                weight={countdown.overdue ? 'semibold' : 'regular'}
-                              >
-                                {countdown.text}
-                              </Text>
-                            </Box>
-                          </Row>
-                        );
-                      })}
-                      {group.resetCredits ? (
+                  usageGroups.map((group, groupIdx) => {
+                    const groupHasLatch = group.windows.some(
+                      (w) => latchByQuotaKey.get(w.quotaKey)?.latched === true,
+                    );
+                    return (
+                      <Stack key={group.key} gap="xs">
                         <Row justify="between" align="center" wrap>
-                          <Text size="xs" muted>{L.resetTicketsLabel}</Text>
-                          <Text size="xs" weight="medium">
-                            {lang === 'ja'
-                              ? `${group.resetCredits.availableCount}枚${group.resetCredits.nextExpiresAt ? ` (期限 ${formatDateTime(group.resetCredits.nextExpiresAt)})` : ''}`
-                              : `${group.resetCredits.availableCount}${group.resetCredits.nextExpiresAt ? ` (exp ${formatDateTime(group.resetCredits.nextExpiresAt)})` : ''}`}
+                          <Text weight="semibold" size="sm">
+                            {group.label}
                           </Text>
+                          <Row gap="xs" align="center" wrap>
+                            {groupHasLatch ? (
+                              <Badge tone="danger">{L.quotaLatchedBadge}</Badge>
+                            ) : null}
+                            <Badge
+                              tone={
+                                group.freshnessState === 'fresh'
+                                  ? 'success'
+                                  : group.freshnessState === 'stale'
+                                    ? 'warning'
+                                    : 'neutral'
+                              }
+                            >
+                              {freshnessLabel(group.freshnessState, L)}
+                            </Badge>
+                          </Row>
                         </Row>
-                      ) : null}
-                      <Separator />
-                    </Stack>
-                  ))
+                        {sortUsageWindows(group.windows).map((w) => {
+                          const winLabel = formatWindowName(
+                            w.quotaKey,
+                            w.windowKind,
+                            w.windowMinutes,
+                            lang,
+                          );
+                          const pctVal = w.usedPercent;
+                          const pctText = pctVal !== null ? `${Math.round(pctVal)}%` : '—';
+                          const period = windowPeriodLabel(w.windowKind, lang);
+                          const rule = ruleByQuotaKey.get(w.quotaKey);
+                          const latch = latchByQuotaKey.get(w.quotaKey);
+                          const threshold = rule?.enabled ? rule.stopThresholdPercent : null;
+                          const pctTone: 'danger' | 'warning' | 'accent' | 'neutral' =
+                            latch?.latched || (pctVal !== null && threshold !== null && pctVal >= threshold)
+                              ? 'danger'
+                              : pctVal !== null &&
+                                  ((threshold !== null && pctVal >= Math.max(threshold - 15, 70)) ||
+                                    pctVal >= 85)
+                                ? 'warning'
+                                : period.tone;
+                          const scheduledAt =
+                            nextCheckByQuotaKey.get(w.quotaKey) ??
+                            (w.resetsAt !== null && w.resetsAt > 0
+                              ? w.resetsAt + 60_000
+                              : null);
+                          const countdown = formatCountdown(scheduledAt, snap.generatedAt, lang);
+                          return (
+                            <Row key={w.quotaKey} gap="xs" align="center" wrap={false}>
+                              <Box width={22}>
+                                <Text size="xs" weight="medium" tone={period.tone}>{period.label}</Text>
+                              </Box>
+                              <Box grow>
+                                <Progress label={winLabel} labelHidden value={pctVal ?? 0} />
+                              </Box>
+                              <Box width={32}>
+                                <Text size="xs" weight="semibold" tone={pctTone}>{pctText}</Text>
+                              </Box>
+                              <Box width={58}>
+                                <Text
+                                  size="xs"
+                                  tone={countdown.overdue ? 'danger' : undefined}
+                                  muted={!countdown.overdue}
+                                  weight={countdown.overdue ? 'semibold' : 'regular'}
+                                >
+                                  {countdown.text}
+                                </Text>
+                              </Box>
+                            </Row>
+                          );
+                        })}
+                        {group.resetCredits && group.resetCredits.availableCount > 0 ? (
+                          <Row justify="between" align="center" wrap>
+                            <Text size="xs" muted>{L.resetTicketsLabel}</Text>
+                            <Text size="xs" weight="medium">
+                              {lang === 'ja'
+                                ? `${group.resetCredits.availableCount}枚${group.resetCredits.nextExpiresAt ? ` (期限 ${formatDateTime(group.resetCredits.nextExpiresAt)})` : ''}`
+                                : `${group.resetCredits.availableCount}${group.resetCredits.nextExpiresAt ? ` (exp ${formatDateTime(group.resetCredits.nextExpiresAt)})` : ''}`}
+                            </Text>
+                          </Row>
+                        ) : null}
+                        {groupIdx < usageGroups.length - 1 ? <Separator /> : null}
+                      </Stack>
+                    );
+                  })
                 )}
+
+                <Separator />
 
                 <Stack gap="xs">
                   <Row justify="between" align="center" wrap>
@@ -1460,19 +1880,11 @@ export default function UsageGuardPanel() {
                       </Badge>
                     ) : null}
                   </Row>
-                  <Stack gap="none">
-                    <Button
-                      size="xs"
-                      variant="outline"
-                      tone="warning"
-                      icon="refresh"
-                      disabled={busy}
-                      onPress={() => void callWorker('guard.forceRestartAndResume')}
-                    >
-                      {L.forceRestartBtn}
-                    </Button>
-                    <Text size="xs" muted>{L.forceRestartHint}</Text>
-                  </Stack>
+                  {snap.nextTransitionAt ? (
+                    <Text size="xs" muted>
+                      {`${L.nextScheduleChange}${formatDateTime(snap.nextTransitionAt)}`}
+                    </Text>
+                  ) : null}
                 </Stack>
 
                 {unavailableUsage.length > 0 ? (
@@ -1497,7 +1909,7 @@ export default function UsageGuardPanel() {
             </Card>
 
             {(snap.coordinators?.length ?? 0) > 0 ? (
-              <Card title={L.coordinatorsCard}>
+              <Card title={`${L.coordinatorsCard} (${snap.coordinators.length})`}>
                 <Stack gap="xs">
                   {snap.coordinators.map((c) => {
                     const projectLabel = c.projectName
@@ -1505,6 +1917,8 @@ export default function UsageGuardPanel() {
                         ? `${c.projectName} · ${c.workspaceName}`
                         : c.projectName
                       : c.runId;
+                    const stopConfirmId = `coordStop:${c.sessionId ?? c.runId}`;
+                    const confirmingStop = confirmKey === stopConfirmId;
                     return (
                       <Box key={c.runId} border radius="sm" padding="sm">
                         <Stack gap="xs">
@@ -1532,23 +1946,49 @@ export default function UsageGuardPanel() {
                                 ? `${L.workerCountLabel} ${c.activeWorkerCount}件`
                                 : `${c.activeWorkerCount} ${L.workerCountLabel}`}
                             </Text>
-                            <Row gap="xs" align="center">
+                            <Row gap="xs" align="center" wrap>
                               {c.sessionId ? (
-                                <Button
-                                  size="xs"
-                                  variant="outline"
-                                  tone="danger"
-                                  disabled={busy}
-                                  onPress={() =>
-                                    void callWorker('coordinator.stopNow', {
-                                      sessionId: c.sessionId,
-                                      projectName: c.projectName,
-                                      runId: c.runId,
-                                    })
-                                  }
-                                >
-                                  {L.stopCoordinator}
-                                </Button>
+                                confirmingStop ? (
+                                  <Row gap="xs" align="center">
+                                    <Button
+                                      size="xs"
+                                      variant="solid"
+                                      tone="danger"
+                                      disabled={busy}
+                                      onPress={() =>
+                                        void callWorker(
+                                          'coordinator.stopNow',
+                                          {
+                                            sessionId: c.sessionId,
+                                            projectName: c.projectName,
+                                            runId: c.runId,
+                                          },
+                                          { successNotice: L.noticeCoordinatorStopped },
+                                        )
+                                      }
+                                    >
+                                      {L.confirmStopCoordinator}
+                                    </Button>
+                                    <Button
+                                      size="xs"
+                                      variant="ghost"
+                                      disabled={busy}
+                                      onPress={() => set(confirmActionAtom, null)}
+                                    >
+                                      {L.cancelBtn}
+                                    </Button>
+                                  </Row>
+                                ) : (
+                                  <Button
+                                    size="xs"
+                                    variant="outline"
+                                    tone="danger"
+                                    disabled={busy}
+                                    onPress={() => set(confirmActionAtom, stopConfirmId)}
+                                  >
+                                    {L.stopCoordinator}
+                                  </Button>
+                                )
                               ) : null}
                               {c.worktreeId ? (
                                 <Button
@@ -1575,7 +2015,7 @@ export default function UsageGuardPanel() {
               </Card>
             ) : null}
 
-            <Card title={L.workersCard}>
+            <Card title={`${L.workersCard} (${snap.workers.length})`}>
               {snap.workers.length === 0 ? (
                 <Text muted size="sm">{L.noWorkers}</Text>
               ) : (
@@ -1589,6 +2029,11 @@ export default function UsageGuardPanel() {
                     const canOpen = Boolean(
                       (w.terminalHandle && w.terminalHandle.startsWith('term_')) || w.worktreeId,
                     );
+                    const stateMeta = formatWorkerStateLabel(w, lang);
+                    const reasonTexts = [
+                      ...w.stopReasons.map((code) => formatStopReasonLabel(code, lang)),
+                      ...(w.holdReason ? [formatStopReasonLabel(`hold:${w.holdReason}`, lang)] : []),
+                    ].filter(Boolean);
                     return (
                       <Box key={w.dispatchId} border radius="sm" padding="sm">
                         <Stack gap="xs">
@@ -1597,9 +2042,7 @@ export default function UsageGuardPanel() {
                               {projectLabel ??
                                 `${formatProviderName(w.agent ?? 'unknown', lang)}${w.model ? ` · ${w.model}` : ''}`}
                             </Text>
-                            <Badge tone={w.resumeUncertain ? 'danger' : w.stopConfirmed ? 'warning' : 'neutral'}>
-                              {w.resumeUncertain ? 'UNCERTAIN' : w.state}
-                            </Badge>
+                            <Badge tone={stateMeta.tone}>{stateMeta.label}</Badge>
                           </Row>
                           {w.threadTitle ? (
                             <Text size="xs" weight="medium">
@@ -1644,9 +2087,9 @@ export default function UsageGuardPanel() {
                               ) : null}
                             </Row>
                           </Row>
-                          {w.stopReasons.length > 0 || w.holdReason ? (
+                          {reasonTexts.length > 0 ? (
                             <Text size="xs" tone="warning">
-                              {[...w.stopReasons, ...(w.holdReason ? [`hold:${w.holdReason}`] : [])].join(', ')}
+                              {reasonTexts.join(' · ')}
                             </Text>
                           ) : null}
                         </Stack>
@@ -1658,7 +2101,7 @@ export default function UsageGuardPanel() {
             </Card>
 
             {(snap.standaloneChats?.length ?? 0) > 0 ? (
-              <Card title={L.standaloneChatsCard}>
+              <Card title={`${L.standaloneChatsCard} (${snap.standaloneChats?.length ?? 0})`}>
                 <Stack gap="xs">
                   {(snap.standaloneChats ?? []).map((sc) => {
                     const projectLabel = sc.projectName
@@ -1666,6 +2109,8 @@ export default function UsageGuardPanel() {
                         ? `${sc.projectName} · ${sc.workspaceName}`
                         : sc.projectName
                       : sc.sessionId;
+                    const stopConfirmId = `standaloneStop:${sc.sessionId}`;
+                    const confirmingStop = confirmKey === stopConfirmId;
                     return (
                       <Box key={sc.sessionId} border radius="sm" padding="sm">
                         <Stack gap="xs">
@@ -1698,7 +2143,7 @@ export default function UsageGuardPanel() {
                             <Text size="xs" muted>
                               {sc.agent ? formatProviderName(sc.agent, lang) : L.unknown}
                             </Text>
-                            <Row gap="xs" align="center">
+                            <Row gap="xs" align="center" wrap>
                               {sc.trackedByGuard ? (
                                 <Button
                                   size="xs"
@@ -1714,20 +2159,46 @@ export default function UsageGuardPanel() {
                                   {L.dismissWorker}
                                 </Button>
                               ) : sc.state === 'working' ? (
-                                <Button
-                                  size="xs"
-                                  variant="outline"
-                                  tone="danger"
-                                  disabled={busy}
-                                  onPress={() =>
-                                    void callWorker('standalone.stopNow', {
-                                      sessionId: sc.sessionId,
-                                      projectName: sc.projectName,
-                                    })
-                                  }
-                                >
-                                  {L.stopCoordinator}
-                                </Button>
+                                confirmingStop ? (
+                                  <Row gap="xs" align="center">
+                                    <Button
+                                      size="xs"
+                                      variant="solid"
+                                      tone="danger"
+                                      disabled={busy}
+                                      onPress={() =>
+                                        void callWorker(
+                                          'standalone.stopNow',
+                                          {
+                                            sessionId: sc.sessionId,
+                                            projectName: sc.projectName,
+                                          },
+                                          { successNotice: L.noticeStandaloneStopped },
+                                        )
+                                      }
+                                    >
+                                      {L.confirmStopCoordinator}
+                                    </Button>
+                                    <Button
+                                      size="xs"
+                                      variant="ghost"
+                                      disabled={busy}
+                                      onPress={() => set(confirmActionAtom, null)}
+                                    >
+                                      {L.cancelBtn}
+                                    </Button>
+                                  </Row>
+                                ) : (
+                                  <Button
+                                    size="xs"
+                                    variant="outline"
+                                    tone="danger"
+                                    disabled={busy}
+                                    onPress={() => set(confirmActionAtom, stopConfirmId)}
+                                  >
+                                    {L.stopCoordinator}
+                                  </Button>
+                                )
                               ) : null}
                               {sc.worktreeId ? (
                                 <Button
@@ -1748,7 +2219,7 @@ export default function UsageGuardPanel() {
                           </Row>
                           {sc.holdReason ? (
                             <Text size="xs" tone="warning">
-                              {`hold:${sc.holdReason}`}
+                              {formatStopReasonLabel(`hold:${sc.holdReason}`, lang)}
                             </Text>
                           ) : null}
                         </Stack>
@@ -1765,20 +2236,26 @@ export default function UsageGuardPanel() {
                   label={L.enabledLabel}
                   checked={snap.config.enabled}
                   disabled={busy}
-                  onChange={(checked) => void callWorker('config.patch', { enabled: checked })}
+                  onChange={(checked) =>
+                    void callWorker('config.patch', { enabled: checked }, { successNotice: L.noticeSaved })
+                  }
                 />
                 <Switch
                   label={L.dryRunLabel}
                   checked={snap.config.dryRun}
                   disabled={busy}
-                  onChange={(checked) => void callWorker('config.patch', { dryRun: checked })}
+                  onChange={(checked) =>
+                    void callWorker('config.patch', { dryRun: checked }, { successNotice: L.noticeSaved })
+                  }
                 />
                 <Stack gap="none">
                   <Switch
                     label={L.autoResumeLabel}
                     checked={snap.config.autoResume}
                     disabled={busy}
-                    onChange={(checked) => void callWorker('config.patch', { autoResume: checked })}
+                    onChange={(checked) =>
+                      void callWorker('config.patch', { autoResume: checked }, { successNotice: L.noticeSaved })
+                    }
                   />
                   <Text size="xs" muted>{L.autoResumeHint}</Text>
                 </Stack>
@@ -1792,7 +2269,11 @@ export default function UsageGuardPanel() {
                     checked={snap.config.autoBindVacantRuns !== false}
                     disabled={busy}
                     onChange={(checked) =>
-                      void callWorker('config.patch', { autoBindVacantRuns: checked })
+                      void callWorker(
+                        'config.patch',
+                        { autoBindVacantRuns: checked },
+                        { successNotice: L.noticeSaved },
+                      )
                     }
                   />
                   <Text size="xs" muted>
@@ -1810,7 +2291,7 @@ export default function UsageGuardPanel() {
                     { value: 'detailed', label: L.modeDetailed },
                   ]}
                   onChange={(val) =>
-                    void callWorker('config.patch', { statusBarMode: val })
+                    void callWorker('config.patch', { statusBarMode: val }, { successNotice: L.noticeSaved })
                   }
                 />
                 <Select
@@ -1821,21 +2302,70 @@ export default function UsageGuardPanel() {
                     { value: 'en', label: 'English' },
                     { value: 'ja', label: '日本語' },
                   ]}
-                  onChange={(val) => void callWorker('config.patch', { locale: val })}
+                  onChange={(val) =>
+                    void callWorker('config.patch', { locale: val }, { successNotice: L.noticeSaved })
+                  }
                 />
                 <Button
                   size="sm"
                   variant="outline"
                   tone={isManuallyPausedAll ? 'success' : 'warning'}
                   disabled={busy}
-                  onPress={() => void callWorker('manual.togglePause', '*')}
+                  onPress={() =>
+                    void callWorker('manual.togglePause', '*', {
+                      successNotice: L.noticeManualPauseToggled,
+                    })
+                  }
                 >
                   {isManuallyPausedAll ? L.manualResumeAll : L.manualPauseAll}
                 </Button>
+                <Separator />
+                <Collapsible title={L.recoverySectionTitle} defaultOpen={false}>
+                  <Stack gap="xs">
+                    <Text size="xs" muted>{L.forceRestartHint}</Text>
+                    {confirmKey === 'forceRestart' ? (
+                      <Row gap="xs" wrap>
+                        <Button
+                          size="xs"
+                          variant="solid"
+                          tone="warning"
+                          icon="refresh"
+                          disabled={busy}
+                          onPress={() =>
+                            void callWorker('guard.forceRestartAndResume', undefined, {
+                              successNotice: L.noticeForceRestarted,
+                            })
+                          }
+                        >
+                          {L.confirmForceRestartBtn}
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          disabled={busy}
+                          onPress={() => set(confirmActionAtom, null)}
+                        >
+                          {L.cancelBtn}
+                        </Button>
+                      </Row>
+                    ) : (
+                      <Button
+                        size="xs"
+                        variant="outline"
+                        tone="warning"
+                        icon="refresh"
+                        disabled={busy}
+                        onPress={() => set(confirmActionAtom, 'forceRestart')}
+                      >
+                        {L.forceRestartBtn}
+                      </Button>
+                    )}
+                  </Stack>
+                </Collapsible>
               </Stack>
             </Card>
 
-            <Collapsible title={L.overrideTitle}>
+            <Collapsible title={L.overrideTitle} defaultOpen={snap.overrides.length > 0}>
               <Stack gap="sm">
                 <Input
                   label={L.overrideDuration}
@@ -1852,12 +2382,16 @@ export default function UsageGuardPanel() {
                   variant="outline"
                   disabled={busy}
                   onPress={() =>
-                    void callWorker('override.create', {
-                      targetScope: 'all',
-                      targetId: '*',
-                      durationMinutes: Number(read(overrideMinsAtom)) || 30,
-                      reason: read(overrideReasonAtom) || 'Temporary override',
-                    })
+                    void callWorker(
+                      'override.create',
+                      {
+                        targetScope: 'all',
+                        targetId: '*',
+                        durationMinutes: Math.max(5, Math.min(480, Number(read(overrideMinsAtom)) || 30)),
+                        reason: read(overrideReasonAtom).trim() || (lang === 'ja' ? '一時的な制限解除' : 'Temporary override'),
+                      },
+                      { successNotice: L.noticeOverrideApplied },
+                    )
                   }
                 >
                   {L.overrideAdd}
@@ -1865,13 +2399,17 @@ export default function UsageGuardPanel() {
                 {snap.overrides.map((ov) => (
                   <Row key={ov.id} justify="between" align="center" wrap>
                     <Text size="xs">
-                      {ov.targetScope}:{ov.targetId} — {ov.reason}
+                      {`${L.overrideUntil} ${formatDateTime(ov.expiresAt)} · ${ov.reason}`}
                     </Text>
                     <Button
                       size="xs"
                       variant="ghost"
                       tone="danger"
-                      onPress={() => void callWorker('override.revoke', ov.id)}
+                      onPress={() =>
+                        void callWorker('override.revoke', ov.id, {
+                          successNotice: L.noticeOverrideRevoked,
+                        })
+                      }
                     >
                       {L.overrideRevoke}
                     </Button>
@@ -1883,19 +2421,22 @@ export default function UsageGuardPanel() {
             <Collapsible title={L.techDetails}>
               <KeyValue
                 items={[
-                  { label: 'Status', value: snap.statusKind },
+                  { label: L.techStatus, value: statusBadge.label, tone: statusBadge.tone === 'danger' ? 'danger' : statusBadge.tone === 'warning' ? 'warning' : statusBadge.tone === 'success' ? 'success' : 'neutral' },
                   {
-                    label: 'Legacy Skill',
-                    value: snap.legacyConflict.active ? snap.legacyConflict.reason : 'Inactive',
+                    label: L.techLegacySkill,
+                    value: snap.legacyConflict.active ? snap.legacyConflict.reason : L.techLegacyInactive,
                     tone: snap.legacyConflict.active ? 'warning' : 'success',
                   },
                   {
-                    label: 'Legacy Stop / Resume',
-                    value: `${snap.legacyConflict.legacyStopActive ? 'On' : 'Off'} / ${snap.legacyConflict.legacyResumeActive ? 'On' : 'Off'}`,
+                    label: L.techLegacyStopResume,
+                    value: `${snap.legacyConflict.legacyStopActive ? L.techOn : L.techOff} / ${snap.legacyConflict.legacyResumeActive ? L.techOn : L.techOff}`,
                   },
+                  ...(snap.health?.lastResetCheckSummary
+                    ? [{ label: L.techLastResetSummary, value: snap.health.lastResetCheckSummary }]
+                    : []),
                   {
-                    label: 'Last Error',
-                    value: snap.lastError ?? 'None',
+                    label: L.techLastError,
+                    value: snap.lastError ?? L.techNone,
                     tone: snap.lastError ? 'danger' : 'neutral',
                   },
                 ]}
@@ -1907,7 +2448,9 @@ export default function UsageGuardPanel() {
       {/* TAB 2: DYNAMIC QUOTA RULES */}
       {tab === 'usage' ? (
           <Stack gap="sm">
-            <Text size="xs" muted>{L.quotaIntro}</Text>
+            <Callout tone="neutral" icon="info">
+              <Text size="xs">{L.quotaIntro}</Text>
+            </Callout>
 
             {quotaGroups.length === 0 ? (
               <EmptyState title={L.noQuotaWindows} icon="activity" />
@@ -1918,8 +2461,28 @@ export default function UsageGuardPanel() {
                     {group.items.map(({ rule, windowLabel, currentPercent }) => {
                       const draftVal =
                         quotaDrafts[rule.quotaKey] ?? String(rule.stopThresholdPercent);
+                      const latch = latchByQuotaKey.get(rule.quotaKey);
+                      const isLatched = latch?.latched === true;
+                      const pctTone: 'danger' | 'warning' | 'neutral' =
+                        isLatched ||
+                        (currentPercent !== null &&
+                          rule.enabled &&
+                          currentPercent >= rule.stopThresholdPercent)
+                          ? 'danger'
+                          : currentPercent !== null &&
+                              rule.enabled &&
+                              currentPercent >= Math.max(rule.stopThresholdPercent - 15, 70)
+                            ? 'warning'
+                            : 'neutral';
+                      const trimmedDraft = draftVal.trim();
+                      const draftNum = Number(trimmedDraft);
+                      const draftDirty =
+                        trimmedDraft !== String(rule.stopThresholdPercent) &&
+                        Number.isFinite(draftNum);
+                      const resetLatchConfirmId = `latchReset:${rule.quotaKey}`;
+                      const confirmingLatchReset = confirmKey === resetLatchConfirmId;
                       return (
-                        <Box key={rule.quotaKey} border radius="sm" padding="sm">
+                        <Box key={rule.quotaKey} border={isLatched ? 'warning' : true} radius="sm" padding="sm">
                           <Stack gap="xs">
                             <Row justify="between" align="center" wrap>
                               <Switch
@@ -1927,78 +2490,161 @@ export default function UsageGuardPanel() {
                                 checked={rule.enabled}
                                 disabled={busy}
                                 onChange={(checked) =>
-                                  void callWorker('quota.upsert', { ...rule, enabled: checked })
+                                  void callWorker(
+                                    'quota.upsert',
+                                    { ...rule, enabled: checked },
+                                    { successNotice: L.noticeSaved },
+                                  )
                                 }
                               />
-                              {currentPercent !== null ? (
-                                <Text size="xs" muted>
-                                  {L.currentUsage} {Math.round(currentPercent)}%
-                                </Text>
-                              ) : null}
-                            </Row>
-                            <Stack gap="xs">
-                              <Slider
-                                label={windowLabel}
-                                labelHidden
-                                min={10}
-                                max={100}
-                                step={5}
-                                showValue={false}
-                                value={rule.stopThresholdPercent}
-                                disabled={busy}
-                                onChange={(pct) => {
-                                  set(quotaDraftsAtom, {
-                                    ...read(quotaDraftsAtom),
-                                    [rule.quotaKey]: String(pct),
-                                  });
-                                  void callWorker('quota.upsert', {
-                                    ...rule,
-                                    stopThresholdPercent: pct,
-                                  });
-                                }}
-                              />
-                              <Row gap="xs" align="center" justify="between">
-                                <Text size="xs" muted>{L.thresholdLabel}</Text>
-                                <Box width={80}>
-                                  <Input
-                                    label={L.thresholdLabel}
-                                    labelHidden
-                                    value={draftVal}
-                                    disabled={busy}
-                                    onChange={(val) => {
-                                      set(quotaDraftsAtom, {
-                                        ...read(quotaDraftsAtom),
-                                        [rule.quotaKey]: val,
-                                      });
-                                      const trimmed = val.trim();
-                                      if (/^\d{2,3}$/.test(trimmed)) {
-                                        const n = Number(trimmed);
-                                        if (n >= 10 && n <= 100 && n !== rule.stopThresholdPercent) {
-                                          void callWorker('quota.upsert', {
-                                            ...rule,
-                                            stopThresholdPercent: n,
-                                          });
-                                        }
-                                      }
-                                    }}
-                                    onSubmit={(val) => {
-                                      const parsed = Math.max(
-                                        10,
-                                        Math.min(100, Math.round(Number(val) || rule.stopThresholdPercent)),
-                                      );
-                                      set(quotaDraftsAtom, {
-                                        ...read(quotaDraftsAtom),
-                                        [rule.quotaKey]: String(parsed),
-                                      });
-                                      void callWorker('quota.upsert', {
-                                        ...rule,
-                                        stopThresholdPercent: parsed,
-                                      });
-                                    }}
-                                  />
-                                </Box>
+                              <Row gap="xs" align="center" wrap>
+                                {isLatched ? (
+                                  <Badge tone="danger">{L.quotaLatchedBadge}</Badge>
+                                ) : null}
+                                {currentPercent !== null ? (
+                                  <Text size="xs" weight="semibold" tone={pctTone}>
+                                    {`${L.currentUsage} ${Math.round(currentPercent)}%`}
+                                  </Text>
+                                ) : null}
                               </Row>
-                            </Stack>
+                            </Row>
+                            {currentPercent !== null ? (
+                              <Progress label={windowLabel} labelHidden value={currentPercent} />
+                            ) : null}
+                            {!rule.enabled ? (
+                              <Text size="xs" muted>{L.quotaDisabledHint}</Text>
+                            ) : (
+                              <Stack gap="xs">
+                                <Slider
+                                  label={windowLabel}
+                                  labelHidden
+                                  min={10}
+                                  max={100}
+                                  step={5}
+                                  showValue={false}
+                                  value={rule.stopThresholdPercent}
+                                  disabled={busy}
+                                  onChange={(pct) => {
+                                    set(quotaDraftsAtom, {
+                                      ...read(quotaDraftsAtom),
+                                      [rule.quotaKey]: String(pct),
+                                    });
+                                    void callWorker('quota.upsert', {
+                                      ...rule,
+                                      stopThresholdPercent: pct,
+                                    });
+                                  }}
+                                />
+                                <Row gap="xs" align="center" justify="between" wrap>
+                                  <Text size="xs" muted>{L.thresholdLabel}</Text>
+                                  <Row gap="xs" align="center">
+                                    <Box width={72}>
+                                      <Input
+                                        label={L.thresholdLabel}
+                                        labelHidden
+                                        value={draftVal}
+                                        disabled={busy}
+                                        onChange={(val) => {
+                                          set(quotaDraftsAtom, {
+                                            ...read(quotaDraftsAtom),
+                                            [rule.quotaKey]: val,
+                                          });
+                                          const trimmed = val.trim();
+                                          if (/^\d{2,3}$/.test(trimmed)) {
+                                            const n = Number(trimmed);
+                                            if (n >= 10 && n <= 100 && n !== rule.stopThresholdPercent) {
+                                              void callWorker('quota.upsert', {
+                                                ...rule,
+                                                stopThresholdPercent: n,
+                                              });
+                                            }
+                                          }
+                                        }}
+                                        onSubmit={(val) => {
+                                          const parsed = Math.max(
+                                            10,
+                                            Math.min(100, Math.round(Number(val) || rule.stopThresholdPercent)),
+                                          );
+                                          set(quotaDraftsAtom, {
+                                            ...read(quotaDraftsAtom),
+                                            [rule.quotaKey]: String(parsed),
+                                          });
+                                          void callWorker(
+                                            'quota.upsert',
+                                            { ...rule, stopThresholdPercent: parsed },
+                                            { successNotice: L.noticeSaved },
+                                          );
+                                        }}
+                                      />
+                                    </Box>
+                                    {draftDirty ? (
+                                      <Button
+                                        size="xs"
+                                        variant="outline"
+                                        tone="accent"
+                                        disabled={busy}
+                                        onPress={() => {
+                                          const parsed = Math.max(
+                                            10,
+                                            Math.min(100, Math.round(draftNum || rule.stopThresholdPercent)),
+                                          );
+                                          set(quotaDraftsAtom, {
+                                            ...read(quotaDraftsAtom),
+                                            [rule.quotaKey]: String(parsed),
+                                          });
+                                          void callWorker(
+                                            'quota.upsert',
+                                            { ...rule, stopThresholdPercent: parsed },
+                                            { successNotice: L.noticeSaved },
+                                          );
+                                        }}
+                                      >
+                                        {L.applyBtn}
+                                      </Button>
+                                    ) : null}
+                                  </Row>
+                                </Row>
+                              </Stack>
+                            )}
+                            {isLatched ? (
+                              <Row justify="end" gap="xs" wrap>
+                                {confirmingLatchReset ? (
+                                  <Row gap="xs" align="center">
+                                    <Button
+                                      size="xs"
+                                      variant="solid"
+                                      tone="warning"
+                                      disabled={busy}
+                                      onPress={() =>
+                                        void callWorker('latch.reset', rule.quotaKey, {
+                                          successNotice: L.noticeLatchCleared,
+                                        })
+                                      }
+                                    >
+                                      {L.quotaConfirmResetLatch}
+                                    </Button>
+                                    <Button
+                                      size="xs"
+                                      variant="ghost"
+                                      disabled={busy}
+                                      onPress={() => set(confirmActionAtom, null)}
+                                    >
+                                      {L.cancelBtn}
+                                    </Button>
+                                  </Row>
+                                ) : (
+                                  <Button
+                                    size="xs"
+                                    variant="outline"
+                                    tone="warning"
+                                    disabled={busy}
+                                    onPress={() => set(confirmActionAtom, resetLatchConfirmId)}
+                                  >
+                                    {L.quotaResetLatchBtn}
+                                  </Button>
+                                )}
+                              </Row>
+                            ) : null}
                           </Stack>
                         </Box>
                       );
@@ -2010,6 +2656,7 @@ export default function UsageGuardPanel() {
 
             <Card title={L.freshnessCard}>
               <Stack gap="sm">
+                <Text size="xs" muted>{L.freshnessHint}</Text>
                 <Slider
                   label={L.staleMinutes}
                   min={5}
@@ -2018,12 +2665,16 @@ export default function UsageGuardPanel() {
                   showValue
                   value={Math.round(snap.config.freshness.staleThresholdMs / 60_000)}
                   onChange={(mins) =>
-                    void callWorker('config.patch', {
-                      freshness: {
-                        ...snap.config.freshness,
-                        staleThresholdMs: mins * 60_000,
+                    void callWorker(
+                      'config.patch',
+                      {
+                        freshness: {
+                          ...snap.config.freshness,
+                          staleThresholdMs: mins * 60_000,
+                        },
                       },
-                    })
+                      { successNotice: L.noticeSaved },
+                    )
                   }
                 />
                 <Select
@@ -2034,13 +2685,17 @@ export default function UsageGuardPanel() {
                     { value: 'fail_safe_stop', label: L.staleStop },
                   ]}
                   onChange={(val) =>
-                    void callWorker('config.patch', {
-                      freshness: {
-                        ...snap.config.freshness,
-                        staleSafetyAction:
-                          val === 'fail_safe_stop' ? 'fail_safe_stop' : 'warn_and_block_resume',
+                    void callWorker(
+                      'config.patch',
+                      {
+                        freshness: {
+                          ...snap.config.freshness,
+                          staleSafetyAction:
+                            val === 'fail_safe_stop' ? 'fail_safe_stop' : 'warn_and_block_resume',
+                        },
                       },
-                    })
+                      { successNotice: L.noticeSaved },
+                    )
                   }
                 />
               </Stack>
@@ -2051,163 +2706,30 @@ export default function UsageGuardPanel() {
       {/* TAB 3: SCHEDULES */}
       {tab === 'schedules' ? (
           <Stack gap="sm">
-            <Card title={editingScheduleId ? L.editScheduleCard : L.addScheduleCard}>
-              <Stack gap="sm">
-                <Input
-                  label={L.ruleName}
-                  value={read(schedNameAtom)}
-                  onChange={(v) => set(schedNameAtom, v)}
-                />
-                <Select
-                  label={L.targetProvider}
-                  value={read(schedProviderAtom)}
-                  options={[
-                    { value: '*', label: L.allProviders },
-                    { value: 'zai-glm', label: 'Z.ai GLM' },
-                    { value: 'codex', label: 'Codex (OpenAI)' },
-                    { value: 'antigravity', label: 'Antigravity' },
-                    { value: 'anthropic', label: 'Claude (Anthropic)' },
-                  ]}
-                  onChange={(v) => set(schedProviderAtom, v)}
-                />
-                <Input
-                  label={L.timezone}
-                  value={read(schedTzAtom)}
-                  onChange={(v) => set(schedTzAtom, v)}
-                />
-                <Field label={L.weekdaysLabel}>
-                  <Stack gap="xs">
-                    <Row gap="xs" wrap>
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        onPress={() =>
-                          set(schedDaysAtom, { 0: false, 1: true, 2: true, 3: true, 4: true, 5: true, 6: false })
-                        }
-                      >
-                        {L.presetWeekdays}
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        onPress={() =>
-                          set(schedDaysAtom, { 0: true, 1: false, 2: false, 3: false, 4: false, 5: false, 6: true })
-                        }
-                      >
-                        {L.presetWeekend}
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="outline"
-                        onPress={() =>
-                          set(schedDaysAtom, { 0: true, 1: true, 2: true, 3: true, 4: true, 5: true, 6: true })
-                        }
-                      >
-                        {L.presetEveryDay}
-                      </Button>
-                      <Button
-                        size="xs"
-                        variant="ghost"
-                        onPress={() =>
-                          set(schedDaysAtom, { 0: false, 1: false, 2: false, 3: false, 4: false, 5: false, 6: false })
-                        }
-                      >
-                        {L.presetClear}
-                      </Button>
-                    </Row>
-                    <Row gap="xs" wrap={false}>
-                      {([0, 1, 2, 3, 4, 5, 6] as Weekday[]).map((wd) => {
-                        const days = read(schedDaysAtom);
-                        const active = days[wd];
-                        return (
-                          <Button
-                            key={wd}
-                            size="xs"
-                            variant={active ? 'solid' : 'outline'}
-                            tone={active ? 'accent' : 'neutral'}
-                            onPress={() =>
-                              set(schedDaysAtom, { ...days, [wd]: !active })
-                            }
-                          >
-                            {L.weekdays[wd]}
-                          </Button>
-                        );
-                      })}
-                    </Row>
-                  </Stack>
-                </Field>
-                <Switch
-                  label={L.allDay}
-                  checked={read(schedAllDayAtom)}
-                  onChange={(checked) => set(schedAllDayAtom, checked)}
-                />
-                {!read(schedAllDayAtom) ? (
-                  <Stack gap="xs">
-                    <Row gap="xs">
-                      <Input
-                        label={L.startTime}
-                        value={read(schedStartAtom)}
-                        onChange={(v) => set(schedStartAtom, v)}
-                      />
-                      <Input
-                        label={L.endTime}
-                        value={read(schedEndAtom)}
-                        onChange={(v) => set(schedEndAtom, v)}
-                      />
-                    </Row>
-                    <Text size="xs" muted>{L.overnightHint}</Text>
-                  </Stack>
-                ) : null}
-                <Input
-                  label={L.specificDate}
-                  value={read(schedSpecificDateAtom)}
-                  placeholder="2026-12-25"
-                  onChange={(v) => set(schedSpecificDateAtom, v)}
-                />
-                <Row gap="xs">
-                  <Button
-                    size="sm"
-                    disabled={busy}
-                    onPress={() => {
-                      const days = read(schedDaysAtom);
-                      const weekdays = ([0, 1, 2, 3, 4, 5, 6] as Weekday[]).filter((d) => days[d]);
-                      const specDate = read(schedSpecificDateAtom).trim();
-                      const allDay = read(schedAllDayAtom);
-                      const rule: ScheduleRule = {
-                        id: editingScheduleId ?? `sched_${Date.now()}`,
-                        name: read(schedNameAtom).trim() || 'Schedule',
-                        enabled: true,
-                        targetProviders: [read(schedProviderAtom)],
-                        timezone: read(schedTzAtom).trim() || 'Asia/Tokyo',
-                        ...(specDate ? { specificDates: [specDate] } : { weekdays }),
-                        ...(allDay
-                          ? { allDay: true }
-                          : {
-                              startTime: read(schedStartAtom).trim(),
-                              endTime: read(schedEndAtom).trim(),
-                            }),
-                      };
-                      void callWorker('schedule.upsert', rule);
-                      resetScheduleForm();
-                    }}
-                  >
-                    {editingScheduleId ? L.updateRule : L.saveRule}
-                  </Button>
-                  {editingScheduleId ? (
-                    <Button size="sm" variant="ghost" onPress={resetScheduleForm}>
-                      {L.cancelEdit}
-                    </Button>
+            {snap.nextTransitionAt || activeScheduleRules.length > 0 ? (
+              <Callout tone={activeScheduleRules.length > 0 ? 'warning' : 'neutral'} icon="calendar">
+                <Stack gap="none">
+                  {activeScheduleRules.length > 0 ? (
+                    <Text size="xs" weight="semibold">
+                      {`${L.activeSchedulesTitle}: ${activeScheduleRules.map((r) => r.name).join(', ')}`}
+                    </Text>
                   ) : null}
-                </Row>
-              </Stack>
-            </Card>
+                  {snap.nextTransitionAt ? (
+                    <Text size="xs" muted>
+                      {`${L.nextScheduleChange}${formatDateTime(snap.nextTransitionAt)}`}
+                    </Text>
+                  ) : null}
+                </Stack>
+              </Callout>
+            ) : null}
 
-            <Card title={L.savedSchedules}>
+            <Card title={`${L.savedSchedules} (${snap.config.scheduleRules.length})`}>
               {snap.config.scheduleRules.length === 0 ? (
                 <Text size="sm" muted>{L.noSchedules}</Text>
               ) : (
                 <Stack gap="xs">
                   {snap.config.scheduleRules.map((r) => {
+                    const isActiveNow = activeScheduleIdSet.has(r.id);
                     const daySummary = r.specificDates?.length
                       ? r.specificDates.join(', ')
                       : (r.weekdays ?? []).map((d) => L.weekdays[d]).join(' ');
@@ -2216,31 +2738,55 @@ export default function UsageGuardPanel() {
                         ? L.allProviders
                         : r.targetProviders.map((p) => formatProviderName(p, lang)).join(', ');
                     return (
-                      <Box key={r.id} border radius="sm" padding="sm">
+                      <Box key={r.id} border={isActiveNow ? 'warning' : true} radius="sm" padding="sm">
                         <Stack gap="xs">
                           <Row justify="between" align="center" wrap>
-                            <Text weight="semibold" size="sm">{r.name}</Text>
-                            <Row gap="xs">
-                              <Button
-                                size="xs"
-                                variant="ghost"
-                                onPress={() => loadScheduleForEdit(r)}
-                              >
-                                {L.edit}
-                              </Button>
-                              <Button
-                                size="xs"
-                                variant="ghost"
-                                tone="danger"
-                                onPress={() => void callWorker('schedule.delete', r.id)}
-                              >
-                                {L.delete}
-                              </Button>
+                            <Switch
+                              label={r.name}
+                              checked={r.enabled}
+                              disabled={busy}
+                              onChange={(checked) =>
+                                void callWorker(
+                                  'schedule.upsert',
+                                  { ...r, enabled: checked },
+                                  { successNotice: L.noticeScheduleSaved },
+                                )
+                              }
+                            />
+                            <Row gap="xs" align="center" wrap>
+                              {isActiveNow ? (
+                                <Badge tone="warning">{L.scheduleActiveBadge}</Badge>
+                              ) : !r.enabled ? (
+                                <Badge tone="neutral">{L.scheduleDisabledBadge}</Badge>
+                              ) : null}
                             </Row>
                           </Row>
                           <Text size="xs" muted>
                             {targetLabel} · {daySummary} · {r.allDay ? L.allDay : `${r.startTime}–${r.endTime}`} ({r.timezone})
                           </Text>
+                          <Row justify="end" gap="xs">
+                            <Button
+                              size="xs"
+                              variant="outline"
+                              disabled={busy}
+                              onPress={() => loadScheduleForEdit(r)}
+                            >
+                              {L.edit}
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              tone="danger"
+                              disabled={busy}
+                              onPress={() =>
+                                void callWorker('schedule.delete', r.id, {
+                                  successNotice: L.noticeScheduleDeleted,
+                                })
+                              }
+                            >
+                              {L.delete}
+                            </Button>
+                          </Row>
                         </Stack>
                       </Box>
                     );
@@ -2248,6 +2794,186 @@ export default function UsageGuardPanel() {
                 </Stack>
               )}
             </Card>
+
+            {snap.config.scheduleRules.length > 0 && !schedFormOpen && !editingScheduleId ? (
+              <Button
+                size="sm"
+                icon="add"
+                variant="outline"
+                tone="accent"
+                disabled={busy}
+                onPress={() => {
+                  resetScheduleForm();
+                  set(schedFormOpenAtom, true);
+                }}
+              >
+                {L.addScheduleBtn}
+              </Button>
+            ) : (
+              <Card title={editingScheduleId ? L.editScheduleCard : L.addScheduleCard}>
+                <Stack gap="sm">
+                  <Input
+                    label={L.ruleName}
+                    value={read(schedNameAtom)}
+                    onChange={(v) => set(schedNameAtom, v)}
+                  />
+                  <Select
+                    label={L.targetProvider}
+                    value={read(schedProviderAtom)}
+                    options={[
+                      { value: '*', label: L.allProviders },
+                      { value: 'zai-glm', label: 'Z.ai GLM' },
+                      { value: 'codex', label: 'Codex (OpenAI)' },
+                      { value: 'antigravity', label: 'Antigravity' },
+                      { value: 'anthropic', label: 'Claude (Anthropic)' },
+                    ]}
+                    onChange={(v) => set(schedProviderAtom, v)}
+                  />
+                  <Input
+                    label={L.timezone}
+                    value={read(schedTzAtom)}
+                    onChange={(v) => set(schedTzAtom, v)}
+                  />
+                  <Field label={L.weekdaysLabel}>
+                    <Stack gap="xs">
+                      <Row gap="xs" wrap>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          onPress={() =>
+                            set(schedDaysAtom, { 0: false, 1: true, 2: true, 3: true, 4: true, 5: true, 6: false })
+                          }
+                        >
+                          {L.presetWeekdays}
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          onPress={() =>
+                            set(schedDaysAtom, { 0: true, 1: false, 2: false, 3: false, 4: false, 5: false, 6: true })
+                          }
+                        >
+                          {L.presetWeekend}
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="outline"
+                          onPress={() =>
+                            set(schedDaysAtom, { 0: true, 1: true, 2: true, 3: true, 4: true, 5: true, 6: true })
+                          }
+                        >
+                          {L.presetEveryDay}
+                        </Button>
+                        <Button
+                          size="xs"
+                          variant="ghost"
+                          onPress={() =>
+                            set(schedDaysAtom, { 0: false, 1: false, 2: false, 3: false, 4: false, 5: false, 6: false })
+                          }
+                        >
+                          {L.presetClear}
+                        </Button>
+                      </Row>
+                      <Row gap="xs" wrap={false}>
+                        {([0, 1, 2, 3, 4, 5, 6] as Weekday[]).map((wd) => {
+                          const days = read(schedDaysAtom);
+                          const active = days[wd];
+                          return (
+                            <Button
+                              key={wd}
+                              size="xs"
+                              variant={active ? 'solid' : 'outline'}
+                              tone={active ? 'accent' : 'neutral'}
+                              onPress={() =>
+                                set(schedDaysAtom, { ...days, [wd]: !active })
+                              }
+                            >
+                              {L.weekdays[wd]}
+                            </Button>
+                          );
+                        })}
+                      </Row>
+                    </Stack>
+                  </Field>
+                  <Switch
+                    label={L.allDay}
+                    checked={read(schedAllDayAtom)}
+                    onChange={(checked) => set(schedAllDayAtom, checked)}
+                  />
+                  {!read(schedAllDayAtom) ? (
+                    <Stack gap="xs">
+                      <Row gap="xs">
+                        <Input
+                          label={L.startTime}
+                          value={read(schedStartAtom)}
+                          onChange={(v) => set(schedStartAtom, v)}
+                        />
+                        <Input
+                          label={L.endTime}
+                          value={read(schedEndAtom)}
+                          onChange={(v) => set(schedEndAtom, v)}
+                        />
+                      </Row>
+                      <Text size="xs" muted>{L.overnightHint}</Text>
+                    </Stack>
+                  ) : null}
+                  <Input
+                    label={L.specificDate}
+                    value={read(schedSpecificDateAtom)}
+                    placeholder="2026-12-25"
+                    onChange={(v) => set(schedSpecificDateAtom, v)}
+                  />
+                  <Row gap="xs">
+                    <Button
+                      size="sm"
+                      tone="accent"
+                      disabled={busy}
+                      onPress={() => {
+                        const days = read(schedDaysAtom);
+                        const weekdays = ([0, 1, 2, 3, 4, 5, 6] as Weekday[]).filter((d) => days[d]);
+                        const specDate = read(schedSpecificDateAtom).trim();
+                        const allDay = read(schedAllDayAtom);
+                        const tz = read(schedTzAtom).trim() || 'Asia/Tokyo';
+                        const startTime = read(schedStartAtom).trim();
+                        const endTime = read(schedEndAtom).trim();
+                        const clientErr = validateScheduleDraft(
+                          { timezone: tz, weekdays, specificDate: specDate, allDay, startTime, endTime },
+                          L,
+                        );
+                        if (clientErr) {
+                          set(errorBannerAtom, clientErr);
+                          return;
+                        }
+                        const rule: ScheduleRule = {
+                          id: editingScheduleId ?? `sched_${Date.now()}`,
+                          name: read(schedNameAtom).trim() || (lang === 'ja' ? '時間帯停止' : 'Schedule'),
+                          enabled: editingScheduleId ? read(schedEditEnabledAtom) : true,
+                          targetProviders: [read(schedProviderAtom)],
+                          timezone: tz,
+                          ...(specDate ? { specificDates: [specDate] } : { weekdays }),
+                          ...(allDay
+                            ? { allDay: true }
+                            : { startTime, endTime }),
+                        };
+                        void (async () => {
+                          const ok = await callWorker('schedule.upsert', rule, {
+                            successNotice: L.noticeScheduleSaved,
+                          });
+                          if (ok) resetScheduleForm();
+                        })();
+                      }}
+                    >
+                      {editingScheduleId ? L.updateRule : L.saveRule}
+                    </Button>
+                    {editingScheduleId || snap.config.scheduleRules.length > 0 ? (
+                      <Button size="sm" variant="ghost" onPress={resetScheduleForm}>
+                        {L.cancelEdit}
+                      </Button>
+                    ) : null}
+                  </Row>
+                </Stack>
+              </Card>
+            )}
           </Stack>
       ) : null}
 
@@ -2654,7 +3380,9 @@ export default function UsageGuardPanel() {
                     {mig ? (
                       <Row gap="sm" wrap>
                         <Text size="xs" muted>
-                          {`${L.ctxEstSavings}: ${formatCompactTokens(mig.estimatedTokenSavings)} ${L.ctxTokensUnit}`}
+                          {mig.estimatedTokenSavings !== null
+                            ? `${L.ctxEstSavings}: ${formatCompactTokens(mig.estimatedTokenSavings)} ${L.ctxTokensUnit}`
+                            : `${L.ctxEstSavings}: —`}
                         </Text>
                         <Text size="xs" muted>
                           {`${L.ctxConflictsLabel}: ${mig.conflictsCount}`}
@@ -2671,10 +3399,11 @@ export default function UsageGuardPanel() {
                       value={projMode}
                       options={modeOptions}
                       onChange={(val) =>
-                        void callWorker('context.setConfig', {
-                          projectId: projKey,
-                          mode: val,
-                        })
+                        void callWorker(
+                          'context.setConfig',
+                          { projectId: projKey, mode: val },
+                          { successNotice: L.noticeSaved },
+                        )
                       }
                     />
 
@@ -2685,9 +3414,24 @@ export default function UsageGuardPanel() {
                         variant="outline"
                         disabled={busy}
                         onPress={() =>
-                          void callWorker('context.runMigrationDryRun', {
-                            projectRoot: projKey,
-                          })
+                          void callWorker(
+                            'context.runMigrationDryRun',
+                            { projectRoot: projKey },
+                            {
+                              noticeTone: 'accent',
+                              successNotice: (obj) => {
+                                const sum = obj['dryRunPlanSummary'] as
+                                  | { estimatedTokenSavings?: number; conflictsCount?: number }
+                                  | undefined;
+                                if (!sum) return L.noticeSaved;
+                                const sav = formatCompactTokens(sum.estimatedTokenSavings ?? 0);
+                                const conf = sum.conflictsCount ?? 0;
+                                return lang === 'ja'
+                                  ? `事前確認完了 (${labelName}): 削減見込み ${sav} ${L.ctxTokensUnit} / 要確認 ${conf}件`
+                                  : `Preview complete (${labelName}): est. -${sav} ${L.ctxTokensUnit} / ${conf} needs review`;
+                              },
+                            },
+                          )
                         }
                       >
                         {L.ctxDryRunBtn}
@@ -2699,28 +3443,55 @@ export default function UsageGuardPanel() {
                         tone="accent"
                         disabled={busy || !canApply}
                         onPress={() =>
-                          void callWorker('context.applyMigration', {
-                            projectRoot: projKey,
-                          })
+                          void callWorker(
+                            'context.applyMigration',
+                            { projectRoot: projKey },
+                            { successNotice: L.noticeMigrationApplied },
+                          )
                         }
                       >
                         {L.ctxApplyBtn}
                       </Button>
                       {mig?.backupManifestPath ? (
-                        <Button
-                          size="xs"
-                          icon="refresh"
-                          variant="outline"
-                          tone="warning"
-                          disabled={busy}
-                          onPress={() =>
-                            void callWorker('context.rollbackMigration', {
-                              projectRoot: projKey,
-                            })
-                          }
-                        >
-                          {L.ctxRollbackBtn}
-                        </Button>
+                        confirmKey === `rollback:${projKey}` ? (
+                          <Row gap="xs" align="center">
+                            <Button
+                              size="xs"
+                              icon="refresh"
+                              variant="solid"
+                              tone="warning"
+                              disabled={busy}
+                              onPress={() =>
+                                void callWorker(
+                                  'context.rollbackMigration',
+                                  { projectRoot: projKey },
+                                  { successNotice: L.noticeMigrationRolledBack },
+                                )
+                              }
+                            >
+                              {L.confirmRollbackBtn}
+                            </Button>
+                            <Button
+                              size="xs"
+                              variant="ghost"
+                              disabled={busy}
+                              onPress={() => set(confirmActionAtom, null)}
+                            >
+                              {L.cancelBtn}
+                            </Button>
+                          </Row>
+                        ) : (
+                          <Button
+                            size="xs"
+                            icon="refresh"
+                            variant="outline"
+                            tone="warning"
+                            disabled={busy}
+                            onPress={() => set(confirmActionAtom, `rollback:${projKey}`)}
+                          >
+                            {L.ctxRollbackBtn}
+                          </Button>
+                        )
                       ) : null}
                       <Button
                         size="xs"
@@ -2730,9 +3501,11 @@ export default function UsageGuardPanel() {
                         tooltip={L.ctxRemoveProjectTooltip}
                         disabled={busy}
                         onPress={() =>
-                          void callWorker('context.hideProject', {
-                            projectId: projKey,
-                          })
+                          void callWorker(
+                            'context.hideProject',
+                            { projectId: projKey },
+                            { successNotice: L.noticeProjectRemoved },
+                          )
                         }
                       >
                         {L.ctxRemoveProjectBtn}
@@ -2988,9 +3761,11 @@ export default function UsageGuardPanel() {
                                 const target = selectedAddPick;
                                 if (!target) return;
                                 set(ctxAddProjectPickAtom, '');
-                                void callWorker('context.addProject', {
-                                  projectRoot: target,
-                                });
+                                void callWorker(
+                                  'context.addProject',
+                                  { projectRoot: target },
+                                  { successNotice: L.noticeProjectAdded },
+                                );
                               }}
                             >
                               {L.ctxAddProjectBtn}
@@ -3019,9 +3794,11 @@ export default function UsageGuardPanel() {
                               const target = projectPathDraft.trim();
                               if (!target) return;
                               set(ctxProjectPathAtom, '');
-                              void callWorker('context.addProject', {
-                                projectRoot: target,
-                              });
+                              void callWorker(
+                                'context.addProject',
+                                { projectRoot: target },
+                                { successNotice: L.noticeProjectAdded },
+                              );
                             }}
                           >
                             {L.ctxAddProjectBtn}
@@ -3198,13 +3975,17 @@ export default function UsageGuardPanel() {
                                 <Box border="warning" radius="sm" padding="xs">
                                   <Stack gap="none">
                                     <Row justify="between" align="center" wrap>
-                                      <Text size="xs" weight="medium">{`Phase: ${rot.phase}`}</Text>
+                                      <Text size="xs" weight="medium">
+                                        {`${L.ctxPhaseLabel}: ${formatRotationPhaseLabel(rot.phase, lang)}`}
+                                      </Text>
                                       {rot.holdBothGenerations ? (
                                         <Badge tone="warning">{L.ctxHoldBothWarning}</Badge>
                                       ) : null}
                                     </Row>
                                     {rot.blockReason ? (
-                                      <Text size="xs" tone="warning">{rot.blockReason}</Text>
+                                      <Text size="xs" tone="warning">
+                                        {formatRotationBlockReasonLabel(rot.blockReason, lang)}
+                                      </Text>
                                     ) : null}
                                   </Stack>
                                 </Box>
@@ -3369,7 +4150,11 @@ export default function UsageGuardPanel() {
                         value={cgCfg.defaultMode}
                         options={modeOptions}
                         onChange={(val) =>
-                          void callWorker('context.setConfig', { defaultMode: val })
+                          void callWorker(
+                            'context.setConfig',
+                            { defaultMode: val },
+                            { successNotice: L.noticeSaved },
+                          )
                         }
                       />
                     </Field>
@@ -3395,9 +4180,11 @@ export default function UsageGuardPanel() {
                               Math.round(Number(budgetDraft) || cgCfg.softHandoffTokenBudget),
                             );
                             set(ctxBudgetDraftAtom, String(parsed));
-                            void callWorker('context.setConfig', {
-                              softHandoffTokenBudget: parsed,
-                            });
+                            void callWorker(
+                              'context.setConfig',
+                              { softHandoffTokenBudget: parsed },
+                              { successNotice: L.noticeSaved },
+                            );
                           }}
                         >
                           {L.ctxSaveBudget}
@@ -3482,18 +4269,22 @@ export default function UsageGuardPanel() {
                               Math.min(50, Math.round(Number(scMaxCallsDraft) || 5)),
                             );
                             set(ctxScMaxCallsAtom, String(maxCalls));
-                            void callWorker('context.setConfig', {
-                              semanticClassifier: {
-                                enabled: scEnabled,
-                                policy: {
-                                  harness: scHarness,
-                                  provider: scProvider.trim(),
-                                  model: scModel.trim(),
-                                  effort: scEffortUi.kind === 'fixed' ? null : (scEffortValue ?? 'low'),
+                            void callWorker(
+                              'context.setConfig',
+                              {
+                                semanticClassifier: {
+                                  enabled: scEnabled,
+                                  policy: {
+                                    harness: scHarness,
+                                    provider: scProvider.trim(),
+                                    model: scModel.trim(),
+                                    effort: scEffortUi.kind === 'fixed' ? null : (scEffortValue ?? 'low'),
+                                  },
+                                  maxCallsPerRun: maxCalls,
                                 },
-                                maxCallsPerRun: maxCalls,
                               },
-                            });
+                              { successNotice: L.noticeSaved },
+                            );
                           }}
                         >
                           {L.ctxSemanticSave}
@@ -3971,8 +4762,14 @@ export default function UsageGuardPanel() {
                                       maxConsecutiveFailures: 2,
                                       maxSwitchesPerWindow: 4,
                                     };
-                                    set(ctxSwitchRuleDraftAtom, EMPTY_SWITCH_RULE_DRAFT);
-                                    void callWorker('context.saveSwitchRule', payload);
+                                    void (async () => {
+                                      const ok = await callWorker('context.saveSwitchRule', payload, {
+                                        successNotice: L.noticeSaved,
+                                      });
+                                      if (ok) {
+                                        set(ctxSwitchRuleDraftAtom, EMPTY_SWITCH_RULE_DRAFT);
+                                      }
+                                    })();
                                   }}
                                 >
                                   {L.ctxSwitchSaveRule}
@@ -4057,113 +4854,188 @@ export default function UsageGuardPanel() {
 
       {/* TAB 5: RESPONSIVE SUPPORT MATRIX (NO CLIPPING AT 250px) */}
       {tab === 'matrix' ? (
-          <Stack gap="sm">
-            <Callout tone="neutral">{L.matrixNote}</Callout>
-            <Stack gap="xs">
-              {snap.supportMatrix.map((entry) => (
-                <Box key={entry.id} border radius="sm" padding="sm">
+        (() => {
+          const coreEntries = snap.supportMatrix.filter((e) => CORE_MATRIX_IDS.has(e.id));
+          const otherEntries = snap.supportMatrix.filter((e) => !CORE_MATRIX_IDS.has(e.id));
+          const renderMatrixEntry = (entry: DashboardSnapshot['supportMatrix'][number]) => (
+            <Box key={entry.id} border radius="sm" padding="sm">
+              <Stack gap="xs">
+                <Text weight="semibold" size="sm">{entry.displayName}</Text>
+                <Row justify="between" align="center" wrap>
+                  <Text size="xs" muted>{L.usageLabel}</Text>
+                  <Badge
+                    tone={
+                      entry.usageSupport.tier === 'live-verified'
+                        ? 'success'
+                        : entry.usageSupport.tier === 'unsupported'
+                          ? 'neutral'
+                          : 'accent'
+                    }
+                  >
+                    {formatVerificationTier(entry.usageSupport.tier, lang)}
+                  </Badge>
+                </Row>
+                <Row justify="between" align="center" wrap>
+                  <Text size="xs" muted>{L.controlLabel}</Text>
+                  <Badge
+                    tone={
+                      entry.controlSupport.tier === 'live-verified'
+                        ? 'success'
+                        : entry.controlSupport.tier === 'unsupported'
+                          ? 'neutral'
+                          : 'warning'
+                    }
+                  >
+                    {formatVerificationTier(entry.controlSupport.tier, lang)}
+                  </Badge>
+                </Row>
+                {entry.contextSupport ? (
                   <Stack gap="xs">
-                    <Text weight="semibold" size="sm">{entry.displayName}</Text>
+                    <Separator />
                     <Row justify="between" align="center" wrap>
-                      <Text size="xs" muted>{L.usageLabel}</Text>
+                      <Text size="xs" muted>{L.ctxSupportLabel}</Text>
                       <Badge
                         tone={
-                          entry.usageSupport.tier === 'live-verified'
+                          entry.contextSupport.tier === 'live-verified'
                             ? 'success'
-                            : entry.usageSupport.tier === 'unsupported'
-                              ? 'neutral'
-                              : 'accent'
-                        }
-                      >
-                        {formatVerificationTier(entry.usageSupport.tier, lang)}
-                      </Badge>
-                    </Row>
-                    <Row justify="between" align="center" wrap>
-                      <Text size="xs" muted>{L.controlLabel}</Text>
-                      <Badge
-                        tone={
-                          entry.controlSupport.tier === 'live-verified'
-                            ? 'success'
-                            : entry.controlSupport.tier === 'unsupported'
+                            : entry.contextSupport.tier === 'unsupported'
                               ? 'neutral'
                               : 'warning'
                         }
                       >
-                        {formatVerificationTier(entry.controlSupport.tier, lang)}
+                        {formatVerificationTier(entry.contextSupport.tier, lang)}
                       </Badge>
                     </Row>
-                    {entry.contextSupport ? (
-                      <Stack gap="xs">
-                        <Separator />
-                        <Row justify="between" align="center" wrap>
-                          <Text size="xs" muted>{L.ctxSupportLabel}</Text>
-                          <Badge
-                            tone={
-                              entry.contextSupport.tier === 'live-verified'
-                                ? 'success'
-                                : entry.contextSupport.tier === 'unsupported'
-                                  ? 'neutral'
-                                  : 'warning'
-                            }
-                          >
-                            {formatVerificationTier(entry.contextSupport.tier, lang)}
-                          </Badge>
-                        </Row>
-                        <Text size="xs" muted>
-                          {[
-                            `${L.ctxSupportObs}: ${L.ctxCapState[entry.contextSupport.contextObservation]}`,
-                            `${L.ctxSupportCache}: ${L.ctxCapState[entry.contextSupport.cacheObservation]}`,
-                            `${L.ctxSupportLaunch}: ${L.ctxCapState[entry.contextSupport.freshSessionLaunch]}`,
-                            `${L.ctxSupportFence}: ${L.ctxCapState[entry.contextSupport.safeRetirementFence]}`,
-                            `${L.ctxSupportDocs}: ${L.ctxCapState[entry.contextSupport.documentManagement]}`,
-                          ].join(' · ')}
-                        </Text>
-                        <Collapsible title={L.techDetails}>
-                          <Text size="xs" muted>{entry.contextSupport.notes}</Text>
-                        </Collapsible>
-                      </Stack>
-                    ) : null}
+                    <Text size="xs" muted>
+                      {[
+                        `${L.ctxSupportObs}: ${L.ctxCapState[entry.contextSupport.contextObservation]}`,
+                        `${L.ctxSupportCache}: ${L.ctxCapState[entry.contextSupport.cacheObservation]}`,
+                        `${L.ctxSupportLaunch}: ${L.ctxCapState[entry.contextSupport.freshSessionLaunch]}`,
+                        `${L.ctxSupportFence}: ${L.ctxCapState[entry.contextSupport.safeRetirementFence]}`,
+                        `${L.ctxSupportDocs}: ${L.ctxCapState[entry.contextSupport.documentManagement]}`,
+                      ].join(' · ')}
+                    </Text>
+                    <Collapsible title={L.techDetails}>
+                      <Text size="xs" muted>{entry.contextSupport.notes}</Text>
+                    </Collapsible>
                   </Stack>
-                </Box>
-              ))}
+                ) : null}
+              </Stack>
+            </Box>
+          );
+          return (
+            <Stack gap="sm">
+              <Callout tone="neutral" icon="info">
+                <Text size="xs">{L.matrixNote}</Text>
+              </Callout>
+              <Card title={L.matrixCoreSection}>
+                <Stack gap="xs">
+                  {coreEntries.map(renderMatrixEntry)}
+                </Stack>
+              </Card>
+              {otherEntries.length > 0 ? (
+                <Collapsible
+                  title={`${L.matrixOtherSection} (${otherEntries.length})`}
+                  defaultOpen={false}
+                >
+                  <Stack gap="xs">
+                    {otherEntries.map(renderMatrixEntry)}
+                  </Stack>
+                </Collapsible>
+              ) : null}
             </Stack>
-          </Stack>
+          );
+        })()
       ) : null}
 
       {/* TAB 6: AUDIT LOG */}
       {tab === 'audit' ? (
           <Stack gap="sm">
-            <Row justify="between" align="center">
+            <Row justify="between" align="center" wrap>
               <Text weight="semibold" size="sm">{L.auditCard}</Text>
-              <Button
-                size="xs"
-                variant="outline"
-                tone="danger"
-                disabled={busy}
-                onPress={() => void callWorker('audit.clear')}
-              >
-                {L.clearAudit}
-              </Button>
+              {confirmKey === 'auditClear' ? (
+                <Row gap="xs" align="center">
+                  <Button
+                    size="xs"
+                    variant="solid"
+                    tone="danger"
+                    disabled={busy}
+                    onPress={() =>
+                      void callWorker('audit.clear', undefined, {
+                        successNotice: L.noticeLogsCleared,
+                      })
+                    }
+                  >
+                    {L.confirmClearAudit}
+                  </Button>
+                  <Button
+                    size="xs"
+                    variant="ghost"
+                    disabled={busy}
+                    onPress={() => set(confirmActionAtom, null)}
+                  >
+                    {L.cancelBtn}
+                  </Button>
+                </Row>
+              ) : (
+                <Button
+                  size="xs"
+                  variant="outline"
+                  tone="danger"
+                  disabled={busy || snap.auditEntries.length === 0}
+                  onPress={() => set(confirmActionAtom, 'auditClear')}
+                >
+                  {L.clearAudit}
+                </Button>
+              )}
             </Row>
             <Row gap="xs" wrap>
               {(
                 [
-                  ['all', L.filterAll],
-                  ['health', L.filterHealth],
-                  ['control', L.filterControl],
-                  ['errors', L.filterErrors],
+                  ['all', `${L.filterAll} (${auditCounts.all})`],
+                  ['health', `${L.filterHealth} (${auditCounts.health})`],
+                  ['control', `${L.filterControl} (${auditCounts.control})`],
+                  ['errors', `${L.filterErrors} (${auditCounts.errors})`],
                 ] as const
               ).map(([key, label]) => (
                 <Button
                   key={key}
                   size="xs"
                   variant={auditFilter === key ? 'solid' : 'outline'}
-                  tone={auditFilter === key ? 'accent' : 'neutral'}
+                  tone={
+                    auditFilter === key
+                      ? key === 'errors' && auditCounts.errors > 0
+                        ? 'danger'
+                        : 'accent'
+                      : key === 'errors' && auditCounts.errors > 0
+                        ? 'warning'
+                        : 'neutral'
+                  }
                   onPress={() => set(auditFilterAtom, key)}
                 >
                   {label}
                 </Button>
               ))}
+            </Row>
+            <Row gap="xs" align="center">
+              <Box grow>
+                <Input
+                  label={L.auditSearchPlaceholder}
+                  labelHidden
+                  placeholder={L.auditSearchPlaceholder}
+                  value={auditSearch}
+                  onChange={(val) => set(auditSearchAtom, val)}
+                />
+              </Box>
+              {auditSearch.trim() ? (
+                <Button
+                  size="xs"
+                  variant="ghost"
+                  onPress={() => set(auditSearchAtom, '')}
+                >
+                  {L.presetClear}
+                </Button>
+              ) : null}
             </Row>
             {snap.auditEntries.length === 0 ? (
               <EmptyState title={L.noAudit} icon="file-text" />

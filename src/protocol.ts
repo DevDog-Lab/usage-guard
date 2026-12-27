@@ -198,6 +198,7 @@ export interface DashboardSnapshot {
   readonly overrides: readonly TemporaryOverride[];
   readonly manualPausedTargets: readonly string[];
   readonly nextTransitionAt: number | null;
+  readonly activeScheduleRuleIds?: readonly string[];
   readonly supportMatrix: readonly AgentCapabilityMatrixEntry[];
   readonly auditEntries: readonly AuditEntry[];
   readonly lastError: string | null;
