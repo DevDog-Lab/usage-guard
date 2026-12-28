@@ -62,6 +62,14 @@ import {
   type OrchestrationTaskRecord,
 } from './adapters/execution/orchestration-cli.ts';
 import {
+  clampRemotePollIntervalSeconds,
+  DEFAULT_REMOTE_POLL_INTERVAL_SECONDS,
+  OrcaRemoteProxyClient,
+  validateRemoteEnvironmentSelector,
+  validateRemotePluginKey,
+  type DiscoveredRemoteEnvironment,
+} from './adapters/execution/remote-proxy.ts';
+import {
   canStopOrchestrationWorker,
   OrchestrationExecutionAdapter,
   OrchestrationMutationError,
@@ -192,8 +200,10 @@ import {
   type ContextGuardConfig,
   type PersistedGuardState,
   type PersistedProjectMigrationRecord,
+  type GuardOperatingMode,
   type PersistedUserConfig,
   type ProjectContextGuardOverride,
+  type RemoteControlConfig,
 } from './core/store.ts';
 import {
   buildStopCoordinatorHandoff,
@@ -227,6 +237,7 @@ import type {
   PanelStandaloneChatView,
   PanelWorkerView,
   ProjectMigrationSummaryView,
+  RemoteControlStatusView,
   RotationAdvisoryView,
   UsageWithFreshness,
 } from './protocol.ts';
@@ -238,6 +249,8 @@ import {
 
 interface MinimalOrcaWorkerApi {
   readonly locale?: string;
+  /** Optional test-only injection for Remote Control Mode CLI proxy client. */
+  readonly _remoteProxyClient?: OrcaRemoteProxyClient;
   readonly host: {
     call(method: string, params?: unknown): Promise<unknown>;
   };
@@ -8168,6 +8181,331 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
   const sessionShowCache = new Map<string, { fetchedAt: number; info: AgentSessionShowInfo }>();
   let lastModelDiscoveryAt = 0;
   let claudeRoutedToZai = false;
+
+  // Remote Control Mode state (for client machines such as MacBook Pro paired to Mac mini)
+  const remoteProxy = orca._remoteProxyClient ?? new OrcaRemoteProxyClient();
+  let latestRemoteEnvironments: readonly DiscoveredRemoteEnvironment[] = [];
+  let lastRemoteEnvDiscoverAt = 0;
+  let latestRemoteDashboard: DashboardSnapshot | null = null;
+  let lastRemoteSyncAt: number | null = null;
+  let remoteConnected = false;
+  let remotePluginKeyResolved: string | null = null;
+  let remotePluginStatus: string | null = null;
+  let remoteLastError: string | null = null;
+  let lastSeenSettingsOperatingMode: string | undefined;
+  let lastSeenSettingsRemoteEnv: string | undefined;
+
+  function getRemoteControlConfig(): Required<RemoteControlConfig> {
+    const raw = state.config.remoteControl;
+    const envCheck = validateRemoteEnvironmentSelector(raw?.environment);
+    const keyCheck = validateRemotePluginKey(raw?.remotePluginKey);
+    return {
+      mode: raw?.mode === 'remote' ? 'remote' : 'local',
+      environment: envCheck.ok ? envCheck.selector : null,
+      remotePluginKey: keyCheck.ok ? keyCheck.pluginKey : null,
+      pollIntervalSeconds: clampRemotePollIntervalSeconds(
+        raw?.pollIntervalSeconds ?? DEFAULT_REMOTE_POLL_INTERVAL_SECONDS,
+      ),
+    };
+  }
+
+  function isRemoteControlMode(): boolean {
+    return getRemoteControlConfig().mode === 'remote';
+  }
+
+  function resolveRemoteDisplayName(envSelector: string | null): string | null {
+    if (!envSelector) return null;
+    const lower = envSelector.trim().toLowerCase();
+    const matched = latestRemoteEnvironments.find(
+      (e) =>
+        e.selector.toLowerCase() === lower ||
+        e.id.toLowerCase() === lower ||
+        e.name.toLowerCase() === lower,
+    );
+    return matched?.name ?? envSelector;
+  }
+
+  function buildRemoteStatusView(): RemoteControlStatusView {
+    const cfg = getRemoteControlConfig();
+    return {
+      mode: cfg.mode,
+      environment: cfg.environment,
+      remotePluginKey: cfg.remotePluginKey ?? remotePluginKeyResolved,
+      pollIntervalSeconds: cfg.pollIntervalSeconds,
+      connected: cfg.mode === 'remote' ? remoteConnected : false,
+      remoteMachineName: resolveRemoteDisplayName(cfg.environment),
+      remotePluginStatus: cfg.mode === 'remote' ? remotePluginStatus : null,
+      lastSyncedAt: cfg.mode === 'remote' ? lastRemoteSyncAt : null,
+      lastError: cfg.mode === 'remote' ? remoteLastError : null,
+      availableEnvironments: latestRemoteEnvironments,
+    };
+  }
+
+  function attachRemoteStatus(snapshot: DashboardSnapshot): DashboardSnapshot {
+    return compactDashboardForPanel({
+      ...snapshot,
+      remoteControl: buildRemoteStatusView(),
+    });
+  }
+
+  function buildRemoteFallbackDashboard(now: number): DashboardSnapshot {
+    const remoteView = buildRemoteStatusView();
+    if (latestRemoteDashboard) {
+      return attachRemoteStatus(latestRemoteDashboard);
+    }
+    return compactDashboardForPanel({
+      generatedAt: now,
+      statusKind: remoteView.lastError ? 'error' : 'normal',
+      health: {
+        healthy: false,
+        storageHealthy,
+        startedAt: workerStartedAt,
+        lastTickAt: lastRemoteSyncAt,
+        lastUsageReadAt: null,
+        lastResetCheckAt: null,
+        lastResetCheckStatus: null,
+        lastResetCheckSummary: null,
+        nextResetCheckAt: null,
+        nextResetCheckProvider: null,
+        scheduledResetChecks: [],
+      },
+      config: state.config,
+      legacyConflict: {
+        active: false,
+        legacyStopActive: false,
+        legacyResumeActive: false,
+        launchAgentLoaded: false,
+        heartbeatAgeMs: null,
+        pendingLegacyHolds: [],
+        reason: 'remote_control_mode',
+      },
+      usage: [],
+      latches: [],
+      workers: [],
+      coordinators: [],
+      standaloneChats: [],
+      overrides: [],
+      manualPausedTargets: [],
+      nextTransitionAt: null,
+      supportMatrix: AGENT_CAPABILITY_MATRIX,
+      auditEntries: [],
+      lastError: null,
+      remoteControl: remoteView,
+    });
+  }
+
+  async function refreshRemoteEnvironments(force = false, now = Date.now()): Promise<void> {
+    if (!force && now - lastRemoteEnvDiscoverAt < 5 * 60_000 && latestRemoteEnvironments.length > 0) {
+      return;
+    }
+    try {
+      const found = await remoteProxy.discoverEnvironments();
+      latestRemoteEnvironments = found;
+      lastRemoteEnvDiscoverAt = now;
+    } catch {
+      // Fail-soft: preserve previous list
+    }
+  }
+
+  async function updateRemoteStatusBar(dash: DashboardSnapshot | null, now: number): Promise<void> {
+    const remoteView = buildRemoteStatusView();
+    const targetLabel = remoteView.remoteMachineName ?? remoteView.environment ?? 'Remote';
+    const locale = resolveLocale(dash?.config.locale ?? state.config.locale, orca.locale);
+
+    if (!remoteView.environment || !remoteView.connected || !dash) {
+      const statusPayload = buildStatusBarPayload({
+        locale,
+        displayMode: state.config.statusBarMode,
+        stateKind: remoteView.lastError ? 'error' : 'unsupported',
+        dryRun: false,
+        legacySkillActive: false,
+        hasStaleCache: false,
+        activeStopCodes: [],
+        usageSummary: null,
+        errorDetail:
+          remoteView.lastError ??
+          (locale === 'ja' ? '接続先のペアリング環境を選択してください' : 'Select a paired Orca host'),
+        remoteTargetLabel: targetLabel,
+      });
+      await orca.host.call('statusBar.update', statusPayload).catch(() => {});
+      return;
+    }
+
+    const allStopCodes = Array.from(new Set(dash.workers.flatMap((w) => w.stopReasons)));
+    const remoteSnapshots = dash.usage.map((u) => u.snapshot);
+    const earliestReset =
+      remoteSnapshots
+        .flatMap((s) => s.windows.map((w) => w.resetsAt))
+        .filter((t): t is number => t !== null && t > now)
+        .sort((a, b) => a - b)[0] ?? null;
+    const stoppedWorkerCount = dash.workers.filter((w) => w.stopConfirmed).length;
+
+    const statusPayload = buildStatusBarPayload({
+      locale,
+      displayMode: dash.config.statusBarMode ?? state.config.statusBarMode,
+      stateKind: dash.statusKind,
+      dryRun: dash.config.dryRun,
+      legacySkillActive: dash.legacyConflict.active,
+      hasStaleCache: dash.usage.some(
+        (u) => u.snapshot.status === 'ok' && u.freshness.state === 'stale',
+      ),
+      activeStopCodes: allStopCodes,
+      stoppedWorkerCount,
+      usageSummary: summarizeSnapshots(remoteSnapshots),
+      nextResetLabel: formatShortTime(earliestReset, 'Asia/Tokyo'),
+      nextTransitionLabel: formatShortTime(dash.nextTransitionAt, 'Asia/Tokyo'),
+      errorDetail: dash.lastError,
+      remoteTargetLabel: targetLabel,
+    });
+    await orca.host.call('statusBar.update', statusPayload).catch(() => {});
+  }
+
+  function isDashboardSnapshotPayload(val: unknown): val is DashboardSnapshot {
+    return (
+      typeof val === 'object' &&
+      val !== null &&
+      typeof (val as Record<string, unknown>)['generatedAt'] === 'number' &&
+      typeof (val as Record<string, unknown>)['statusKind'] === 'string' &&
+      Array.isArray((val as Record<string, unknown>)['usage'])
+    );
+  }
+
+  async function forwardRemoteRpc(
+    method: string,
+    input: unknown,
+    now = Date.now(),
+  ): Promise<{ readonly ok: true; readonly data: unknown } | { readonly ok: false; readonly error: string }> {
+    const cfg = getRemoteControlConfig();
+    if (!cfg.environment) {
+      remoteConnected = false;
+      remoteLastError = 'Remote paired environment is not configured.';
+      return { ok: false, error: remoteLastError };
+    }
+
+    const res = await remoteProxy.request<unknown>({
+      environment: cfg.environment,
+      preferredPluginKey: cfg.remotePluginKey,
+      method,
+      ...(input !== undefined ? { input } : {}),
+      timeoutMs: method === 'guard.forceRestartAndResume' || method.startsWith('context.run') ? 45_000 : 25_000,
+    });
+
+    if (!res.ok) {
+      remoteConnected = false;
+      remoteLastError = res.errorMessage ?? res.errorCode ?? 'remote_request_failed';
+      await updateRemoteStatusBar(null, now);
+      return { ok: false, error: remoteLastError };
+    }
+
+    remoteConnected = true;
+    remoteLastError = null;
+    if (res.pluginKey) remotePluginKeyResolved = res.pluginKey;
+    remotePluginStatus = 'running';
+    lastRemoteSyncAt = now;
+
+    const payload = res.result;
+    if (isDashboardSnapshotPayload(payload)) {
+      latestRemoteDashboard = payload;
+      const stamped = attachRemoteStatus(payload);
+      await updateRemoteStatusBar(payload, now);
+      orca.panels?.post('dashboard.updated', stamped);
+      return { ok: true, data: stamped };
+    }
+    if (payload && typeof payload === 'object' && !Array.isArray(payload)) {
+      const obj = payload as Record<string, unknown>;
+      if (isDashboardSnapshotPayload(obj['dashboard'])) {
+        latestRemoteDashboard = obj['dashboard'];
+        const stamped = attachRemoteStatus(obj['dashboard']);
+        await updateRemoteStatusBar(obj['dashboard'], now);
+        orca.panels?.post('dashboard.updated', stamped);
+        return { ok: true, data: { ...obj, dashboard: stamped } };
+      }
+    }
+    return { ok: true, data: payload };
+  }
+
+  async function runRemoteTick(nowWall: number, forceRefresh: boolean, wokeFromSleep: boolean): Promise<void> {
+    const cfg = getRemoteControlConfig();
+    if (forceRefresh || latestRemoteEnvironments.length === 0 || nowWall - lastRemoteEnvDiscoverAt >= 5 * 60_000) {
+      await refreshRemoteEnvironments(forceRefresh, nowWall);
+    }
+    if (!cfg.environment) {
+      remoteConnected = false;
+      remoteLastError = null;
+      latestRemoteDashboard = null;
+      const fallback = buildRemoteFallbackDashboard(nowWall);
+      await updateRemoteStatusBar(null, nowWall);
+      orca.panels?.post('dashboard.updated', fallback);
+      return;
+    }
+
+    const pollMs = cfg.pollIntervalSeconds * 1000;
+    if (!forceRefresh && !wokeFromSleep && lastRemoteSyncAt !== null && nowWall - lastRemoteSyncAt < pollMs) {
+      return;
+    }
+
+    const fwd = await forwardRemoteRpc('dashboard.get', undefined, nowWall);
+    if (!fwd.ok) {
+      const fallback = buildRemoteFallbackDashboard(nowWall);
+      orca.panels?.post('dashboard.updated', fallback);
+    }
+  }
+
+  async function openRemoteWorkspaceLocally(input: unknown): Promise<{ readonly opened: boolean; readonly error?: string }> {
+    const req = (input && typeof input === 'object' ? input : {}) as {
+      worktreeId?: string | null;
+      projectName?: string | null;
+      workspaceName?: string | null;
+    };
+    const rawWorktreeId = typeof req.worktreeId === 'string' ? req.worktreeId.trim() : '';
+    const targetPath = extractWorkspacePathFromWorktreeId(rawWorktreeId) ?? (rawWorktreeId.startsWith('/') ? rawWorktreeId : null);
+    const normTargetPath = targetPath ? targetPath.replace(/\/+$/, '') : null;
+
+    try {
+      const wsRes = (await orca.host.call('workspace.list', { includeStatus: false })) as {
+        workspaces?: Array<{
+          id?: unknown;
+          name?: unknown;
+          project?: unknown;
+          path?: unknown;
+          hostId?: unknown;
+        }>;
+      } | null;
+      const rows = Array.isArray(wsRes?.workspaces) ? wsRes.workspaces : [];
+      const nonLocalRows = rows.filter((r) => typeof r.hostId === 'string' && r.hostId !== 'local');
+
+      const findMatch = (pool: typeof rows) =>
+        pool.find((r) => typeof r.id === 'string' && rawWorktreeId && r.id === rawWorktreeId) ??
+        pool.find(
+          (r) =>
+            normTargetPath &&
+            typeof r.path === 'string' &&
+            r.path.trim().replace(/\/+$/, '') === normTargetPath,
+        ) ??
+        pool.find(
+          (r) =>
+            typeof req.projectName === 'string' &&
+            req.projectName.trim() &&
+            r.project === req.projectName.trim() &&
+            (!req.workspaceName || r.name === req.workspaceName),
+        );
+
+      const matched = findMatch(nonLocalRows) ?? findMatch(rows);
+      if (matched && typeof matched.id === 'string' && matched.id) {
+        await orca.host.call('workspace.open', { workspaceId: matched.id });
+        return { opened: true };
+      }
+      return {
+        opened: false,
+        error: 'Matching workspace was not found on this client Orca window.',
+      };
+    } catch (err) {
+      return {
+        opened: false,
+        error: redactSensitiveText(err instanceof Error ? err.message : 'workspace_open_failed'),
+      };
+    }
+  }
   let latestLegacyConflict: LegacyConflictCheckResult = {
     active: false,
     legacyStopActive: false,
@@ -8396,6 +8734,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       auditEntries: audit.list().slice(-PANEL_DASHBOARD_MAX_AUDIT_ENTRIES),
       lastError: effectiveError,
       contextGuard: contextGuardRuntime.buildSummary(),
+      remoteControl: buildRemoteStatusView(),
     });
   }
 
@@ -9087,10 +9426,61 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
           ? raw['statusBarMode']
           : state.config.statusBarMode,
     };
-    state = { ...state, config: nextCfg };
+
+    // Sync Remote Control Mode from Orca Plugin Settings only when those settings explicitly changed
+    // (so panel-driven `remote.setConfig` edits are never clobbered back to default 'local').
+    const rawOpMode =
+      raw['operatingMode'] === 'remote' || raw['operatingMode'] === 'local'
+        ? raw['operatingMode']
+        : undefined;
+    const rawRemEnv = typeof raw['remoteEnvironment'] === 'string' ? raw['remoteEnvironment'].trim() : undefined;
+    const opModeChanged = rawOpMode !== undefined && rawOpMode !== lastSeenSettingsOperatingMode;
+    const remEnvChanged = rawRemEnv !== undefined && rawRemEnv !== lastSeenSettingsRemoteEnv;
+    if (opModeChanged || remEnvChanged) {
+      const currentRc = getRemoteControlConfig();
+      const envCheck = rawRemEnv ? validateRemoteEnvironmentSelector(rawRemEnv) : null;
+      const shouldApplySettings =
+        lastSeenSettingsOperatingMode !== undefined ||
+        rawOpMode === 'remote' ||
+        Boolean(envCheck?.ok);
+      if (shouldApplySettings) {
+        const nextMode: GuardOperatingMode = opModeChanged && rawOpMode ? rawOpMode : currentRc.mode;
+        const nextEnv = remEnvChanged
+          ? envCheck?.ok
+            ? envCheck.selector
+            : null
+          : currentRc.environment;
+        if (nextMode !== currentRc.mode || nextEnv !== currentRc.environment) {
+          latestRemoteDashboard = null;
+          lastRemoteSyncAt = null;
+          remoteConnected = false;
+          remotePluginKeyResolved = null;
+          remotePluginStatus = null;
+          remoteLastError = null;
+          remoteProxy.clearCachedPluginKey();
+        }
+        state = {
+          ...state,
+          config: {
+            ...nextCfg,
+            remoteControl: {
+              ...currentRc,
+              mode: nextMode,
+              environment: nextEnv,
+            },
+          },
+        };
+      } else {
+        state = { ...state, config: nextCfg };
+      }
+      lastSeenSettingsOperatingMode = rawOpMode;
+      lastSeenSettingsRemoteEnv = rawRemEnv;
+    } else {
+      state = { ...state, config: nextCfg };
+    }
     orchAdapter.updateOptions({
-      dryRun: nextCfg.dryRun,
-      autoResume: nextCfg.autoResume,
+      dryRun: state.config.dryRun,
+      autoResume: state.config.autoResume,
     });
   }
 
@@ -9105,9 +9495,10 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
     getRotationFence: (target) => rotationEngine.checkDispatchFence(target),
   });
 
-  // Register synchronous preventive hooks
+  // Register synchronous preventive hooks (100% pass-through in Remote Control Mode: zero local control)
   disposables.push(
     orca.hooks.on('agent.launch.before', (event, next) => {
+      if (isRemoteControlMode()) return next(event);
       const agent = typeof event['agent'] === 'string' ? event['agent'] : 'unknown';
       const terminalId = typeof event['terminalId'] === 'string' ? event['terminalId'] : null;
       const command = typeof event['command'] === 'string' ? event['command'] : '';
@@ -9159,6 +9550,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
 
   disposables.push(
     orca.hooks.on('terminal.send', (event, next) => {
+      if (isRemoteControlMode()) return next(event);
       const decision = hookGuard.onTerminalSend({
         terminalId: String(event['terminalId'] ?? ''),
         text: String(event['text'] ?? ''),
@@ -9170,6 +9562,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
 
   disposables.push(
     orca.hooks.on('agent.prompt.before', (event, next) => {
+      if (isRemoteControlMode()) return next(event);
       const decision = hookGuard.onAgentPromptBefore({
         terminalId: String(event['terminalId'] ?? ''),
         prompt: String(event['prompt'] ?? ''),
@@ -9180,6 +9573,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
 
   disposables.push(
     orca.hooks.on('agent.tool.before', (event, next) => {
+      if (isRemoteControlMode()) return next(event);
       const decision = hookGuard.onAgentToolBefore({
         ...(typeof event['terminalId'] === 'string' ? { terminalId: event['terminalId'] } : {}),
         workspaceId: typeof event['workspaceId'] === 'string' ? event['workspaceId'] : null,
@@ -9256,6 +9650,20 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       }
 
       await syncSettingsFromOrca();
+
+      // In Remote Control Mode: perform ZERO local polling/control/telemetry/migrations;
+      // purely synchronize with the paired Orca host's running Usage Guard worker.
+      if (isRemoteControlMode()) {
+        await runRemoteTick(nowWall, forceUsageRefresh, wokeFromSleep);
+        return;
+      }
+
+      // Lazily discover paired environments in local mode so client machines (e.g. MacBook Pro)
+      // can offer 1-click Remote Control Mode setup.
+      if (forceUsageRefresh || nowWall - lastRemoteEnvDiscoverAt >= 5 * 60_000) {
+        void refreshRemoteEnvironments(false, nowWall);
+      }
+
       latestLegacyConflict = await checkLegacySkillConflict({ now: nowWall });
 
       // 1. Refresh usage snapshots on interval, wake, or due post-reset health check
@@ -10309,9 +10717,130 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
 
   // Register Panel <-> Worker RPC handlers
   if (orca.panels) {
+    const panelsApi = orca.panels;
+    const handleRemoteAware = (
+      name: string,
+      localHandler: (input: unknown) => unknown | Promise<unknown>,
+    ) =>
+      panelsApi.handle(name, async (input) => {
+        if (isRemoteControlMode()) {
+          const now = Date.now();
+          if (name === 'dashboard.get') {
+            if (latestRemoteDashboard && lastRemoteSyncAt !== null && now - lastRemoteSyncAt < 5_000) {
+              return attachRemoteStatus(latestRemoteDashboard);
+            }
+            const fwd = await forwardRemoteRpc('dashboard.get', undefined, now);
+            return fwd.ok ? fwd.data : buildRemoteFallbackDashboard(now);
+          }
+          const fwd = await forwardRemoteRpc(name, input, now);
+          if (!fwd.ok) {
+            throw new Error(fwd.error);
+          }
+          return fwd.data;
+        }
+        return localHandler(input);
+      });
+
     disposables.push(
-      orca.panels.handle('dashboard.get', async () => buildDashboard(Date.now())),
-      orca.panels.handle('worker.open', async (input) => {
+      // Local-only Remote Control Mode management RPCs (NEVER forwarded to remote host)
+      panelsApi.handle('remote.getStatus', async (input) => {
+        const req = (input && typeof input === 'object' ? input : {}) as { refresh?: boolean };
+        await refreshRemoteEnvironments(req.refresh === true, Date.now());
+        const now = Date.now();
+        const dash = isRemoteControlMode()
+          ? buildRemoteFallbackDashboard(now)
+          : buildDashboard(now);
+        return { remoteControl: buildRemoteStatusView(), dashboard: dash };
+      }),
+      panelsApi.handle('remote.discoverEnvironments', async () => {
+        const now = Date.now();
+        await refreshRemoteEnvironments(true, now);
+        return isRemoteControlMode() ? buildRemoteFallbackDashboard(now) : buildDashboard(now);
+      }),
+      panelsApi.handle('remote.setConfig', async (input) => {
+        const now = Date.now();
+        const req = (input && typeof input === 'object' ? input : {}) as {
+          mode?: unknown;
+          environment?: unknown;
+          remotePluginKey?: unknown;
+          pollIntervalSeconds?: unknown;
+        };
+        const current = getRemoteControlConfig();
+        const nextMode: GuardOperatingMode =
+          req.mode === 'remote' ? 'remote' : req.mode === 'local' ? 'local' : current.mode;
+
+        let nextEnv: string | null = current.environment;
+        if ('environment' in req) {
+          if (req.environment === null || req.environment === '') {
+            nextEnv = null;
+          } else {
+            const check = validateRemoteEnvironmentSelector(req.environment);
+            if (!check.ok) {
+              throw new Error(`Invalid paired environment: ${check.reason}`);
+            }
+            nextEnv = check.selector;
+          }
+        }
+
+        let nextPluginKey: string | null = current.remotePluginKey;
+        if ('remotePluginKey' in req) {
+          if (req.remotePluginKey === null || req.remotePluginKey === '') {
+            nextPluginKey = null;
+          } else {
+            const keyCheck = validateRemotePluginKey(req.remotePluginKey);
+            if (!keyCheck.ok) {
+              throw new Error(`Invalid remote plugin key: ${keyCheck.reason}`);
+            }
+            nextPluginKey = keyCheck.pluginKey;
+          }
+        }
+
+        const nextPoll =
+          req.pollIntervalSeconds !== undefined
+            ? clampRemotePollIntervalSeconds(req.pollIntervalSeconds)
+            : current.pollIntervalSeconds;
+
+        state = {
+          ...state,
+          config: {
+            ...state.config,
+            remoteControl: {
+              mode: nextMode,
+              environment: nextEnv,
+              remotePluginKey: nextPluginKey,
+              pollIntervalSeconds: nextPoll,
+            },
+          },
+        };
+
+        lastSeenSettingsOperatingMode = nextMode;
+        lastSeenSettingsRemoteEnv = nextEnv ?? '';
+        if (orca.settings.set) {
+          await orca.settings.set('operatingMode', nextMode).catch(() => {});
+          await orca.settings.set('remoteEnvironment', nextEnv ?? '').catch(() => {});
+        }
+
+        latestRemoteDashboard = null;
+        lastRemoteSyncAt = null;
+        remoteConnected = false;
+        remotePluginKeyResolved = null;
+        remotePluginStatus = null;
+        remoteLastError = null;
+        remoteProxy.clearCachedPluginKey();
+
+        await persistState(now);
+        await runTick(true);
+        return isRemoteControlMode() ? buildRemoteFallbackDashboard(Date.now()) : buildDashboard(Date.now());
+      }),
+      handleRemoteAware('dashboard.get', async () => buildDashboard(Date.now())),
+      panelsApi.handle('worker.open', async (input) => {
+        if (isRemoteControlMode()) {
+          const localOpen = await openRemoteWorkspaceLocally(input);
+          if (!localOpen.opened) {
+            throw new Error(localOpen.error ?? 'Failed to open workspace on this Orca window');
+          }
+          return buildRemoteFallbackDashboard(Date.now());
+        }
         const req = (input && typeof input === 'object' ? input : {}) as {
           worktreeId?: string | null;
           terminalHandle?: string | null;
@@ -10325,7 +10854,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         }
         return buildDashboard(Date.now());
       }),
-      orca.panels.handle('worker.dismiss', async (input) => {
+      handleRemoteAware('worker.dismiss', async (input) => {
         const dispatchId =
           typeof input === 'string'
             ? input.trim()
@@ -10351,7 +10880,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         }
         return buildDashboard(Date.now());
       }),
-      orca.panels.handle('coordinator.stopNow', async (input) => {
+      handleRemoteAware('coordinator.stopNow', async (input) => {
         const req = (input && typeof input === 'object' ? input : {}) as {
           sessionId?: string | null;
           projectName?: string | null;
@@ -10385,7 +10914,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         }
         return buildDashboard(Date.now());
       }),
-      orca.panels.handle('standalone.stopNow', async (input) => {
+      handleRemoteAware('standalone.stopNow', async (input) => {
         const req = (input && typeof input === 'object' ? input : {}) as {
           sessionId?: string | null;
           projectName?: string | null;
@@ -10438,7 +10967,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         }
         return buildDashboard(Date.now());
       }),
-      orca.panels.handle('standalone.dismiss', async (input) => {
+      handleRemoteAware('standalone.dismiss', async (input) => {
         const sessionId =
           typeof input === 'string'
             ? input.trim()
@@ -10465,11 +10994,11 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         }
         return buildDashboard(Date.now());
       }),
-      orca.panels.handle('refresh.now', async () => {
+      handleRemoteAware('refresh.now', async () => {
         await runTick(true);
         return buildDashboard(Date.now());
       }),
-      orca.panels.handle('guard.forceRestartAndResume', async () => {
+      handleRemoteAware('guard.forceRestartAndResume', async () => {
         const now = Date.now();
         // 1. Re-load persisted state if storage was unhealthy
         if (!storageHealthy) {
@@ -10681,7 +11210,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
 
         return snap;
       }),
-      orca.panels.handle('config.patch', async (input) => {
+      handleRemoteAware('config.patch', async (input) => {
         const patch = (input && typeof input === 'object' ? input : {}) as Partial<PersistedUserConfig>;
         state = {
           ...state,
@@ -10725,7 +11254,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         await runTick(false);
         return buildDashboard(Date.now());
       }),
-      orca.panels.handle('schedule.upsert', async (input) => {
+      handleRemoteAware('schedule.upsert', async (input) => {
         const rule = input as ScheduleRule;
         const validation = validateScheduleRule(rule);
         if (!validation.valid) {
@@ -10740,7 +11269,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         await runTick(false);
         return buildDashboard(Date.now());
       }),
-      orca.panels.handle('schedule.delete', async (input) => {
+      handleRemoteAware('schedule.delete', async (input) => {
         const id = typeof input === 'string' ? input : String((input as { id?: string })?.id ?? '');
         state = {
           ...state,
@@ -10753,7 +11282,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         await runTick(false);
         return buildDashboard(Date.now());
       }),
-      orca.panels.handle('quota.upsert', async (input) => {
+      handleRemoteAware('quota.upsert', async (input) => {
         const rawRule = input as Partial<QuotaRule> | null;
         if (!rawRule || typeof rawRule.id !== 'string' || !rawRule.id.trim() || typeof rawRule.quotaKey !== 'string' || !rawRule.quotaKey.trim()) {
           throw new Error('Invalid quota rule: id and quotaKey are required');
@@ -10775,7 +11304,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         await runTick(false);
         return buildDashboard(Date.now());
       }),
-      orca.panels.handle('quota.delete', async (input) => {
+      handleRemoteAware('quota.delete', async (input) => {
         const id = typeof input === 'string' ? input : String((input as { id?: string })?.id ?? '');
         state = {
           ...state,
@@ -10788,7 +11317,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         await runTick(false);
         return buildDashboard(Date.now());
       }),
-      orca.panels.handle('override.create', async (input) => {
+      handleRemoteAware('override.create', async (input) => {
         const now = Date.now();
         const req = (input ?? {}) as {
           targetScope?: TemporaryOverride['targetScope'];
@@ -10818,14 +11347,14 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         await runTick(false);
         return buildDashboard(now);
       }),
-      orca.panels.handle('override.revoke', async (input) => {
+      handleRemoteAware('override.revoke', async (input) => {
         const id = typeof input === 'string' ? input : String((input as { id?: string })?.id ?? '');
         state = { ...state, overrides: state.overrides.filter((o) => o.id !== id) };
         await persistState(Date.now());
         await runTick(false);
         return buildDashboard(Date.now());
       }),
-      orca.panels.handle('manual.togglePause', async (input) => {
+      handleRemoteAware('manual.togglePause', async (input) => {
         const target = typeof input === 'string' ? input : '*';
         const exists = state.manualPausedTargets.includes(target);
         let nextTracked = state.trackedOrchestration;
@@ -10853,12 +11382,12 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         await runTick(false);
         return buildDashboard(Date.now());
       }),
-      orca.panels.handle('audit.clear', async () => {
+      handleRemoteAware('audit.clear', async () => {
         audit.clear();
         await persistState(Date.now());
         return buildDashboard(Date.now());
       }),
-      orca.panels.handle('tracked.dismiss', async (input) => {
+      handleRemoteAware('tracked.dismiss', async (input) => {
         const dispatchId =
           typeof input === 'string'
             ? input
@@ -10872,7 +11401,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         }
         return buildDashboard(Date.now());
       }),
-      orca.panels.handle('latch.reset', async (input) => {
+      handleRemoteAware('latch.reset', async (input) => {
         const quotaKey =
           typeof input === 'string'
             ? input
@@ -10886,7 +11415,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         }
         return buildDashboard(Date.now());
       }),
-      orca.panels.handle('run.bindAuthority', async (input) => {
+      handleRemoteAware('run.bindAuthority', async (input) => {
         const req = (input && typeof input === 'object' ? input : {}) as {
           runId?: string;
           worktreeId?: string;
@@ -10925,7 +11454,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         await runTick(false);
         return buildDashboard(Date.now());
       }),
-      orca.panels.handle('run.unbindAuthority', async (input) => {
+      handleRemoteAware('run.unbindAuthority', async (input) => {
         const runId =
           typeof input === 'string'
             ? input
@@ -10942,40 +11471,40 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
         }
         return buildDashboard(Date.now());
       }),
-      orca.panels.handle('context.setConfig', (input) =>
+      handleRemoteAware('context.setConfig', (input) =>
         contextGuardRuntime.handleSetConfig(input),
       ),
-      orca.panels.handle('context.hideProject', (input) =>
+      handleRemoteAware('context.hideProject', (input) =>
         contextGuardRuntime.handleHideProject(input),
       ),
-      orca.panels.handle('context.addProject', (input) =>
+      handleRemoteAware('context.addProject', (input) =>
         contextGuardRuntime.handleAddProject(input),
       ),
-      orca.panels.handle('context.runMigrationDryRun', (input) =>
+      handleRemoteAware('context.runMigrationDryRun', (input) =>
         contextGuardRuntime.handleRunMigrationDryRun(input),
       ),
-      orca.panels.handle('context.applyMigration', (input) =>
+      handleRemoteAware('context.applyMigration', (input) =>
         contextGuardRuntime.handleApplyMigration(input),
       ),
-      orca.panels.handle('context.rollbackMigration', (input) =>
+      handleRemoteAware('context.rollbackMigration', (input) =>
         contextGuardRuntime.handleRollbackMigration(input),
       ),
-      orca.panels.handle('context.requestRotation', (input) =>
+      handleRemoteAware('context.requestRotation', (input) =>
         contextGuardRuntime.handleRequestRotation(input),
       ),
-      orca.panels.handle('context.confirmOldFence', (input) =>
+      handleRemoteAware('context.confirmOldFence', (input) =>
         contextGuardRuntime.handleConfirmOldFence(input),
       ),
-      orca.panels.handle('context.cancelRotation', (input) =>
+      handleRemoteAware('context.cancelRotation', (input) =>
         contextGuardRuntime.handleCancelRotation(input),
       ),
-      orca.panels.handle('context.saveSwitchRule', (input) =>
+      handleRemoteAware('context.saveSwitchRule', (input) =>
         contextGuardRuntime.handleSaveSwitchRule(input),
       ),
-      orca.panels.handle('context.deleteSwitchRule', (input) =>
+      handleRemoteAware('context.deleteSwitchRule', (input) =>
         contextGuardRuntime.handleDeleteSwitchRule(input),
       ),
-      orca.panels.handle('context.requestSwitch', (input) =>
+      handleRemoteAware('context.requestSwitch', (input) =>
         contextGuardRuntime.handleRequestSwitch(input),
       ),
     );
@@ -10984,6 +11513,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
   // React immediately when a workspace is closed/deleted or created in Orca
   disposables.push(
     orca.events.on('workspace.removed', (ev) => {
+      if (isRemoteControlMode()) return;
       const removedPath = typeof ev?.['path'] === 'string' ? ev['path'].trim().replace(/\/+$/, '') : '';
       if (!removedPath) return;
       const canonRemoved = canonicalizeLocalPathSafe(removedPath);
@@ -11014,6 +11544,7 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       }
     }),
     orca.events.on('workspace.created', () => {
+      if (isRemoteControlMode()) return;
       void refreshOrcaWorkspacesAndProjects()
         .then(() => {
           if (orca.panels) {

@@ -3,6 +3,7 @@
  * All payloads are plain JSON values (zero secrets).
  */
 import type { AgentModelDescriptor } from './adapters/execution/orchestration-cli.ts';
+import type { DiscoveredRemoteEnvironment } from './adapters/execution/remote-proxy.ts';
 import type { AgentCapabilityMatrixEntry } from './adapters/usage/types.ts';
 import type { AuditEntry } from './core/audit.ts';
 import type { ContextObservation } from './core/context-types.ts';
@@ -17,6 +18,7 @@ import type {
 } from './core/generation-rotation.ts';
 import type {
   ContextGuardConfig,
+  GuardOperatingMode,
   PersistedUserConfig,
   ProjectMigrationStatus,
 } from './core/store.ts';
@@ -184,6 +186,19 @@ export interface ContextGuardDashboardSummary {
   readonly advisoryRecommendations?: readonly RotationAdvisoryView[];
 }
 
+export interface RemoteControlStatusView {
+  readonly mode: GuardOperatingMode;
+  readonly environment: string | null;
+  readonly remotePluginKey: string | null;
+  readonly pollIntervalSeconds: number;
+  readonly connected: boolean;
+  readonly remoteMachineName: string | null;
+  readonly remotePluginStatus: string | null;
+  readonly lastSyncedAt: number | null;
+  readonly lastError: string | null;
+  readonly availableEnvironments: readonly DiscoveredRemoteEnvironment[];
+}
+
 export interface DashboardSnapshot {
   readonly generatedAt: number;
   readonly statusKind: StatusBarStateKind;
@@ -203,4 +218,6 @@ export interface DashboardSnapshot {
   readonly auditEntries: readonly AuditEntry[];
   readonly lastError: string | null;
   readonly contextGuard?: ContextGuardDashboardSummary;
+  /** Local client's Remote Control Mode state (always stamped locally, never overwritten by remote snapshots). */
+  readonly remoteControl?: RemoteControlStatusView;
 }

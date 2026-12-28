@@ -23,6 +23,11 @@ import type {
   GenerationRotationRecord,
   ProjectContextGuardMode,
 } from './generation-rotation.ts';
+import {
+  clampRemotePollIntervalSeconds,
+  validateRemoteEnvironmentSelector,
+  validateRemotePluginKey,
+} from '../adapters/execution/remote-proxy.ts';
 import type {
   FreshnessConfig,
   QuotaLatchState,
@@ -84,6 +89,19 @@ export interface ProviderControlConfig {
   readonly modelFilter?: string | null;
 }
 
+export type GuardOperatingMode = 'local' | 'remote';
+
+export interface RemoteControlConfig {
+  /** 'local' runs normal local control (default); 'remote' runs zero-local-control RPC proxy to a paired Orca server. */
+  readonly mode: GuardOperatingMode;
+  /** Saved paired Orca environment selector (id or name from `orca environment list` / `orca host list`). */
+  readonly environment: string | null;
+  /** Optional explicit plugin key on the remote host (auto-discovered when null). */
+  readonly remotePluginKey?: string | null;
+  /** Polling interval in seconds for refreshing remote dashboard & status bar (10–300, default 30). */
+  readonly pollIntervalSeconds?: number;
+}
+
 export interface PersistedUserConfig {
   readonly enabled: boolean;
   readonly dryRun: boolean;
@@ -116,6 +134,11 @@ export interface PersistedUserConfig {
    * Strictly safe-by-default: `defaultMode: 'observe_only'`, empty `projectOverrides`.
    */
   readonly contextGuard?: ContextGuardConfig;
+  /**
+   * Optional Remote Control Mode configuration for operating a paired Orca host's Usage Guard
+   * from a client machine (e.g., MacBook Pro -> Mac mini) with zero local control.
+   */
+  readonly remoteControl?: RemoteControlConfig;
 }
 
 export interface PersistedGuardState {
@@ -615,6 +638,26 @@ function hydrateProjectHandoffStates(raw: unknown): Record<string, HandoffState>
   return out;
 }
 
+function hydrateRemoteControlConfig(raw: unknown): RemoteControlConfig {
+  if (!isRecord(raw)) {
+    return {
+      mode: 'local',
+      environment: null,
+      remotePluginKey: null,
+      pollIntervalSeconds: clampRemotePollIntervalSeconds(undefined),
+    };
+  }
+  const mode: GuardOperatingMode = raw['mode'] === 'remote' ? 'remote' : 'local';
+  const envCheck = validateRemoteEnvironmentSelector(raw['environment']);
+  const keyCheck = validateRemotePluginKey(raw['remotePluginKey']);
+  return {
+    mode,
+    environment: envCheck.ok ? envCheck.selector : null,
+    remotePluginKey: keyCheck.ok ? keyCheck.pluginKey : null,
+    pollIntervalSeconds: clampRemotePollIntervalSeconds(raw['pollIntervalSeconds']),
+  };
+}
+
 function validateV2Shape(raw: Record<string, unknown>): boolean {
   if (raw['schemaVersion'] !== 2) return true;
 
@@ -670,6 +713,27 @@ function validateV2Shape(raw: Record<string, unknown>): boolean {
             }
           }
         }
+      }
+    }
+    if (raw['config']['remoteControl'] !== undefined) {
+      const rc = raw['config']['remoteControl'];
+      if (!isPlainObject(rc)) return false;
+      if (rc['mode'] !== undefined && rc['mode'] !== 'local' && rc['mode'] !== 'remote') {
+        return false;
+      }
+      if (
+        rc['environment'] !== undefined &&
+        rc['environment'] !== null &&
+        typeof rc['environment'] !== 'string'
+      ) {
+        return false;
+      }
+      if (
+        rc['remotePluginKey'] !== undefined &&
+        rc['remotePluginKey'] !== null &&
+        typeof rc['remotePluginKey'] !== 'string'
+      ) {
+        return false;
       }
     }
   }
@@ -806,6 +870,7 @@ export function hydratePersistedState(raw: unknown): PersistedGuardState {
       ? rawCfg['allowedRunIds'].filter((x): x is string => typeof x === 'string')
       : [],
     contextGuard: hydrateContextGuardConfig(rawCfg['contextGuard']),
+    remoteControl: hydrateRemoteControlConfig(rawCfg['remoteControl']),
   };
 
   return {

@@ -92,6 +92,11 @@ const quotaDraftsAtom = atom<Record<string, string>>({});
 const overrideMinsAtom = atom<string>('30');
 const overrideReasonAtom = atom<string>('');
 
+// Remote Control Mode form atoms
+const remoteEnvDraftAtom = atom<string>('');
+const remotePollDraftAtom = atom<string>('30');
+const remoteSettingsOpenAtom = atom<boolean>(false);
+
 // Context Guard form atoms
 const ctxProjectPathAtom = atom<string>('');
 const ctxAddProjectPickAtom = atom<string>('');
@@ -355,6 +360,37 @@ const UI_TEXT = {
     noticeMigrationRolledBack: 'Restored original files from backup.',
     confirmRollbackBtn: 'Restore Backup?',
     ctxPhaseLabel: 'Status',
+    remoteSectionTitle: 'Remote Control Mode',
+    remoteSectionDesc:
+      'View and control Usage Guard running on a paired Orca host (e.g. Mac mini) without running local control on this machine.',
+    remoteConnectedBannerTitle: 'Remote Control Active',
+    remoteConnectedBannerHint:
+      'Local control on this machine is OFF. Viewing and controlling:',
+    remoteDisconnectedTitle: 'Remote Control Mode (Not Connected)',
+    remoteDisconnectedNoEnv:
+      'Select a saved paired Orca host (from `orca environment list`) to connect.',
+    remoteDisconnectedTip:
+      'Make sure Orca pairing is connected and Usage Guard is running as a dev plugin on the remote host.',
+    remoteConnectedBadge: 'Connected',
+    remoteOfflineBadge: 'Offline',
+    remoteEnvSelectLabel: 'Paired Orca Host',
+    remoteEnvManualLabel: 'Or Enter Paired Environment Name / ID',
+    remoteEnvPlaceholder: 'e.g. Mac mini',
+    remotePollLabel: 'Sync Interval (sec, 10–300)',
+    remoteDiscoverBtn: 'Detect Paired Hosts',
+    remoteConnectBtn: 'Connect Remotely',
+    remoteReconnectBtn: 'Reconnect',
+    remoteSwitchLocalBtn: 'Switch to Local Mode',
+    remoteConnSettingsBtn: 'Connection',
+    remoteNoEnvsFound:
+      'No paired Orca servers detected yet. Pair this Orca with your host Mac (e.g. Mac mini) first, or enter its environment name below.',
+    remoteControlsTargetNote: 'Note: Changes below apply to the remote Usage Guard on',
+    remoteFirstRunTitle: 'Paired Orca Host Detected',
+    remoteFirstRunBody:
+      'Switch to Remote Control Mode to view and control Usage Guard running on your paired host without running duplicate local control here.',
+    noticeRemoteConnected: 'Updated Remote Control Mode.',
+    noticeRemoteLocal: 'Switched back to Local Mode.',
+    noticeRemoteDiscovered: 'Refreshed paired Orca hosts.',
     healthOk: 'OK',
     healthWarn: 'Warn',
     healthError: 'Error',
@@ -752,6 +788,37 @@ const UI_TEXT = {
     noticeMigrationRolledBack: 'バックアップから元の資料を復元しました。',
     confirmRollbackBtn: '本当に復元？',
     ctxPhaseLabel: '進行状況',
+    remoteSectionTitle: 'リモート操作モード',
+    remoteSectionDesc:
+      'ペアリング済みの別 Mac（例: Mac mini）で動いている Usage Guard を、この端末のローカル制御を行わずに表示・操作します。',
+    remoteConnectedBannerTitle: 'リモート操作中',
+    remoteConnectedBannerHint:
+      'この端末のローカル制御は OFF です。接続先の Usage Guard を操作しています：',
+    remoteDisconnectedTitle: 'リモート操作モード（未接続）',
+    remoteDisconnectedNoEnv:
+      '接続先のペアリング済み Orca（例: Mac mini）を選択または入力してください。',
+    remoteDisconnectedTip:
+      'リモート側の Orca がペアリング接続済みで、Usage Guard が dev プラグインとして起動していることを確認してください。',
+    remoteConnectedBadge: '接続済み',
+    remoteOfflineBadge: '未接続',
+    remoteEnvSelectLabel: 'ペアリング済み Orca ホスト',
+    remoteEnvManualLabel: 'または環境名 / ID を直接入力',
+    remoteEnvPlaceholder: '例: Mac mini',
+    remotePollLabel: '同期周期（秒・10〜300）',
+    remoteDiscoverBtn: 'ペアリング先を検索',
+    remoteConnectBtn: 'リモート操作に切替',
+    remoteReconnectBtn: '接続 / 再接続',
+    remoteSwitchLocalBtn: 'ローカルモードに戻す',
+    remoteConnSettingsBtn: '接続設定',
+    remoteNoEnvsFound:
+      'ペアリング済みの Orca サーバーがまだ検出されていません。Orca でホスト側（例: Mac mini）とペアリングするか、下の欄に環境名を入力してください。',
+    remoteControlsTargetNote: '※ 以下の設定はリモート側の Usage Guard に反映されます：',
+    remoteFirstRunTitle: 'ペアリング済みの Orca ホストを検出しました',
+    remoteFirstRunBody:
+      'リモート操作モードに切り替えると、この端末での二重制御を避けつつ、接続先で動いている Usage Guard の確認・操作ができます。',
+    noticeRemoteConnected: 'リモート操作モードを更新しました。',
+    noticeRemoteLocal: 'ローカルモードに切り替えました。',
+    noticeRemoteDiscovered: 'ペアリング済み Orca ホストを再検索しました。',
     healthOk: '正常',
     healthWarn: '注意',
     healthError: '異常',
@@ -1531,9 +1598,125 @@ export default function UsageGuardPanel() {
   };
 
   const statusBadge = guardStatusBadgeInfo(snap, L);
-  const lastUpdatedAt = snap.health?.lastTickAt ?? snap.generatedAt;
+  const rc = snap.remoteControl;
+  const isRemoteMode = rc?.mode === 'remote';
+  const remoteTargetName = rc?.remoteMachineName ?? rc?.environment ?? null;
+  const availableRemoteEnvs = rc?.availableEnvironments ?? [];
+  const rawRemoteEnvDraft = read(remoteEnvDraftAtom);
+  const effectiveRemoteEnvDraft =
+    rawRemoteEnvDraft ||
+    rc?.environment ||
+    availableRemoteEnvs[0]?.selector ||
+    '';
+  const remotePollDraft =
+    read(remotePollDraftAtom) || String(rc?.pollIntervalSeconds ?? 30);
+  const remoteSettingsOpen = read(remoteSettingsOpenAtom);
+  const showFirstRunRemoteHint =
+    !isRemoteMode &&
+    availableRemoteEnvs.length > 0 &&
+    activeUsage.length === 0 &&
+    (snap.coordinators?.length ?? 0) === 0;
+  const lastUpdatedAt =
+    (isRemoteMode ? rc?.lastSyncedAt : null) ?? snap.health?.lastTickAt ?? snap.generatedAt;
   const nextCheckByQuotaKey = new Map(
     (snap.health?.scheduledResetChecks ?? []).map((item) => [item.quotaKey, item.nextCheckAt]),
+  );
+
+  const renderRemoteConnectionForm = (isCurrentlyRemote: boolean) => (
+    <Stack gap="xs">
+      <Text size="xs" muted>{L.remoteSectionDesc}</Text>
+      {availableRemoteEnvs.length > 0 ? (
+        <Select
+          label={L.remoteEnvSelectLabel}
+          value={
+            availableRemoteEnvs.some((e) => e.selector === effectiveRemoteEnvDraft)
+              ? effectiveRemoteEnvDraft
+              : availableRemoteEnvs[0]!.selector
+          }
+          options={availableRemoteEnvs.map((e) => ({
+            value: e.selector,
+            label:
+              e.name !== e.selector
+                ? `${e.name} (${e.selector})${e.platform ? ` · ${e.platform}` : ''}`
+                : `${e.name}${e.platform ? ` · ${e.platform}` : ''}`,
+          }))}
+          onChange={(val) => set(remoteEnvDraftAtom, val)}
+        />
+      ) : (
+        <Text size="xs" muted>{L.remoteNoEnvsFound}</Text>
+      )}
+      <Input
+        label={L.remoteEnvManualLabel}
+        value={effectiveRemoteEnvDraft}
+        placeholder={L.remoteEnvPlaceholder}
+        disabled={busy}
+        onChange={(v) => set(remoteEnvDraftAtom, v)}
+      />
+      <Input
+        label={L.remotePollLabel}
+        value={remotePollDraft}
+        disabled={busy}
+        onChange={(v) => set(remotePollDraftAtom, v)}
+      />
+      <Row gap="xs" wrap>
+        <Button
+          size="xs"
+          variant="solid"
+          tone="accent"
+          disabled={busy || !effectiveRemoteEnvDraft.trim()}
+          onPress={() => {
+            const target = effectiveRemoteEnvDraft.trim();
+            if (!target) return;
+            const pollSec = Math.max(10, Math.min(300, Math.round(Number(remotePollDraft) || 30)));
+            set(remotePollDraftAtom, String(pollSec));
+            set(remoteSettingsOpenAtom, false);
+            void callWorker(
+              'remote.setConfig',
+              {
+                mode: 'remote',
+                environment: target,
+                pollIntervalSeconds: pollSec,
+              },
+              { successNotice: L.noticeRemoteConnected },
+            );
+          }}
+        >
+          {isCurrentlyRemote ? L.remoteReconnectBtn : L.remoteConnectBtn}
+        </Button>
+        <Button
+          size="xs"
+          variant="outline"
+          icon="search"
+          disabled={busy}
+          onPress={() =>
+            void callWorker('remote.discoverEnvironments', undefined, {
+              successNotice: L.noticeRemoteDiscovered,
+              noticeTone: 'accent',
+            })
+          }
+        >
+          {L.remoteDiscoverBtn}
+        </Button>
+        {isCurrentlyRemote ? (
+          <Button
+            size="xs"
+            variant="ghost"
+            tone="neutral"
+            disabled={busy}
+            onPress={() => {
+              set(remoteSettingsOpenAtom, false);
+              void callWorker(
+                'remote.setConfig',
+                { mode: 'local' },
+                { successNotice: L.noticeRemoteLocal },
+              );
+            }}
+          >
+            {L.remoteSwitchLocalBtn}
+          </Button>
+        ) : null}
+      </Row>
+    </Stack>
   );
 
   const allAuditNewest = [...snap.auditEntries].reverse();
@@ -1567,7 +1750,13 @@ export default function UsageGuardPanel() {
             variant="outline"
             icon="refresh"
             disabled={busy}
-            onPress={() => void callWorker('refresh.now', undefined, { successNotice: L.noticeRefreshed })}
+            onPress={() =>
+              void callWorker(
+                isRemoteMode && !rc?.environment ? 'remote.discoverEnvironments' : 'refresh.now',
+                undefined,
+                { successNotice: L.noticeRefreshed },
+              )
+            }
           >
             {busy ? L.syncing : L.refresh}
           </Button>
@@ -1610,6 +1799,81 @@ export default function UsageGuardPanel() {
         </Callout>
       ) : null}
       {snap.lastError ? <Callout tone="danger">{snap.lastError}</Callout> : null}
+
+      {isRemoteMode && rc?.connected ? (
+        <Box border="accent" radius="md" padding="sm">
+          <Stack gap="xs">
+            <Row justify="between" align="center" wrap>
+              <Row gap="xs" align="center" wrap>
+                <Badge tone="accent">{L.remoteConnectedBannerTitle}</Badge>
+                <Badge tone="success">{L.remoteConnectedBadge}</Badge>
+              </Row>
+              <Button
+                size="xs"
+                variant="ghost"
+                disabled={busy}
+                onPress={() => set(remoteSettingsOpenAtom, !remoteSettingsOpen)}
+              >
+                {L.remoteConnSettingsBtn}
+              </Button>
+            </Row>
+            <Text size="xs" muted>
+              {`${L.remoteConnectedBannerHint} ${remoteTargetName ?? ''}`}
+            </Text>
+            {remoteSettingsOpen ? (
+              <Stack gap="xs">
+                <Separator />
+                {renderRemoteConnectionForm(true)}
+              </Stack>
+            ) : null}
+          </Stack>
+        </Box>
+      ) : null}
+
+      {isRemoteMode && !rc?.connected ? (
+        <Callout tone={rc?.lastError ? 'danger' : 'warning'} title={L.remoteDisconnectedTitle}>
+          <Stack gap="xs">
+            <Text size="xs">
+              {rc?.lastError
+                ? rc.lastError
+                : L.remoteDisconnectedNoEnv}
+            </Text>
+            <Text size="xs" muted>{L.remoteDisconnectedTip}</Text>
+            <Separator />
+            {renderRemoteConnectionForm(true)}
+          </Stack>
+        </Callout>
+      ) : null}
+
+      {showFirstRunRemoteHint ? (
+        <Callout tone="accent" icon="info" title={L.remoteFirstRunTitle}>
+          <Stack gap="xs">
+            <Text size="xs">{L.remoteFirstRunBody}</Text>
+            <Row gap="xs" wrap>
+              <Button
+                size="xs"
+                variant="solid"
+                tone="accent"
+                disabled={busy}
+                onPress={() => {
+                  const first = availableRemoteEnvs[0];
+                  if (!first) return;
+                  set(remoteEnvDraftAtom, first.selector);
+                  void callWorker(
+                    'remote.setConfig',
+                    { mode: 'remote', environment: first.selector },
+                    { successNotice: L.noticeRemoteConnected },
+                  );
+                }}
+              >
+                {lang === 'ja'
+                  ? `${availableRemoteEnvs[0]!.name} にリモート接続`
+                  : `Connect to ${availableRemoteEnvs[0]!.name}`}
+              </Button>
+            </Row>
+          </Stack>
+        </Callout>
+      ) : null}
 
       <Box background="muted" radius="md" padding="xs">
         <Grid columns={3} gap="xs">
@@ -1999,6 +2263,8 @@ export default function UsageGuardPanel() {
                                     void callWorker('worker.open', {
                                       worktreeId: c.worktreeId,
                                       terminalHandle: null,
+                                      projectName: c.projectName,
+                                      workspaceName: c.workspaceName,
                                     })
                                   }
                                 >
@@ -2079,6 +2345,8 @@ export default function UsageGuardPanel() {
                                     void callWorker('worker.open', {
                                       worktreeId: w.worktreeId,
                                       terminalHandle: w.terminalHandle,
+                                      projectName: w.projectName,
+                                      workspaceName: w.workspaceName,
                                     })
                                   }
                                 >
@@ -2209,6 +2477,8 @@ export default function UsageGuardPanel() {
                                     void callWorker('worker.open', {
                                       worktreeId: sc.worktreeId,
                                       terminalHandle: null,
+                                      projectName: sc.projectName,
+                                      workspaceName: sc.workspaceName,
                                     })
                                   }
                                 >
@@ -2232,6 +2502,11 @@ export default function UsageGuardPanel() {
 
             <Card title={L.masterCard}>
               <Stack gap="sm">
+                {isRemoteMode && rc?.connected && remoteTargetName ? (
+                  <Text size="xs" tone="accent">
+                    {`${L.remoteControlsTargetNote} ${remoteTargetName}`}
+                  </Text>
+                ) : null}
                 <Switch
                   label={L.enabledLabel}
                   checked={snap.config.enabled}
@@ -2320,6 +2595,11 @@ export default function UsageGuardPanel() {
                   {isManuallyPausedAll ? L.manualResumeAll : L.manualPauseAll}
                 </Button>
                 <Separator />
+                {!isRemoteMode ? (
+                  <Collapsible title={L.remoteSectionTitle} defaultOpen={false}>
+                    {renderRemoteConnectionForm(false)}
+                  </Collapsible>
+                ) : null}
                 <Collapsible title={L.recoverySectionTitle} defaultOpen={false}>
                   <Stack gap="xs">
                     <Text size="xs" muted>{L.forceRestartHint}</Text>

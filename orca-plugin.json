@@ -132,6 +132,28 @@
           "English",
           "日本語"
         ]
+      },
+      {
+        "key": "operatingMode",
+        "title": "Operating Mode",
+        "description": "Local controls agents on this machine. Remote displays and controls Usage Guard on a paired Orca host (e.g. MacBook Pro -> Mac mini) with zero local control.",
+        "type": "string",
+        "default": "local",
+        "enum": [
+          "local",
+          "remote"
+        ],
+        "enumLabels": [
+          "Local (This Machine)",
+          "Remote Control (Paired Orca Host)"
+        ]
+      },
+      {
+        "key": "remoteEnvironment",
+        "title": "Remote Paired Environment",
+        "description": "Saved paired Orca environment name or ID (from `orca environment list`) used when Operating Mode is Remote.",
+        "type": "string",
+        "default": ""
       }
     ]
   },

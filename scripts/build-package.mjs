@@ -72,6 +72,7 @@ await cp(join(ROOT, 'src/adapters/usage/orca-cli.ts'), join(OUT, 'src/adapters/u
 await mkdir(join(OUT, 'src/adapters/execution'), { recursive: true });
 await cp(join(ROOT, 'src/adapters/execution/orchestration.ts'), join(OUT, 'src/adapters/execution/orchestration.ts'));
 await cp(join(ROOT, 'src/adapters/execution/orchestration-cli.ts'), join(OUT, 'src/adapters/execution/orchestration-cli.ts'));
+await cp(join(ROOT, 'src/adapters/execution/remote-proxy.ts'), join(OUT, 'src/adapters/execution/remote-proxy.ts'));
 await mkdir(join(OUT, 'src/adapters/context'), { recursive: true });
 await cp(join(ROOT, 'src/adapters/context/semantic-classifier.ts'), join(OUT, 'src/adapters/context/semantic-classifier.ts'));
 await cp(join(ROOT, 'src/ui/status-bar.ts'), join(OUT, 'src/ui/status-bar.ts'));

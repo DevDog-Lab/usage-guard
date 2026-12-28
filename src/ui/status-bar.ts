@@ -39,6 +39,8 @@ export interface StatusBarViewModel {
   readonly nextResetLabel?: string | null;
   readonly nextTransitionLabel?: string | null;
   readonly errorDetail?: string | null;
+  /** Optional paired remote host label when operating in Remote Control Mode. */
+  readonly remoteTargetLabel?: string | null;
 }
 
 export interface StatusBarPayload {
@@ -132,6 +134,8 @@ export function buildStatusBarPayload(vm: StatusBarViewModel): StatusBarPayload 
       kind === 'waiting_reset';
     if (isStoppedKind && (vm.stoppedWorkerCount ?? 0) > 0) {
       text = `Usage Guard · ${vm.stoppedWorkerCount}`;
+    } else if (kind === 'normal' && vm.remoteTargetLabel?.trim()) {
+      text = `Usage Guard · ${vm.remoteTargetLabel.trim()}`;
     } else {
       text = spec.compactText;
     }
@@ -146,8 +150,13 @@ export function buildStatusBarPayload(vm: StatusBarViewModel): StatusBarPayload 
     text = `${text.slice(0, MAX_ORCA_STATUSBAR_TEXT_LENGTH - 1)}…`;
   }
 
+  const remoteTag = vm.remoteTargetLabel?.trim()
+    ? locale === 'ja'
+      ? `[リモート: ${vm.remoteTargetLabel.trim()}]`
+      : `[Remote: ${vm.remoteTargetLabel.trim()}]`
+    : null;
   const lines: string[] = [
-    t(locale, 'tooltipTitle'),
+    remoteTag ? `${t(locale, 'tooltipTitle')} ${remoteTag}` : t(locale, 'tooltipTitle'),
     vm.dryRun ? t(locale, 'tooltipModeDryRun') : t(locale, 'tooltipModeActive'),
   ];
 
