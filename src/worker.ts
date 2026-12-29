@@ -8183,7 +8183,8 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
   let claudeRoutedToZai = false;
 
   // Remote Control Mode state (for client machines such as MacBook Pro paired to Mac mini)
-  const remoteProxy = orca._remoteProxyClient ?? new OrcaRemoteProxyClient();
+  const remoteProxy =
+    orca._remoteProxyClient ?? new OrcaRemoteProxyClient({ orcaBin: DEFAULT_ORCA_BIN });
   let latestRemoteEnvironments: readonly DiscoveredRemoteEnvironment[] = [];
   let lastRemoteEnvDiscoverAt = 0;
   let latestRemoteDashboard: DashboardSnapshot | null = null;

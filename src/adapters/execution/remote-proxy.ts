@@ -208,7 +208,7 @@ export function parsePairedEnvironmentsFromEnvironmentList(
     const dedupKey = (id ?? validated.selector).toLowerCase();
     if (seen.has(dedupKey)) continue;
     seen.add(dedupKey);
-    const platform = asNonEmptyString(item['platform']);
+    const platform = asNonEmptyString(item['platform']) ?? asNonEmptyString(item['hostPlatform']);
     const connected =
       typeof item['connected'] === 'boolean'
         ? item['connected']
@@ -549,7 +549,7 @@ export class OrcaRemoteProxyClient {
   private readonly resolvedPluginKeys = new Map<string, string>();
 
   constructor(options?: { readonly orcaBin?: string; readonly runner?: RemoteCliRunner }) {
-    this.orcaBin = options?.orcaBin ?? 'orca';
+    this.orcaBin = options?.orcaBin ?? '/Applications/Orca.app/Contents/Resources/bin/orca';
     this.runner =
       options?.runner ??
       (async (args, timeoutMs) => {
