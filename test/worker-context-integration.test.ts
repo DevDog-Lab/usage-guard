@@ -8387,4 +8387,139 @@ describe('unified coordinator auto-switching runtime integration', () => {
     assert.equal(state.config.contextGuard?.hiddenProjects?.includes(openProj), false);
     assert.equal(state.config.contextGuard?.manualProjects?.includes(openProj), true);
   });
+
+  it('never dirties Git-tracked HANDOFF/DOC_INDEX/archive files during background handoff sync and defers while session is working', async () => {
+    const repo = realpathSync(createTempDir('ug-git-tracked-handoff-'));
+    mkdirSync(join(repo, 'docs', 'archive'), { recursive: true });
+    writeFileSync(join(repo, '.gitignore'), '.usage-guard/\n', 'utf8');
+    const origHandoff = `${DEFAULT_STATIC_BOOT_PREFIX}\n\n<!-- usage-guard:generated-handoff -->\nInitial tracked handoff\n`;
+    const origIndex = `<!-- usage-guard:generated-index -->\n# Doc Index\n`;
+    const origArchive = `<!-- usage-guard:generated-archive -->\n# Completed Tasks\n`;
+    writeFileSync(join(repo, 'docs', 'HANDOFF.md'), origHandoff, 'utf8');
+    writeFileSync(join(repo, 'docs', 'DOC_INDEX.md'), origIndex, 'utf8');
+    writeFileSync(join(repo, 'docs', 'archive', 'completed-tasks.md'), origArchive, 'utf8');
+
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['add', '.'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init tracked docs'], { cwd: repo, stdio: 'ignore' });
+
+    const nowMs = 1_798_600_000_000;
+    const engine = new GenerationRotationEngine();
+    engine.registerCoordinatorBinding({
+      projectId: repo,
+      worktreeId: `wt::${repo}`,
+      runId: 'run_tracked_1',
+      coordinatorSessionId: 'sess_tracked_1',
+      coordinatorHandle: null,
+      harness: 'claude',
+      provider: 'zai-glm',
+      accountFingerprint: 'default',
+      model: 'glm-5.4',
+      effort: 'high',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: nowMs,
+    });
+
+    const audit = new AuditLogger({ nowFn: () => nowMs });
+    let sessionState: 'working' | 'done' = 'working';
+    let state: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 8_000,
+          projectOverrides: {
+            [repo]: {
+              mode: 'active',
+              approvedMigration: true,
+              allowAutoRotation: false,
+            },
+          },
+        },
+      },
+      projectMigrations: {
+        [repo]: {
+          projectRoot: repo,
+          lastDryRunAt: nowMs - 10_000,
+          lastAppliedAt: nowMs - 5_000,
+          backupManifestPath: null,
+          lastHandoffHash: null,
+          managedHandoffPath: 'docs/HANDOFF.md',
+          status: 'migrated',
+          lastError: null,
+        },
+      },
+    };
+
+    const runtime = createContextGuardRuntime({
+      getState: () => state,
+      setState: (next) => { state = next; },
+      persistState: async () => {},
+      getAudit: () => audit,
+      rotationEngine: engine,
+      getAllowedWorkspaceRoots: () => [repo],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      listWorkersStrict: async () => ({
+        ok: true,
+        items: [
+          {
+            dispatchId: 'ctx_done_1',
+            runId: 'run_tracked_1',
+            taskId: 'task_done_1',
+            worktreeId: `wt::${repo}`,
+            agent: 'claude',
+            model: 'glm-5.4',
+            activity: 'done',
+            outcome: 'succeeded',
+            liveness: 'exited',
+            hostKind: 'local',
+            role: 'worker',
+            owned: true,
+          },
+        ],
+      }),
+      listSessionsStrict: async () => ({
+        ok: true,
+        items: [{ orcaSessionId: 'sess_tracked_1', state: sessionState, worktreeId: `wt::${repo}` }],
+      }),
+      buildDashboard: () => makeTestDashboard(runtime.buildSummary()),
+      nowFn: () => nowMs,
+    });
+
+    // 1. While coordinator is working -> MUST defer without writing any file
+    await runtime.reconcileProjectHandoffs(nowMs);
+    assert.equal(existsSync(join(repo, '.usage-guard', 'handoff', 'HANDOFF.md')), false);
+    assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' }).trim(), '');
+
+    // 2. Once coordinator is idle -> redirects background sync to gitignored .usage-guard/handoff/HANDOFF.md
+    //    and leaves ALL Git-tracked files & `git status --porcelain` 100% clean!
+    sessionState = 'done';
+    await runtime.reconcileProjectHandoffs(nowMs + 10_000);
+    assert.equal(readFileSync(join(repo, 'docs', 'HANDOFF.md'), 'utf8'), origHandoff);
+    assert.equal(readFileSync(join(repo, 'docs', 'DOC_INDEX.md'), 'utf8'), origIndex);
+    assert.equal(readFileSync(join(repo, 'docs', 'archive', 'completed-tasks.md'), 'utf8'), origArchive);
+    assert.equal(existsSync(join(repo, '.usage-guard', 'handoff', 'HANDOFF.md')), true);
+    assert.equal(execFileSync('git', ['status', '--porcelain'], { cwd: repo, encoding: 'utf8' }).trim(), '');
+    assert.ok(
+      audit.list().some((e) => e.reasonCodes.includes('handoff_sync_redirected_git_tracked')),
+      'Expected redirect audit entry',
+    );
+    assert.ok(
+      audit.list().some((e) => e.reasonCodes.includes('context_handoff_synced')),
+      'Expected handoff synced audit entry',
+    );
+  });
 });

@@ -2585,6 +2585,38 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     });
   };
 
+  const isPathTrackedInGit = async (realRoot: string, relPath: string): Promise<boolean> => {
+    try {
+      await execFileAsync(
+        'git',
+        ['-C', realRoot, 'ls-files', '--error-unmatch', '--', relPath],
+        { timeout: 5_000, maxBuffer: 256 * 1024 },
+      );
+      return true;
+    } catch (err) {
+      const e = err as { code?: unknown; stderr?: unknown; message?: unknown };
+      const stderr = typeof e.stderr === 'string' ? e.stderr : '';
+      // Exit code 1 means file is not tracked by git; "not a git repository" (128) also means not tracked.
+      if (e.code === 1 || /did not match any file|not a git repository/i.test(stderr)) {
+        return false;
+      }
+      // Fail-closed on unexpected git errors when inside a git repo so we never risk dirtying tracked files.
+      return existsSync(join(realRoot, '.git'));
+    }
+  };
+
+  const isPathIgnoredByGit = async (realRoot: string, relPath: string): Promise<boolean> => {
+    try {
+      await execFileAsync('git', ['-C', realRoot, 'check-ignore', '-q', '--', relPath], {
+        timeout: 5_000,
+        maxBuffer: 64 * 1024,
+      });
+      return true;
+    } catch {
+      return false;
+    }
+  };
+
   const resolveManagedHandoffPath = (realRoot: string): string => {
     const mig = deps.getState().projectMigrations?.[realRoot];
     if (mig?.managedHandoffPath && mig.managedHandoffPath.trim()) {
@@ -3030,18 +3062,19 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       }
     };
 
+    const hasWorkingSession = sessionsItems.some(
+      (s) => sessionBelongsToProject(s) && (s.state ?? '').trim().toLowerCase() === 'working',
+    );
+    const hasWorkingWorker = workersItems.some(
+      (w) =>
+        workerBelongsToProject(w) &&
+        (isActiveWorkerSnapshot(w) || (w.activity ?? '').trim().toLowerCase() === 'working'),
+    );
+
     // 1. Safe idle boundary for unattended first-time auto-migration after explicit project opt-in
     if (options?.allowAutoMigrate !== false) {
       const mig = deps.getState().projectMigrations?.[realRoot];
       if (!mig || mig.status === 'unscanned' || mig.status === 'dry_run_ready') {
-        const hasWorkingSession = sessionsItems.some(
-          (s) => sessionBelongsToProject(s) && (s.state ?? '').trim().toLowerCase() === 'working',
-        );
-        const hasWorkingWorker = workersItems.some(
-          (w) =>
-            workerBelongsToProject(w) &&
-            (isActiveWorkerSnapshot(w) || (w.activity ?? '').trim().toLowerCase() === 'working'),
-        );
         if (!workersListOk || !sessionsListOk || hasWorkingSession || hasWorkingWorker) {
           auditHoldOnce(
             realRoot,
@@ -3074,6 +3107,18 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           return { synced: false, written: false, skippedNoOp: false, handoffPath: null, contentHash: null };
         }
       }
+    }
+
+    // 1b. Never mutate project files during background continuous handoff sync while a
+    //     coordinator session or worker is actively working (prevents dirtying main mid-merge).
+    if ((sessionsListOk && hasWorkingSession) || (workersListOk && hasWorkingWorker)) {
+      auditHoldOnce(
+        realRoot,
+        'handoff_sync_deferred:busy',
+        'handoff_sync_deferred_active_work',
+        `Deferred background handoff sync for ${basename(realRoot) || realRoot} while session/worker is working`,
+      );
+      return { synced: false, written: false, skippedNoOp: false, handoffPath: null, contentHash: null };
     }
 
     // 2. Collect settled workers, Run tasks, open gates, and real read-only git state
@@ -3182,7 +3227,40 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         ? prevState.uncommittedState
         : `git_status_unverified (${gitState.error ?? 'unknown'})`;
 
-    const archiveRelPath = resolveOwnedArchivePath(realRoot);
+    const rawArchiveRelPath = resolveOwnedArchivePath(realRoot);
+    const rawHandoffRelPath = resolveManagedHandoffPath(realRoot);
+    const [handoffTracked, archiveTracked] = await Promise.all([
+      isPathTrackedInGit(realRoot, rawHandoffRelPath),
+      isPathTrackedInGit(realRoot, rawArchiveRelPath),
+    ]);
+    // Never overwrite Git-tracked files in background continuous sync: dirtying tracked files on
+    // `main` causes active coordinators to halt merges thinking another agent has uncommitted work.
+    let relHandoffPath = rawHandoffRelPath;
+    let archiveRelPath = rawArchiveRelPath;
+    if (handoffTracked || archiveTracked) {
+      const usageGuardIgnored = await isPathIgnoredByGit(
+        realRoot,
+        '.usage-guard/handoff/HANDOFF.md',
+      );
+      if (!usageGuardIgnored) {
+        auditHoldOnce(
+          realRoot,
+          `handoff_skip_tracked:${rawHandoffRelPath}`,
+          'handoff_sync_skipped_git_tracked',
+          `Skipped background disk write for ${basename(realRoot) || realRoot} (${rawHandoffRelPath} is Git-tracked and .usage-guard/ is not gitignored); handoff state preserved in plugin storage only`,
+        );
+        return { synced: false, written: false, skippedNoOp: false, handoffPath: null, contentHash: null };
+      }
+      if (handoffTracked) relHandoffPath = '.usage-guard/handoff/HANDOFF.md';
+      if (archiveTracked) archiveRelPath = '.usage-guard/handoff/completed-tasks.md';
+      auditHoldOnce(
+        realRoot,
+        `handoff_redirect:${relHandoffPath}`,
+        'handoff_sync_redirected_git_tracked',
+        `Redirected background handoff sync for ${basename(realRoot) || realRoot} to ${relHandoffPath} to avoid dirtying Git-tracked files`,
+      );
+    }
+
     const updatedState: HandoffState = {
       ...ingested.state,
       currentPosition:
@@ -3237,7 +3315,6 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
 
     const finalContent = `${rendered.staticPrefix}\n\n${GENERATED_HANDOFF_MARKER}\n${rendered.dynamicBody}\n`;
     const finalHash = sha256Hex(finalContent);
-    const relHandoffPath = resolveManagedHandoffPath(realRoot);
     const absHandoffCheck = resolveNoFollowPathInsideRoot(realRoot, relHandoffPath);
     if (!absHandoffCheck.ok) {
       return { synced: false, written: false, skippedNoOp: false, handoffPath: null, contentHash: null };
@@ -3261,19 +3338,32 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       zeroChangeSkips += 1;
     }
 
-    // Update docs/DOC_INDEX.md only if Usage Guard owns it
+    // Update docs/DOC_INDEX.md only if Usage Guard owns it AND it is NOT tracked by Git
     const ownedIndexRel = resolveOwnedIndexPath(realRoot);
     if (ownedIndexRel && anyWritten) {
-      try {
-        const idxCheck = resolveNoFollowPathInsideRoot(realRoot, ownedIndexRel);
-        if (idxCheck.ok) {
-          const index = await buildDocSearchIndex(realRoot, { now: () => 0 });
-          const idxMd = renderDocIndexMarkdown(index.entries);
-          await ctrl.syncContent(idxCheck.absPath, idxMd);
+      const indexTracked = await isPathTrackedInGit(realRoot, ownedIndexRel);
+      if (!indexTracked) {
+        try {
+          const idxCheck = resolveNoFollowPathInsideRoot(realRoot, ownedIndexRel);
+          if (idxCheck.ok) {
+            const index = await buildDocSearchIndex(realRoot, { now: () => 0 });
+            const idxMd = renderDocIndexMarkdown(index.entries);
+            await ctrl.syncContent(idxCheck.absPath, idxMd);
+          }
+        } catch {
+          // Best-effort index refresh
         }
-      } catch {
-        // Best-effort index refresh
       }
+    }
+
+    if (anyWritten) {
+      deps.getAudit().record({
+        eventKind: 'reconcile',
+        targetRef: basename(realRoot) || realRoot,
+        reasonCodes: ['context_handoff_synced'],
+        outcome: `Synced background handoff to ${absHandoffCheck.normalizedRel}`,
+        dryRun: false,
+      });
     }
 
     if (syncRes.written || ingested.ingestedCount > 0 || !existingPersisted) {
