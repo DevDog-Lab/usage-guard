@@ -6,6 +6,10 @@ import type { AgentModelDescriptor } from './adapters/execution/orchestration-cl
 import type { DiscoveredRemoteEnvironment } from './adapters/execution/remote-proxy.ts';
 import type { AgentCapabilityMatrixEntry } from './adapters/usage/types.ts';
 import type { AuditEntry } from './core/audit.ts';
+import type {
+  ContextHealthAlert,
+  ContextSelfMonitorSummary,
+} from './core/context-self-monitor.ts';
 import type { ContextObservation } from './core/context-types.ts';
 import type {
   CoordinatorSwitchRule,
@@ -184,7 +188,10 @@ export interface ContextGuardDashboardSummary {
   readonly switchHistory?: readonly SwitchHistoryEntry[];
   readonly upstreamCapabilities?: readonly HarnessUpstreamCapabilityView[];
   readonly advisoryRecommendations?: readonly RotationAdvisoryView[];
+  readonly selfMonitor?: ContextSelfMonitorSummary;
 }
+
+export type { ContextHealthAlert, ContextSelfMonitorSummary };
 
 export interface RemoteControlStatusView {
   readonly mode: GuardOperatingMode;

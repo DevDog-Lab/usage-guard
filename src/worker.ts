@@ -35,11 +35,14 @@ import {
 } from './adapters/context/semantic-classifier.ts';
 import {
   findBootstrappedSessionMetadata,
+  findNewestAntigravityTranscriptForOrcaSession,
   listAntigravitySessionContexts,
+  readAntigravityOrcaSessionContext,
   readClaudeSessionContext,
   readCodexSessionContext,
   readSessionMetadataForSessionId,
   snapshotHarnessTelemetryFiles,
+  type AntigravityTranscriptAccumulator,
   type ClaudeSessionAccumulator,
   type CodexSessionAccumulator,
   type IncrementalJsonlCursor,
@@ -89,6 +92,10 @@ import {
 import { AGENT_CAPABILITY_MATRIX } from './adapters/usage/types.ts';
 import { AuditLogger, redactSensitiveText } from './core/audit.ts';
 import { evaluateRotationEconomics } from './core/cache-policy.ts';
+import {
+  ContextSelfMonitor,
+  type ContextSelfMonitorOptions,
+} from './core/context-self-monitor.ts';
 import {
   evaluateCoordinatorSwitchDecision,
   isTargetEligibleForSwitch,
@@ -161,6 +168,7 @@ import { pruneExpiredOverrides } from './core/overrides.ts';
 import {
   buildTemporalConditions,
   DEFAULT_PILOT_METRICS_DIR,
+  DEFAULT_UNCHANGED_HEARTBEAT_INTERVAL_MS,
   PilotTelemetryRecorder,
   sanitizeActiveTaskTitles,
   type CoordinatorAttribution,
@@ -584,6 +592,10 @@ export function buildSuccessorBootPrompt(input: {
 
 const MAX_CLAUDE_JSONL_FILES_PER_TICK = 24;
 const MAX_CODEX_JSONL_FILES_PER_TICK = 12;
+const MAX_ANTIGRAVITY_JSONL_FILES_PER_TICK = 12;
+const IDLE_COORDINATOR_JSONL_WINDOW_MS = 14 * 86_400_000;
+const LEDGER_MAINTENANCE_INTERVAL_MS = 10 * 60_000;
+const ACTIVE_GIT_DIRTY_CHECK_INTERVAL_MS = 5 * 60_000;
 
 export const GENERATED_ARCHIVE_MARKER = '<!-- usage-guard:generated-archive -->';
 
@@ -2340,6 +2352,18 @@ export interface ContextGuardRuntimeDeps {
   readonly pilotMetricsDir?: string;
   /** Optional pilot telemetry write throttle override in ms (default 60_000). */
   readonly pilotMetricsMinIntervalMs?: number;
+  /** Optional unchanged heartbeat interval override in ms (default 15 min in production). */
+  readonly pilotMetricsUnchangedHeartbeatMs?: number;
+  /** Optional gzip rotation toggle (default true in production). */
+  readonly pilotMetricsCompressRotated?: boolean;
+  /** Optional unchanged providerUsage deduplication toggle (default true in production). */
+  readonly pilotMetricsDeduplicateProviderUsage?: boolean;
+  /** Optional self-monitor threshold overrides (used by isolated tests). */
+  readonly selfMonitorOptions?: ContextSelfMonitorOptions;
+  /** Optional test hook to override post-sync git tracked dirty path inspection. */
+  readonly listGitTrackedDirtyPaths?: (
+    realRoot: string,
+  ) => Promise<{ readonly ok: boolean; readonly paths: readonly string[] }>;
   readonly nowFn?: () => number;
 }
 
@@ -2357,6 +2381,7 @@ export interface ContextGuardRuntime {
   readonly collectObservations: (params: {
     readonly knownSessionIds: ReadonlySet<string>;
     readonly knownWorkspacePaths: readonly string[];
+    readonly sessionWorkspacePaths?: ReadonlyMap<string, string>;
     readonly claudeRoutedToZai: boolean;
     readonly now: number;
   }) => readonly ContextObservation[];
@@ -2372,6 +2397,7 @@ export interface ContextGuardRuntime {
   readonly handleSetConfig: (input: unknown) => Promise<DashboardSnapshot>;
   readonly handleHideProject: (input: unknown) => Promise<DashboardSnapshot>;
   readonly handleAddProject: (input: unknown) => Promise<DashboardSnapshot>;
+  readonly handleDismissHealthAlert: (input: unknown) => Promise<DashboardSnapshot>;
   readonly handleRunMigrationDryRun: (input: unknown) => Promise<{
     readonly dashboard: DashboardSnapshot;
     readonly dryRunPlanSummary: MigrationDryRunSummary;
@@ -2472,6 +2498,16 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     string,
     { cursor: IncrementalJsonlCursor; state: CodexSessionAccumulator }
   >();
+  const antigravityCursors = new Map<
+    string,
+    { cursor: IncrementalJsonlCursor; state: AntigravityTranscriptAccumulator }
+  >();
+  const selfMonitor = new ContextSelfMonitor(deps.selfMonitorOptions);
+  let lastLedgerMaintenanceAt = 0;
+  const cachedGitDirtyCountByRoot = new Map<
+    string,
+    { checkedAt: number; dirtyCount: number | null }
+  >();
   let latestObservations: readonly ContextObservation[] = [];
   const advisoryRecommendations = new Map<string, RotationAdvisoryView>();
   const lastAdvisoryActionByKey = new Map<string, string>();
@@ -2492,6 +2528,13 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         ...(deps.pilotMetricsMinIntervalMs !== undefined
           ? { minWriteIntervalMs: deps.pilotMetricsMinIntervalMs }
           : {}),
+        unchangedHeartbeatIntervalMs:
+          deps.pilotMetricsUnchangedHeartbeatMs ??
+          (deps.pilotMetricsMinIntervalMs !== undefined
+            ? deps.pilotMetricsMinIntervalMs
+            : DEFAULT_UNCHANGED_HEARTBEAT_INTERVAL_MS),
+        compressRotated: deps.pilotMetricsCompressRotated ?? true,
+        deduplicateProviderUsage: deps.pilotMetricsDeduplicateProviderUsage ?? true,
       })
     : null;
   const lastHandoffSyncDurationByRoot = new Map<string, number>();
@@ -2615,6 +2658,79 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     } catch {
       return false;
     }
+  };
+
+  const listGitTrackedDirtyPaths = async (
+    realRoot: string,
+  ): Promise<{ readonly ok: boolean; readonly paths: readonly string[] }> => {
+    if (deps.listGitTrackedDirtyPaths) {
+      return deps.listGitTrackedDirtyPaths(realRoot);
+    }
+    try {
+      const { stdout } = await execFileAsync(
+        'git',
+        ['-C', realRoot, 'status', '--porcelain', '--untracked-files=no'],
+        { timeout: 5_000, maxBuffer: 512 * 1024 },
+      );
+      const paths: string[] = [];
+      for (const rawLine of stdout.split('\n')) {
+        if (!rawLine || rawLine.length < 4) continue;
+        const rawPath = rawLine.slice(3).trim();
+        if (!rawPath) continue;
+        // Handle rename lines (`old -> new`) by keeping destination path
+        const arrowIdx = rawPath.indexOf(' -> ');
+        paths.push(arrowIdx >= 0 ? rawPath.slice(arrowIdx + 4).trim() : rawPath);
+      }
+      return { ok: true, paths };
+    } catch {
+      return { ok: false, paths: [] };
+    }
+  };
+
+  const autoDemoteProjectToObserveOnly = (realRoot: string): boolean => {
+    const st = deps.getState();
+    const cg = getContextGuardConfig(st);
+    const nextOverrides: Record<string, ProjectContextGuardOverride> = {
+      ...cg.projectOverrides,
+    };
+    let demoted = false;
+    for (const [key, ov] of Object.entries(cg.projectOverrides)) {
+      if (ov.mode !== 'active') continue;
+      const keyRaw = extractWorkspacePathFromWorktreeId(key) ?? key;
+      let keyCanon = keyRaw.trim().replace(/\/+$/, '');
+      try {
+        if (isAbsolute(keyCanon)) keyCanon = realpathSync(keyCanon).replace(/\/+$/, '');
+      } catch {
+        // leave normalized raw
+      }
+      if (key === realRoot || keyCanon === realRoot) {
+        nextOverrides[key] = { ...ov, mode: 'observe_only' };
+        demoted = true;
+      }
+    }
+    const existingRootOv = nextOverrides[realRoot];
+    if (!demoted && existingRootOv && existingRootOv.mode === 'active') {
+      nextOverrides[realRoot] = { ...existingRootOv, mode: 'observe_only' };
+      demoted = true;
+    } else if (!existingRootOv) {
+      nextOverrides[realRoot] = {
+        mode: 'observe_only',
+        approvedMigration: false,
+        allowAutoRotation: false,
+      };
+      demoted = true;
+    }
+    deps.setState({
+      ...st,
+      config: {
+        ...st.config,
+        contextGuard: {
+          ...cg,
+          projectOverrides: nextOverrides,
+        },
+      },
+    });
+    return demoted;
   };
 
   const resolveManagedHandoffPath = (realRoot: string): string => {
@@ -3321,6 +3437,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     }
 
     const ctrl = getHandoffController(realRoot);
+    const preTrackedDirty = await listGitTrackedDirtyPaths(realRoot);
     let anyWritten = false;
 
     if (allArchived.length > 0) {
@@ -3352,6 +3469,39 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           }
         } catch {
           // Best-effort index refresh
+        }
+      }
+    }
+
+    // Post-sync Git invariant check: if ANY newly modified Git-tracked file appeared after writing,
+    // immediately auto-demote this project to observe_only and raise a critical self-monitor alert.
+    if (anyWritten && preTrackedDirty.ok) {
+      const postTrackedDirty = await listGitTrackedDirtyPaths(realRoot);
+      if (postTrackedDirty.ok) {
+        const preSet = new Set(preTrackedDirty.paths);
+        const newlyDirtied = postTrackedDirty.paths.filter((p) => !preSet.has(p));
+        if (newlyDirtied.length > 0) {
+          const projectLabel = basename(realRoot) || realRoot;
+          const demoted = autoDemoteProjectToObserveOnly(realRoot);
+          selfMonitor.recordPostSyncGitDirty({
+            projectId: realRoot,
+            projectName: projectLabel,
+            newlyDirtiedPaths: newlyDirtied,
+            autoDemoted: demoted,
+            now,
+          });
+          deps.getAudit().record({
+            eventKind: 'conflict_guard',
+            targetRef: projectLabel,
+            reasonCodes: ['context_self_monitor_auto_demoted', 'git_tracked_dirty_after_sync'],
+            outcome: `Auto-demoted ${projectLabel} to observe_only: background handoff sync modified Git-tracked file(s): ${newlyDirtied.slice(0, 5).join(', ')}`,
+            dryRun: false,
+          });
+          await deps.persistState(nowFn());
+          void deps.notifyOperator?.(
+            `Usage Guard — Auto-Demoted ${projectLabel}`,
+            `Context Guard detected newly modified Git-tracked file(s) (${newlyDirtied.slice(0, 3).join(', ')}) after handoff sync and automatically switched ${projectLabel} to observe_only.`,
+          );
         }
       }
     }
@@ -3894,6 +4044,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
   const collectObservations: ContextGuardRuntime['collectObservations'] = ({
     knownSessionIds,
     knownWorkspacePaths,
+    sessionWorkspacePaths,
     claudeRoutedToZai,
     now,
   }) => {
@@ -3905,6 +4056,21 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     for (const ws of knownWorkspacePaths) {
       const norm = normalizeObservationPath(ws);
       if (norm) canonicalWorkspacePaths.add(norm);
+    }
+
+    const activeCoordinatorWorkspacePaths = new Set<string>();
+    const bindingWorkspaceBySessionId = new Map<string, string>();
+    for (const b of deps.rotationEngine.listCoordinatorBindings()) {
+      if (b.status === 'retired') continue;
+      const bWs =
+        normalizeObservationPath(extractWorkspacePathFromWorktreeId(b.worktreeId)) ||
+        (isAbsolute(b.projectId) ? normalizeObservationPath(b.projectId) : '');
+      if (bWs) {
+        activeCoordinatorWorkspacePaths.add(bWs);
+        if (b.coordinatorSessionId) {
+          bindingWorkspaceBySessionId.set(b.coordinatorSessionId, bWs);
+        }
+      }
     }
 
     const attachWorkspaceCorrelation = (
@@ -3964,6 +4130,43 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       observations.push(...agyObs);
     } catch {
       // Fail softly if directory does not exist or is unreadable
+    }
+
+    // 1b. Antigravity Orca Native Chat incremental transcript.jsonl (O(1) deterministic sha256(orcaSessionId) lookup)
+    let agyFilesRead = 0;
+    for (const sid of knownSessionIds) {
+      if (agyFilesRead >= MAX_ANTIGRAVITY_JSONL_FILES_PER_TICK) break;
+      if (!sid || sid.includes('/') || sid.includes('..') || isSecretFilename(sid)) continue;
+      try {
+        const found = findNewestAntigravityTranscriptForOrcaSession(
+          sid,
+          deps.antigravityOrcaSessionsDir,
+        );
+        if (!found) continue;
+        const rawWs =
+          bindingWorkspaceBySessionId.get(sid) ?? sessionWorkspacePaths?.get(sid) ?? '';
+        const boundWs = normalizeObservationPath(rawWs) || null;
+        const prior = antigravityCursors.get(found.path);
+        const res = readAntigravityOrcaSessionContext(
+          found.path,
+          {
+            orcaSessionId: sid,
+            scratchKey: found.scratchKey,
+            worktreeId: boundWs,
+            projectId: boundWs,
+            observedAt: now,
+          },
+          prior?.cursor,
+          prior?.state,
+        );
+        antigravityCursors.set(found.path, { cursor: res.cursor, state: res.state });
+        if (res.state.hasUsageObservation || res.state.model !== null) {
+          observations.push(res.observation);
+        }
+        agyFilesRead += 1;
+      } catch {
+        // Never block tick on I/O errors
+      }
     }
 
     let claudeFilesRead = 0;
@@ -4028,15 +4231,27 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
             continue;
           }
           const recentFiles: { filePath: string; realPath: string; mtimeMs: number }[] = [];
+          const idleFallbackFiles: { filePath: string; realPath: string; mtimeMs: number }[] = [];
+          const isRegisteredCoordinatorWs = Boolean(
+            canonicalWs && activeCoordinatorWorkspacePaths.has(canonicalWs),
+          );
           for (const name of dirEntries) {
             if (!name.endsWith('.jsonl') || name.startsWith('.') || isSecretFilename(name)) continue;
             const filePath = join(projDir, name);
             const safe = inspectSafeJsonl(projDirReal, filePath);
             if (!safe || seenJsonlRealPaths.has(safe.realPath)) continue;
-            if (now - safe.mtimeMs > ACTIVE_JSONL_WINDOW_MS) continue;
-            recentFiles.push({ filePath, realPath: safe.realPath, mtimeMs: safe.mtimeMs });
+            const ageMs = now - safe.mtimeMs;
+            if (ageMs <= ACTIVE_JSONL_WINDOW_MS) {
+              recentFiles.push({ filePath, realPath: safe.realPath, mtimeMs: safe.mtimeMs });
+            } else if (isRegisteredCoordinatorWs && ageMs <= IDLE_COORDINATOR_JSONL_WINDOW_MS) {
+              idleFallbackFiles.push({ filePath, realPath: safe.realPath, mtimeMs: safe.mtimeMs });
+            }
           }
           recentFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
+          if (recentFiles.length === 0 && idleFallbackFiles.length > 0) {
+            idleFallbackFiles.sort((a, b) => b.mtimeMs - a.mtimeMs);
+            recentFiles.push(idleFallbackFiles[0]!);
+          }
 
           let activeReadForWs = 0;
           for (const item of recentFiles) {
@@ -4236,6 +4451,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
       ...(advisoryRecommendations.size > 0
         ? { advisoryRecommendations: Array.from(advisoryRecommendations.values()).slice(-20) }
         : {}),
+      selfMonitor: selfMonitor.getSummary(),
     };
   };
 
@@ -6258,6 +6474,94 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
         return { wRes: cachedWorkersRes, sRes: cachedSessionsRes };
       };
 
+      const recordedTelemetryRoots = new Set<string>();
+      const activeMonitoredProjectIds = new Set<string>();
+
+      const getCachedActiveDirtyTrackedCount = async (
+        canonicalRoot: string,
+        projectMode: 'observe_only' | 'dry_run' | 'active',
+        coordinatorState: string | null,
+        activeWorkersCount: number | null,
+      ): Promise<number | null> => {
+        if (projectMode !== 'active') return null;
+        if (activeWorkersCount !== 0 || (coordinatorState ?? '').trim().toLowerCase() === 'working') {
+          return null;
+        }
+        const cached = cachedGitDirtyCountByRoot.get(canonicalRoot);
+        if (cached && now - cached.checkedAt < ACTIVE_GIT_DIRTY_CHECK_INTERVAL_MS) {
+          return cached.dirtyCount;
+        }
+        if (!isAbsolute(canonicalRoot) || !existsSync(canonicalRoot)) return null;
+        const res = await listGitTrackedDirtyPaths(canonicalRoot);
+        const dirtyCount = res.ok ? res.paths.length : null;
+        cachedGitDirtyCountByRoot.set(canonicalRoot, { checkedAt: now, dirtyCount });
+        return dirtyCount;
+      };
+
+      const evaluateBindingSelfHealth = async (params: {
+        binding: CoordinatorGenerationBinding;
+        projectMode: 'observe_only' | 'dry_run' | 'active';
+        resolution: CoordinatorObservationResolution;
+        sessionsItems: readonly { orcaSessionId: string; state: string | null }[];
+        taskCounts: {
+          readonly completedCount: number | null;
+          readonly inProgressCount: number | null;
+          readonly pendingCount: number | null;
+          readonly activeWorkersCount: number | null;
+        };
+      }): Promise<void> => {
+        const canonicalRoot =
+          resolveCanonicalProjectKey(
+            { worktreeId: params.binding.worktreeId, projectId: params.binding.projectId },
+            deps.getAllowedWorkspaceRoots(),
+          ) || params.binding.projectId;
+        if (
+          !canonicalRoot ||
+          canonicalRoot === params.binding.runId ||
+          (!isAbsolute(canonicalRoot) && /^run_[a-f0-9]+$/i.test(canonicalRoot.trim()))
+        ) {
+          return;
+        }
+        recordedTelemetryRoots.add(canonicalRoot);
+        activeMonitoredProjectIds.add(canonicalRoot);
+        const matchedSession = params.binding.coordinatorSessionId
+          ? params.sessionsItems.find((s) => s.orcaSessionId === params.binding.coordinatorSessionId)
+          : undefined;
+        const coordinatorState = matchedSession?.state ?? null;
+        const safetyFlags = deps.getSafetyFlagsForProject(canonicalRoot, params.binding.runId);
+        const resolvedProvider =
+          params.resolution.observation?.correlation.provider ?? params.binding.provider;
+        const rateLimited = resolvedProvider
+          ? deps.isProviderRateLimited?.(resolvedProvider) === true
+          : false;
+        const isPausedByGuard =
+          safetyFlags.manualPaused ||
+          safetyFlags.quotaLatched ||
+          safetyFlags.scheduleStopped ||
+          safetyFlags.staleSafetyActive ||
+          rateLimited;
+        const dirtyTrackedCount = await getCachedActiveDirtyTrackedCount(
+          canonicalRoot,
+          params.projectMode,
+          coordinatorState,
+          params.taskCounts.activeWorkersCount,
+        );
+        selfMonitor.evaluateProjectSample({
+          projectId: canonicalRoot,
+          projectName: isAbsolute(canonicalRoot) ? basename(canonicalRoot) || canonicalRoot : canonicalRoot,
+          projectMode: params.projectMode,
+          now,
+          coordinatorState,
+          activeWorkersCount: params.taskCounts.activeWorkersCount,
+          completedCount: params.taskCounts.completedCount,
+          inProgressCount: params.taskCounts.inProgressCount,
+          pendingCount: params.taskCounts.pendingCount,
+          attribution: params.resolution.attribution,
+          isPausedByGuard,
+          dirtyTrackedCount,
+        });
+      };
+
       const recordPilotTelemetrySafe = (params: {
         binding: CoordinatorGenerationBinding;
         projectMode: 'observe_only' | 'dry_run' | 'active';
@@ -6533,6 +6837,13 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
             tasksItems,
             advisory: null,
           });
+          await evaluateBindingSelfHealth({
+            binding,
+            projectMode: effectiveMode,
+            resolution,
+            sessionsItems,
+            taskCounts,
+          });
           continue;
         }
 
@@ -6577,6 +6888,13 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
               taskCounts,
               tasksItems,
               advisory: advisoryRecommendations.get(bindingKey) ?? null,
+            });
+            await evaluateBindingSelfHealth({
+              binding,
+              projectMode: 'active',
+              resolution,
+              sessionsItems,
+              taskCounts,
             });
             continue;
           }
@@ -6685,6 +7003,13 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
             tasksItems,
             advisory: advisoryView,
           });
+          await evaluateBindingSelfHealth({
+            binding,
+            projectMode: 'active',
+            resolution,
+            sessionsItems,
+            taskCounts,
+          });
           continue;
         }
 
@@ -6732,13 +7057,21 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
           buildAttributionOptions(binding, wRes.items, sRes.items),
         );
         const obs = resolution.observation;
+        const autoTaskCounts = computeTaskStats(binding.runId, wRes.items, tRes.items, true);
         recordPilotTelemetrySafe({
           binding,
           projectMode: 'active',
           resolution,
-          taskCounts: computeTaskStats(binding.runId, wRes.items, tRes.items, true),
+          taskCounts: autoTaskCounts,
           tasksItems: tRes.items,
           advisory: null,
+        });
+        await evaluateBindingSelfHealth({
+          binding,
+          projectMode: 'active',
+          resolution,
+          sessionsItems: sRes.items,
+          taskCounts: autoTaskCounts,
         });
         if (!obs && !hasSwitchPolicy) continue;
 
@@ -6933,6 +7266,187 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
             runId: binding.runId,
             reason: 'context_pressure',
           });
+        }
+      }
+
+      // Passive telemetry for manually added standalone/bot projects without an orchestration Run (e.g., Codex claw02)
+      for (const rawManual of cgCfg.manualProjects ?? []) {
+        const trimmed = rawManual.trim().replace(/\/+$/, '');
+        if (!trimmed || !isAbsolute(trimmed) || isProjectHidden(cgCfg, trimmed)) continue;
+        let canonRoot = trimmed;
+        try {
+          canonRoot = realpathSync(trimmed).replace(/\/+$/, '');
+        } catch {
+          continue;
+        }
+        if (recordedTelemetryRoots.has(canonRoot)) continue;
+        const manualOv = resolveProjectOverride(cgCfg, { projectRoot: canonRoot });
+        const manualMode = manualOv?.mode ?? cgCfg.defaultMode ?? 'observe_only';
+        if (manualMode !== 'observe_only' && manualMode !== 'dry_run' && manualMode !== 'active') {
+          continue;
+        }
+        activeMonitoredProjectIds.add(canonRoot);
+
+        const normCanon = normalizeObservationPath(canonRoot);
+        const matchingObs = latestObservations
+          .filter((o) => {
+            if (o.correlation.role === 'worker') return false;
+            if (o.correlation.model?.trim().toLowerCase() === '<synthetic>') return false;
+            const obsWs =
+              normalizeObservationPath(o.correlation.worktreeId) ||
+              (o.correlation.projectId && isAbsolute(o.correlation.projectId.trim())
+                ? normalizeObservationPath(o.correlation.projectId)
+                : '');
+            return Boolean(obsWs && obsWs === normCanon);
+          })
+          .sort((a, b) => b.provenance.observedAt - a.provenance.observedAt);
+
+        const uniqueBySession: ContextObservation[] = [];
+        const seenSids = new Set<string>();
+        for (const o of matchingObs) {
+          const sid = o.correlation.sessionId?.trim() || null;
+          if (sid) {
+            if (seenSids.has(sid)) continue;
+            seenSids.add(sid);
+          }
+          uniqueBySession.push(o);
+        }
+
+        const attribution: CoordinatorAttribution =
+          uniqueBySession.length === 1
+            ? 'unique_workspace'
+            : uniqueBySession.length > 1
+              ? 'ambiguous_multi_session'
+              : 'unobserved';
+        const obs = attribution === 'unique_workspace' ? uniqueBySession[0]! : null;
+        try {
+          const providerUsage: PilotTelemetryProviderUsage[] = (
+            deps.getUsageWithFreshness?.() ?? []
+          ).map(({ snapshot, freshness }) => ({
+            provider: snapshot.provider,
+            freshness: freshness.state,
+            windows: snapshot.windows.map((w) => ({
+              windowId: w.quotaKey,
+              usedPercent: w.usedPercent,
+              resetsAt: w.resetsAt,
+            })),
+          }));
+          const resolvedProvider = obs?.correlation.provider ?? null;
+          const providerPolicy = resolvedProvider
+            ? (deps.getProviderPolicy?.(resolvedProvider) ?? null)
+            : null;
+          const rateLimited = resolvedProvider
+            ? deps.isProviderRateLimited?.(resolvedProvider) === true
+            : false;
+          const temporal = buildTemporalConditions(now);
+          pilotRecorder?.record({
+            timestamp: now,
+            projectId: canonRoot,
+            phase: 'production',
+            attribution,
+            sessionId: obs?.correlation.sessionId ?? null,
+            harness: obs ? inferHarnessFromObservation(obs) : null,
+            provider: resolvedProvider,
+            model: obs?.correlation.model ?? null,
+            effort: obs?.correlation.effort ?? null,
+            occupancy: {
+              currentContextTokens: obs?.currentContextTokens ?? null,
+              modelContextWindow: obs?.modelContextWindow ?? null,
+              occupancyRatio: obs?.occupancyRatio ?? null,
+            },
+            cumulative: {
+              input: obs?.cumulativeSessionTokens.input ?? null,
+              output: obs?.cumulativeSessionTokens.output ?? null,
+              cacheRead: obs?.cumulativeSessionTokens.cacheRead ?? null,
+              cacheWrite: obs?.cumulativeSessionTokens.cacheWrite ?? null,
+              total: obs?.cumulativeSessionTokens.total ?? null,
+              compactionCount: obs?.compactionCount ?? null,
+              mdReadCalls: obs?.docReads?.mdReadCalls ?? null,
+              mdReadChars: obs?.docReads?.mdReadChars ?? null,
+              mdReadApproxTokens: obs?.docReads?.mdReadApproxTokens ?? null,
+            },
+            providerUsage,
+            tasks: {
+              runId: null,
+              totalTasks: null,
+              completedCount: null,
+              failedCount: null,
+              inProgressCount: null,
+              pendingCount: null,
+              activeWorkersCount: null,
+            },
+            advisory: null,
+            overhead: {
+              tickDurationMs: options?.tickDurationMs ?? null,
+              handoffSyncDurationMs: lastHandoffSyncDurationByRoot.get(canonRoot) ?? null,
+              zeroChangeSkips,
+              aiCallsMade: docOrgAiCallsByRoot.get(canonRoot) ?? 0,
+              monitoringAiCalls: 0,
+            },
+            otherWorkspaceSessions: {
+              count: uniqueBySession.length > 1 ? uniqueBySession.length : 0,
+              sessions:
+                uniqueBySession.length > 1
+                  ? uniqueBySession.map((o) => ({
+                      sessionId: o.correlation.sessionId,
+                      worktreeId: o.correlation.worktreeId,
+                      model: o.correlation.model,
+                      currentContextTokens: o.currentContextTokens,
+                    }))
+                  : [],
+            },
+            conditions: {
+              ...temporal,
+              projectMode: manualMode,
+              migrationStatus: deps.getState().projectMigrations?.[canonRoot]?.status ?? null,
+              model: obs?.correlation.model ?? null,
+              effort: obs?.correlation.effort ?? null,
+              usageLimits: {
+                providerStopped: providerPolicy?.shouldStop === true,
+                quotaLatched: providerPolicy?.quotaLatched === true,
+                scheduleStopped: providerPolicy?.scheduleStopped === true,
+                rateLimited,
+                activeStopReasons: (providerPolicy?.activeStopReasons ?? []).map(
+                  (r) => `${r.kind}:${r.code}`,
+                ),
+              },
+              workContext: {
+                workspaceName: basename(canonRoot) || null,
+                runId: null,
+                activeTaskTitles: [],
+                activeWorkersCount: null,
+              },
+            },
+          });
+        } catch {
+          // Fail-soft
+        }
+      }
+
+      selfMonitor.pruneRemovedProjects(activeMonitoredProjectIds);
+
+      // Periodic pilot-metrics compaction & disk usage self-check (startup + every 10 min)
+      if (
+        pilotRecorder &&
+        (lastLedgerMaintenanceAt === 0 || now - lastLedgerMaintenanceAt >= LEDGER_MAINTENANCE_INTERVAL_MS)
+      ) {
+        lastLedgerMaintenanceAt = now;
+        try {
+          const compacted = pilotRecorder.compactOversizedLedgers();
+          if (compacted.length > 0) {
+            const totalBefore = compacted.reduce((s, r) => s + r.beforeBytes, 0);
+            const totalAfter = compacted.reduce((s, r) => s + r.afterBytes + r.archivedBytes, 0);
+            deps.getAudit().record({
+              eventKind: 'reconcile',
+              targetRef: 'pilot-metrics',
+              reasonCodes: ['pilot_ledger_compacted'],
+              outcome: `Compacted ${compacted.length} oversized pilot ledger(s): ${(totalBefore / (1024 * 1024)).toFixed(1)} MiB -> ${(totalAfter / (1024 * 1024)).toFixed(1)} MiB`,
+              dryRun: false,
+            });
+          }
+          selfMonitor.evaluateLedgerDiskUsage(pilotRecorder.getTotalLedgerBytes(), now);
+        } catch {
+          // Fail-soft
         }
       }
     }
@@ -8086,6 +8600,29 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     return deps.buildDashboard(now);
   };
 
+  const handleDismissHealthAlert: ContextGuardRuntime['handleDismissHealthAlert'] = async (
+    input,
+  ) => {
+    const now = nowFn();
+    const alertId =
+      typeof input === 'string'
+        ? input.trim()
+        : input && typeof input === 'object' && typeof (input as { alertId?: unknown }).alertId === 'string'
+          ? (input as { alertId: string }).alertId.trim()
+          : '';
+    if (alertId && selfMonitor.dismissAlert(alertId)) {
+      deps.getAudit().record({
+        eventKind: 'reconcile',
+        targetRef: alertId,
+        reasonCodes: ['context_health_alert_dismissed'],
+        outcome: `Dismissed self-monitor alert: ${alertId}`,
+        dryRun: deps.getState().config.dryRun,
+      });
+      await deps.persistState(now);
+    }
+    return deps.buildDashboard(now);
+  };
+
   return {
     collectObservations,
     getObservations: () => latestObservations,
@@ -8095,6 +8632,7 @@ export function createContextGuardRuntime(deps: ContextGuardRuntimeDeps): Contex
     handleSetConfig,
     handleHideProject,
     handleAddProject,
+    handleDismissHealthAlert,
     handleRunMigrationDryRun,
     handleApplyMigration,
     handleRollbackMigration,
@@ -10695,18 +11233,34 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       // 4d. Zero-inference Context Observation & Rotation Safety Gate Reconciliation (NO extra timer, NO AI calls)
       try {
         const knownSessionIds = new Set<string>();
+        const sessionWorkspacePaths = new Map<string, string>();
         for (const c of latestCoordinators) {
-          if (c.sessionId) knownSessionIds.add(c.sessionId);
+          if (c.sessionId) {
+            knownSessionIds.add(c.sessionId);
+            const ws = extractWorkspacePathFromWorktreeId(c.worktreeId);
+            if (ws) sessionWorkspacePaths.set(c.sessionId, ws);
+          }
         }
         for (const w of latestWorkers) {
-          if (w.sessionId) knownSessionIds.add(w.sessionId);
+          if (w.sessionId) {
+            knownSessionIds.add(w.sessionId);
+            const ws = extractWorkspacePathFromWorktreeId(w.worktreeId);
+            if (ws && !sessionWorkspacePaths.has(w.sessionId)) {
+              sessionWorkspacePaths.set(w.sessionId, ws);
+            }
+          }
         }
-        for (const sid of latestAgentSessions.keys()) {
+        for (const [sid, meta] of latestAgentSessions.entries()) {
           knownSessionIds.add(sid);
+          const ws = extractWorkspacePathFromWorktreeId(meta.worktreeId);
+          if (ws && !sessionWorkspacePaths.has(sid)) {
+            sessionWorkspacePaths.set(sid, ws);
+          }
         }
         contextGuardRuntime.collectObservations({
           knownSessionIds,
           knownWorkspacePaths: getKnownWorkspaceRoots(),
+          sessionWorkspacePaths,
           claudeRoutedToZai,
           now: nowWall,
         });
@@ -11570,6 +12124,9 @@ export default async function activate(orca: MinimalOrcaWorkerApi): Promise<void
       ),
       handleRemoteAware('context.addProject', (input) =>
         contextGuardRuntime.handleAddProject(input),
+      ),
+      handleRemoteAware('context.dismissHealthAlert', (input) =>
+        contextGuardRuntime.handleDismissHealthAlert(input),
       ),
       handleRemoteAware('context.runMigrationDryRun', (input) =>
         contextGuardRuntime.handleRunMigrationDryRun(input),

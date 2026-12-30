@@ -489,7 +489,7 @@ async function scanLedgerOverlay(ledgerPath, adoptionMs, nowMs) {
     if (isRecord(s.advisory)) {
       latestAdvisory = s.advisory;
     }
-    if (Array.isArray(s.providerUsage)) {
+    if (Array.isArray(s.providerUsage) && s.providerUsage.length > 0) {
       latestProviderUsage = s.providerUsage;
     }
   }

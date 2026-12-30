@@ -220,6 +220,11 @@ const UI_TEXT = {
     activeSchedulesTitle: 'Schedule Stop Active',
     activeOverridesTitle: 'Temporary Override Active',
     overrideUntil: 'Until',
+    ctxHealthAlertTitle: 'Context Guard Self-Monitor Alerts',
+    ctxHealthAutoDemoted: 'Auto-Demoted',
+    ctxHealthDismissBtn: 'Dismiss',
+    ctxHealthOkBadge: 'Self-Monitor OK',
+    ctxHealthLedgerLabel: 'Telemetry Storage',
     techDetails: 'Technical Details',
     techStatus: 'Status',
     techLegacySkill: 'Legacy Skill',
@@ -648,6 +653,11 @@ const UI_TEXT = {
     activeSchedulesTitle: '時間帯ルールによる停止中',
     activeOverridesTitle: '一時的な制限解除が有効です',
     overrideUntil: '終了時刻',
+    ctxHealthAlertTitle: 'Context Guard 自己監視アラート',
+    ctxHealthAutoDemoted: '自動退避済み',
+    ctxHealthDismissBtn: '確認済みにする',
+    ctxHealthOkBadge: '自己監視 正常',
+    ctxHealthLedgerLabel: '計測ログ容量',
     techDetails: '詳細な技術情報',
     techStatus: '状態',
     techLegacySkill: '既存 Skill',
@@ -1917,6 +1927,51 @@ export default function UsageGuardPanel() {
             {snap.legacyConflict.active ? (
               <Callout tone="warning" title={L.conflictTitle}>
                 {L.conflictBody}
+              </Callout>
+            ) : null}
+
+            {snap.contextGuard?.selfMonitor &&
+            snap.contextGuard.selfMonitor.activeAlerts.length > 0 ? (
+              <Callout
+                tone={
+                  snap.contextGuard.selfMonitor.activeAlerts.some((a) => a.severity === 'critical')
+                    ? 'danger'
+                    : 'warning'
+                }
+                title={`${L.ctxHealthAlertTitle} (${snap.contextGuard.selfMonitor.activeAlerts.length})`}
+              >
+                <Stack gap="xs">
+                  {snap.contextGuard.selfMonitor.activeAlerts.map((alert) => (
+                    <Box key={alert.id} border radius="sm" padding="xs">
+                      <Stack gap="xs">
+                        <Row justify="between" align="center" wrap>
+                          <Row gap="xs" align="center" wrap>
+                            <Badge tone={alert.severity === 'critical' ? 'danger' : 'warning'}>
+                              {alert.projectName}
+                            </Badge>
+                            {alert.autoDemoted ? (
+                              <Badge tone="danger">{L.ctxHealthAutoDemoted}</Badge>
+                            ) : null}
+                          </Row>
+                          <Button
+                            size="xs"
+                            variant="ghost"
+                            disabled={busy}
+                            onPress={() =>
+                              void callWorker('context.dismissHealthAlert', {
+                                alertId: alert.id,
+                              })
+                            }
+                          >
+                            {L.ctxHealthDismissBtn}
+                          </Button>
+                        </Row>
+                        <Text size="xs" weight="medium">{alert.summary}</Text>
+                        <Text size="xs" muted>{alert.detail}</Text>
+                      </Stack>
+                    </Box>
+                  ))}
+                </Stack>
               </Callout>
             ) : null}
 
@@ -3942,9 +3997,65 @@ export default function UsageGuardPanel() {
 
             return (
               <Stack gap="sm">
+                {cg?.selfMonitor && cg.selfMonitor.activeAlerts.length > 0 ? (
+                  <Callout
+                    tone={
+                      cg.selfMonitor.activeAlerts.some((a) => a.severity === 'critical')
+                        ? 'danger'
+                        : 'warning'
+                    }
+                    title={`${L.ctxHealthAlertTitle} (${cg.selfMonitor.activeAlerts.length})`}
+                  >
+                    <Stack gap="xs">
+                      {cg.selfMonitor.activeAlerts.map((alert) => (
+                        <Box key={alert.id} border radius="sm" padding="xs">
+                          <Stack gap="xs">
+                            <Row justify="between" align="center" wrap>
+                              <Row gap="xs" align="center" wrap>
+                                <Badge tone={alert.severity === 'critical' ? 'danger' : 'warning'}>
+                                  {alert.projectName}
+                                </Badge>
+                                {alert.autoDemoted ? (
+                                  <Badge tone="danger">{L.ctxHealthAutoDemoted}</Badge>
+                                ) : null}
+                              </Row>
+                              <Button
+                                size="xs"
+                                variant="ghost"
+                                disabled={busy}
+                                onPress={() =>
+                                  void callWorker('context.dismissHealthAlert', {
+                                    alertId: alert.id,
+                                  })
+                                }
+                              >
+                                {L.ctxHealthDismissBtn}
+                              </Button>
+                            </Row>
+                            <Text size="xs" weight="medium">{alert.summary}</Text>
+                            <Text size="xs" muted>{alert.detail}</Text>
+                          </Stack>
+                        </Box>
+                      ))}
+                    </Stack>
+                  </Callout>
+                ) : null}
+
                 {/* 1. OVERVIEW & GUIDE + KPI SUMMARY */}
                 <Card title={L.ctxHeroTitle} description={L.ctxHeroDesc}>
                   <Stack gap="sm">
+                    {cg?.selfMonitor ? (
+                      <Row justify="between" align="center" wrap>
+                        <Badge tone={cg.selfMonitor.healthy ? 'success' : 'warning'}>
+                          {cg.selfMonitor.healthy
+                            ? L.ctxHealthOkBadge
+                            : `${L.ctxHealthAlertTitle}: ${cg.selfMonitor.activeAlerts.length}`}
+                        </Badge>
+                        <Text size="xs" muted>
+                          {`${L.ctxHealthLedgerLabel}: ${(cg.selfMonitor.totalLedgerBytes / (1024 * 1024)).toFixed(1)} MiB`}
+                        </Text>
+                      </Row>
+                    ) : null}
                     <Grid columns={2} gap="xs">
                       <Box border radius="sm" padding="xs" background="muted">
                         <Stack gap="none">

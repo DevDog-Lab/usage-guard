@@ -12,15 +12,18 @@ import {
   existsSync,
   mkdirSync,
   openSync,
+  readdirSync,
   readFileSync,
   readSync,
   renameSync,
   statSync,
+  unlinkSync,
   writeFileSync,
   writeSync,
 } from 'node:fs';
 import { homedir } from 'node:os';
 import { basename, join } from 'node:path';
+import { gzipSync } from 'node:zlib';
 import { redactSensitiveText } from './audit.ts';
 
 export const PILOT_TELEMETRY_SCHEMA_VERSION = 1 as const;
@@ -32,7 +35,9 @@ export const DEFAULT_PILOT_METRICS_DIR = join(
   'pilot-metrics',
 );
 export const DEFAULT_PILOT_WRITE_INTERVAL_MS = 60_000;
-export const MAX_PILOT_LEDGER_BYTES = 20 * 1024 * 1024;
+export const DEFAULT_UNCHANGED_HEARTBEAT_INTERVAL_MS = 15 * 60_000;
+export const MAX_PILOT_LEDGER_BYTES = 4 * 1024 * 1024;
+export const DEFAULT_MAX_ROTATED_ARCHIVES = 2;
 const REHYDRATE_TAIL_BYTES = 256 * 1024;
 
 export type CoordinatorAttribution =
@@ -789,7 +794,19 @@ export function summarizePilotTelemetry(
 export interface PilotTelemetryRecorderOptions {
   readonly dir?: string;
   readonly minWriteIntervalMs?: number;
+  readonly unchangedHeartbeatIntervalMs?: number;
   readonly maxFileBytes?: number;
+  readonly compressRotated?: boolean;
+  readonly maxRotatedArchives?: number;
+  readonly deduplicateProviderUsage?: boolean;
+}
+
+export interface LedgerCompactionReport {
+  readonly filePath: string;
+  readonly beforeBytes: number;
+  readonly afterBytes: number;
+  readonly archivedBytes: number;
+  readonly archivePath: string | null;
 }
 
 export interface PilotTelemetryRecordResult {
@@ -799,17 +816,61 @@ export interface PilotTelemetryRecordResult {
   readonly sample: PilotTelemetrySample;
 }
 
+function hashJsonCompact(value: unknown): string {
+  return createHash('sha256').update(JSON.stringify(value)).digest('hex').slice(0, 16);
+}
+
+function computeProviderUsageFingerprint(usage: readonly PilotTelemetryProviderUsage[]): string {
+  return hashJsonCompact(usage);
+}
+
+function computeSampleStateFingerprint(input: RecordPilotTelemetryInput): string {
+  return hashJsonCompact({
+    attribution: input.attribution,
+    sessionId: input.sessionId,
+    harness: input.harness,
+    provider: input.provider,
+    model: input.model,
+    effort: input.effort,
+    ctx: input.occupancy.currentContextTokens,
+    cum: input.cumulative,
+    tasks: input.tasks,
+    advisory: input.advisory?.action ?? null,
+    mode: input.conditions?.projectMode ?? null,
+    mig: input.conditions?.migrationStatus ?? null,
+    limits: input.conditions?.usageLimits ?? null,
+    otherCount: input.otherWorkspaceSessions.count,
+    usage: input.providerUsage,
+  });
+}
+
 export class PilotTelemetryRecorder {
   private readonly dir: string;
   private readonly minWriteIntervalMs: number;
+  private readonly unchangedHeartbeatIntervalMs: number;
   private readonly maxFileBytes: number;
+  private readonly compressRotated: boolean;
+  private readonly maxRotatedArchives: number;
+  private readonly deduplicateProviderUsage: boolean;
   private readonly watermarks = new Map<string, PilotTelemetryWatermark | null>();
+  private readonly lastStateFingerprints = new Map<string, string>();
+  private readonly lastUsageFingerprints = new Map<string, string>();
   private indexCache: Record<string, string> | null = null;
 
   constructor(options?: PilotTelemetryRecorderOptions) {
     this.dir = options?.dir ?? DEFAULT_PILOT_METRICS_DIR;
     this.minWriteIntervalMs = options?.minWriteIntervalMs ?? DEFAULT_PILOT_WRITE_INTERVAL_MS;
+    this.unchangedHeartbeatIntervalMs = Math.max(
+      this.minWriteIntervalMs,
+      options?.unchangedHeartbeatIntervalMs ?? this.minWriteIntervalMs,
+    );
     this.maxFileBytes = options?.maxFileBytes ?? MAX_PILOT_LEDGER_BYTES;
+    this.compressRotated = options?.compressRotated === true;
+    this.maxRotatedArchives = Math.max(
+      1,
+      Math.min(10, Math.floor(options?.maxRotatedArchives ?? DEFAULT_MAX_ROTATED_ARCHIVES)),
+    );
+    this.deduplicateProviderUsage = options?.deduplicateProviderUsage === true;
   }
 
   getDirectory(): string {
@@ -825,6 +886,175 @@ export class PilotTelemetryRecorder {
       fileName,
       filePath: join(this.dir, fileName),
     };
+  }
+
+  getTotalLedgerBytes(): number {
+    if (!existsSync(this.dir)) return 0;
+    let total = 0;
+    try {
+      for (const name of readdirSync(this.dir)) {
+        if (!name.endsWith('.ndjson') && !name.endsWith('.ndjson.gz')) continue;
+        try {
+          const st = statSync(join(this.dir, name));
+          if (st.isFile()) total += st.size;
+        } catch {
+          // ignore transient file race
+        }
+      }
+    } catch {
+      return 0;
+    }
+    return total;
+  }
+
+  private shiftGzipArchives(filePath: string): string {
+    const base = filePath.replace(/\.ndjson$/, '');
+    for (let idx = this.maxRotatedArchives; idx >= 1; idx -= 1) {
+      const slotPath = `${base}.${idx}.ndjson.gz`;
+      if (idx === this.maxRotatedArchives) {
+        if (existsSync(slotPath)) {
+          try {
+            unlinkSync(slotPath);
+          } catch {
+            // best effort prune
+          }
+        }
+      } else if (existsSync(slotPath)) {
+        const nextPath = `${base}.${idx + 1}.ndjson.gz`;
+        try {
+          renameSync(slotPath, nextPath);
+        } catch {
+          // best effort shift
+        }
+      }
+    }
+    // Clean up legacy uncompressed .1.ndjson if present when gzip rotation is active
+    const legacyUncompressed = `${base}.1.ndjson`;
+    if (existsSync(legacyUncompressed)) {
+      try {
+        unlinkSync(legacyUncompressed);
+      } catch {
+        // best effort cleanup
+      }
+    }
+    return `${base}.1.ndjson.gz`;
+  }
+
+  private writeGzipArchiveAtomically(targetGzPath: string, rawBytes: Buffer): number {
+    const compressed = gzipSync(rawBytes, { level: 6 });
+    const tmpPath = `${targetGzPath}.${process.pid}.${Date.now()}.tmp`;
+    writeFileSync(tmpPath, compressed, { mode: 0o600 });
+    renameSync(tmpPath, targetGzPath);
+    return compressed.length;
+  }
+
+  private rotateActiveFile(filePath: string): boolean {
+    if (!existsSync(filePath)) return false;
+    try {
+      const size = statSync(filePath).size;
+      if (size < this.maxFileBytes) return false;
+      if (!this.compressRotated) {
+        const rotatedPath = filePath.replace(/\.ndjson$/, '.1.ndjson');
+        renameSync(filePath, rotatedPath);
+        return true;
+      }
+      const rawBytes = readFileSync(filePath);
+      const archivePath = this.shiftGzipArchives(filePath);
+      this.writeGzipArchiveAtomically(archivePath, rawBytes);
+      unlinkSync(filePath);
+      return true;
+    } catch {
+      return false;
+    }
+  }
+
+  /**
+   * Compacts existing oversized `.ndjson` ledger files while keeping the newest
+   * `keepTailBytes` intact in the active `.ndjson` file (preserving watermark continuity)
+   * and gzip-archiving older lines into `.1.ndjson.gz`.
+   * Also compresses any legacy uncompressed `.1.ndjson` archive files.
+   */
+  compactOversizedLedgers(options?: {
+    readonly keepTailBytes?: number;
+  }): readonly LedgerCompactionReport[] {
+    if (!existsSync(this.dir)) return [];
+    const keepTailBytes = Math.max(
+      32 * 1024,
+      Math.min(Math.floor(this.maxFileBytes / 2), options?.keepTailBytes ?? 512 * 1024),
+    );
+    const reports: LedgerCompactionReport[] = [];
+    let names: string[];
+    try {
+      names = readdirSync(this.dir);
+    } catch {
+      return reports;
+    }
+
+    for (const name of names) {
+      if (name.startsWith('.')) continue;
+      const fullPath = join(this.dir, name);
+
+      // Compress legacy uncompressed `.1.ndjson` archives directly
+      if (name.endsWith('.1.ndjson')) {
+        try {
+          const st = statSync(fullPath);
+          if (!st.isFile()) continue;
+          const rawBytes = readFileSync(fullPath);
+          const gzPath = `${fullPath}.gz`;
+          const archivedBytes = this.writeGzipArchiveAtomically(gzPath, rawBytes);
+          unlinkSync(fullPath);
+          reports.push({
+            filePath: fullPath,
+            beforeBytes: st.size,
+            afterBytes: 0,
+            archivedBytes,
+            archivePath: gzPath,
+          });
+        } catch {
+          // Skip transient errors
+        }
+        continue;
+      }
+
+      if (!name.endsWith('.ndjson')) continue;
+      try {
+        const st = statSync(fullPath);
+        if (!st.isFile() || st.size <= this.maxFileBytes) continue;
+        const rawBytes = readFileSync(fullPath);
+        const targetSplit = Math.max(0, rawBytes.length - keepTailBytes);
+        const nlIdx = rawBytes.indexOf(0x0a, targetSplit);
+        const splitOffset = nlIdx >= 0 ? nlIdx + 1 : 0;
+
+        let archivePath: string | null = null;
+        let archivedBytes = 0;
+        let tailBytes: Buffer;
+        if (splitOffset > 0 && splitOffset < rawBytes.length) {
+          const olderPrefix = rawBytes.subarray(0, splitOffset);
+          tailBytes = rawBytes.subarray(splitOffset);
+          archivePath = this.shiftGzipArchives(fullPath);
+          archivedBytes = this.writeGzipArchiveAtomically(archivePath, olderPrefix);
+        } else {
+          // Single giant line or split at 0: archive whole file and start fresh
+          archivePath = this.shiftGzipArchives(fullPath);
+          archivedBytes = this.writeGzipArchiveAtomically(archivePath, rawBytes);
+          tailBytes = Buffer.alloc(0);
+        }
+
+        const tmpTail = `${fullPath}.${process.pid}.${Date.now()}.tmp`;
+        writeFileSync(tmpTail, tailBytes, { mode: 0o600 });
+        renameSync(tmpTail, fullPath);
+        reports.push({
+          filePath: fullPath,
+          beforeBytes: st.size,
+          afterBytes: tailBytes.length,
+          archivedBytes,
+          archivePath,
+        });
+      } catch {
+        // Never fail startup/tick on ledger compaction error
+      }
+    }
+    return reports;
   }
 
   private ensureDir(): void {
@@ -902,11 +1132,26 @@ export class PilotTelemetryRecorder {
       (completedDelta !== null && completedDelta > 0) ||
       (failedDelta !== null && failedDelta > 0);
     const elapsedMs = prevWatermark !== null ? input.timestamp - prevWatermark.timestamp : Infinity;
+    const stateFingerprint = computeSampleStateFingerprint(input);
+    const prevStateFingerprint = this.lastStateFingerprints.get(input.projectId);
+    const stateChanged =
+      prevStateFingerprint === undefined || prevStateFingerprint !== stateFingerprint;
+    const isHeartbeatDue = elapsedMs >= this.unchangedHeartbeatIntervalMs;
     const shouldWrite =
       prevWatermark === null ||
       taskTransition ||
       advisoryChanged ||
-      elapsedMs >= this.minWriteIntervalMs;
+      (stateChanged && elapsedMs >= this.minWriteIntervalMs) ||
+      isHeartbeatDue;
+
+    const usageFingerprint = computeProviderUsageFingerprint(input.providerUsage);
+    const prevUsageFingerprint = this.lastUsageFingerprints.get(input.projectId);
+    const shouldOmitUnchangedUsage =
+      this.deduplicateProviderUsage &&
+      prevWatermark !== null &&
+      !isHeartbeatDue &&
+      prevUsageFingerprint !== undefined &&
+      prevUsageFingerprint === usageFingerprint;
 
     const sample: PilotTelemetrySample = {
       schemaVersion: PILOT_TELEMETRY_SCHEMA_VERSION,
@@ -923,7 +1168,7 @@ export class PilotTelemetryRecorder {
       occupancy: input.occupancy,
       cumulative: input.cumulative,
       interval,
-      providerUsage: input.providerUsage,
+      providerUsage: shouldOmitUnchangedUsage ? [] : input.providerUsage,
       tasks: {
         runId: input.tasks.runId,
         totalTasks: input.tasks.totalTasks,
@@ -954,19 +1199,7 @@ export class PilotTelemetryRecorder {
 
     this.ensureDir();
 
-    let rotated = false;
-    if (existsSync(filePath)) {
-      try {
-        const size = statSync(filePath).size;
-        if (size >= this.maxFileBytes) {
-          const rotatedPath = filePath.replace(/\.ndjson$/, '.1.ndjson');
-          renameSync(filePath, rotatedPath);
-          rotated = true;
-        }
-      } catch {
-        // Proceed with append if stat/rotate failed transiently
-      }
-    }
+    const rotated = this.rotateActiveFile(filePath);
 
     const line = `${JSON.stringify(sample)}\n`;
     const fd = openSync(filePath, 'a', 0o600);
@@ -978,6 +1211,8 @@ export class PilotTelemetryRecorder {
 
     this.updateIndex(input.projectId, fileName);
     this.watermarks.set(input.projectId, watermarkFromSample(sample));
+    this.lastStateFingerprints.set(input.projectId, stateFingerprint);
+    this.lastUsageFingerprints.set(input.projectId, usageFingerprint);
 
     return { written: true, rotated, filePath, sample };
   }

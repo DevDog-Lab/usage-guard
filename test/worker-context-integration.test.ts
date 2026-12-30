@@ -1,5 +1,6 @@
 import assert from 'node:assert/strict';
-import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from 'node:fs';
 import { execFileSync } from 'node:child_process';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
@@ -8521,5 +8522,232 @@ describe('unified coordinator auto-switching runtime integration', () => {
       audit.list().some((e) => e.reasonCodes.includes('context_handoff_synced')),
       'Expected handoff synced audit entry',
     );
+  });
+
+  it('auto-demotes active project to observe_only when post-sync Git dirty check catches newly modified tracked file, and collects passive Antigravity + manual Codex telemetry', async () => {
+    const root = createTempDir('ug-selfmon-e2e-');
+    const rawRepo = join(root, 'repo');
+    mkdirSync(join(rawRepo, 'docs'), { recursive: true });
+    const repo = realpathSync(rawRepo);
+    execFileSync('git', ['init', '-b', 'main'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.email', 'test@example.com'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['config', 'user.name', 'Test'], { cwd: repo, stdio: 'ignore' });
+    writeFileSync(join(repo, '.gitignore'), '.usage-guard/\n', 'utf8');
+    writeFileSync(join(repo, 'README.md'), '# Demo\n', 'utf8');
+    execFileSync('git', ['add', '.gitignore', 'README.md'], { cwd: repo, stdio: 'ignore' });
+    execFileSync('git', ['commit', '-m', 'init'], { cwd: repo, stdio: 'ignore' });
+
+    const manualBotDir = join(root, 'claw-bot');
+    mkdirSync(manualBotDir, { recursive: true });
+    const realManualBot = realpathSync(manualBotDir);
+
+    const agySessionsDir = join(root, 'agy-sessions');
+    const codexSessionsDir = join(root, 'codex-sessions');
+    const metricsDir = join(root, 'pilot-metrics');
+    const agySessionId = 'b8226746-b5b4-47e0-846f-cc2fac502093';
+    const agyHash = createHash('sha256').update(agySessionId).digest('hex').slice(0, 32);
+    const agyTranscript = join(
+      agySessionsDir,
+      agyHash,
+      'brain',
+      'conv-agy-1',
+      '.system_generated',
+      'logs',
+      'transcript.jsonl',
+    );
+    mkdirSync(join(agyTranscript, '..'), { recursive: true });
+    writeFileSync(
+      agyTranscript,
+      `${JSON.stringify({
+        step_index: 1,
+        source: 'MODEL',
+        type: 'PLANNER_RESPONSE',
+        status: 'DONE',
+        created_at: '2026-12-30T06:30:00Z',
+        model: 'gemini-4-neon-xhigh',
+        input_tokens: 12_000,
+        cache_read_tokens: 48_000,
+        output_tokens: 600,
+      })}\n`,
+      'utf8',
+    );
+
+    const nowMs = Date.parse('2026-12-30T06:31:00Z');
+    const d = new Date(nowMs);
+    const codexDayDir = join(
+      codexSessionsDir,
+      String(d.getUTCFullYear()),
+      String(d.getUTCMonth() + 1).padStart(2, '0'),
+      String(d.getUTCDate()).padStart(2, '0'),
+    );
+    mkdirSync(codexDayDir, { recursive: true });
+    writeFileSync(
+      join(codexDayDir, 'rollout-codex-manual.jsonl'),
+      [
+        JSON.stringify({
+          timestamp: '2026-12-30T06:29:00Z',
+          type: 'session_meta',
+          payload: { id: 'codex_manual_1', cwd: realManualBot, model_provider: 'openai' },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-30T06:30:00Z',
+          type: 'turn_context',
+          payload: { cwd: realManualBot, model: 'gpt-6.2-sol', effort: 'medium' },
+        }),
+        JSON.stringify({
+          timestamp: '2026-12-30T06:30:10Z',
+          type: 'event_msg',
+          payload: {
+            type: 'token_count',
+            info: {
+              total_token_usage: { input_tokens: 30_000, cached_input_tokens: 28_000, output_tokens: 400, total_tokens: 30_400 },
+              last_token_usage: { input_tokens: 30_000, cached_input_tokens: 28_000, output_tokens: 400, total_tokens: 30_400 },
+              model_context_window: 272_000,
+            },
+          },
+        }),
+      ].join('\n') + '\n',
+      'utf8',
+    );
+
+    const engine = new GenerationRotationEngine();
+    engine.registerCoordinatorBinding({
+      projectId: repo,
+      worktreeId: `wt::${repo}`,
+      runId: 'run_selfmon_1',
+      coordinatorSessionId: agySessionId,
+      coordinatorHandle: null,
+      harness: 'antigravity',
+      provider: 'antigravity',
+      accountFingerprint: 'default',
+      model: 'gemini-4-neon',
+      effort: 'xhigh',
+      surface: 'chat',
+      generation: 1,
+      status: 'active',
+      updatedAt: nowMs - 60_000,
+    });
+
+    const audit = new AuditLogger({ nowFn: () => nowMs });
+    const notifications: Array<{ title: string; body: string }> = [];
+    let gitCheckCalls = 0;
+
+    let state: PersistedGuardState = {
+      ...createDefaultPersistedState(),
+      config: {
+        ...createDefaultPersistedState().config,
+        dryRun: false,
+        contextGuard: {
+          defaultMode: 'observe_only',
+          softHandoffTokenBudget: 12_000,
+          manualProjects: [realManualBot],
+          projectOverrides: {
+            [repo]: {
+              mode: 'active',
+              approvedMigration: true,
+              allowAutoRotation: false,
+            },
+          },
+        },
+      },
+      projectMigrations: {
+        [repo]: {
+          projectRoot: repo,
+          lastDryRunAt: nowMs - 10_000,
+          lastAppliedAt: nowMs - 5_000,
+          backupManifestPath: null,
+          lastHandoffHash: null,
+          managedHandoffPath: 'docs/USAGE_GUARD_HANDOFF.md',
+          status: 'migrated',
+          lastError: null,
+        },
+      },
+    };
+
+    const runtime = createContextGuardRuntime({
+      pilotMetricsDir: metricsDir,
+      pilotMetricsMinIntervalMs: 0,
+      antigravityOrcaSessionsDir: agySessionsDir,
+      codexSessionsDir,
+      getState: () => state,
+      setState: (next) => { state = next; },
+      persistState: async () => {},
+      getAudit: () => audit,
+      rotationEngine: engine,
+      getAllowedWorkspaceRoots: () => [repo, realManualBot],
+      getSafetyFlagsForProject: () => ({
+        manualPaused: false,
+        legacyConflictActive: false,
+        quotaLatched: false,
+        scheduleStopped: false,
+        staleSafetyActive: false,
+        dryRun: false,
+      }),
+      listWorkersStrict: async () => ({ ok: true, items: [] }),
+      listSessionsStrict: async () => ({
+        ok: true,
+        items: [{ orcaSessionId: agySessionId, state: 'done', worktreeId: `wt::${repo}` }],
+      }),
+      listRunTasksStrict: async () => ({ ok: true, items: [] }),
+      listRunGatesStrict: async () => ({ ok: true, items: [] }),
+      // Simulate an unexpected tracked-file modification appearing immediately after write
+      listGitTrackedDirtyPaths: async () => {
+        gitCheckCalls += 1;
+        return gitCheckCalls === 1
+          ? { ok: true, paths: [] }
+          : { ok: true, paths: ['docs/USAGE_GUARD_HANDOFF.md'] };
+      },
+      notifyOperator: async (title, body) => {
+        notifications.push({ title, body });
+      },
+      buildDashboard: () => makeTestDashboard(runtime.buildSummary()),
+      nowFn: () => nowMs,
+    });
+
+    // 1. Trigger background sync -> post-sync git dirty check MUST auto-demote to observe_only
+    await runtime.reconcileProjectHandoffs(nowMs);
+    assert.equal(state.config.contextGuard?.projectOverrides[repo]?.mode, 'observe_only');
+    assert.equal(notifications.length, 1);
+    let summary = runtime.buildSummary();
+    assert.equal(summary.selfMonitor?.healthy, false);
+    assert.equal(summary.selfMonitor?.activeAlerts.length, 1);
+    const dirtyAlert = summary.selfMonitor!.activeAlerts[0]!;
+    assert.equal(dirtyAlert.code, 'git_tracked_dirty_after_sync');
+    assert.equal(dirtyAlert.autoDemoted, true);
+
+    // Dismissing the alert clears it
+    await runtime.handleDismissHealthAlert({ alertId: dirtyAlert.id });
+    assert.equal(runtime.buildSummary().selfMonitor?.healthy, true);
+
+    // 2. Collect passive observations (Antigravity transcript + Codex manual project) & record ledgers
+    const obs = runtime.collectObservations({
+      knownSessionIds: new Set([agySessionId]),
+      knownWorkspacePaths: [repo, realManualBot],
+      sessionWorkspacePaths: new Map([[agySessionId, repo]]),
+      claudeRoutedToZai: true,
+      now: nowMs,
+    });
+    const agyObs = obs.find((o) => o.provenance.source === 'antigravity-orca-transcript');
+    assert.ok(agyObs, 'Expected Antigravity transcript observation');
+    assert.equal(agyObs.currentContextTokens, 60_000);
+    assert.equal(agyObs.correlation.sessionId, agySessionId);
+
+    const codexObs = obs.find((o) => o.correlation.provider === 'codex');
+    assert.ok(codexObs, 'Expected Codex manual project observation');
+    assert.equal(codexObs.currentContextTokens, 30_000);
+
+    await runtime.reconcileRotations(nowMs);
+    const ledgerFiles = readdirSync(metricsDir).filter((f) => f.endsWith('.ndjson'));
+    assert.equal(ledgerFiles.length, 2, `Expected 2 ledgers (agy + manual codex), got ${ledgerFiles.join(', ')}`);
+    const allLines = ledgerFiles.flatMap((f) =>
+      readFileSync(join(metricsDir, f), 'utf8').trim().split('\n').map((l) => JSON.parse(l)),
+    );
+    const agyLine = allLines.find((l) => l.projectId === repo);
+    const codexLine = allLines.find((l) => l.projectId === realManualBot);
+    assert.equal(agyLine?.attribution, 'exact_session');
+    assert.equal(agyLine?.occupancy?.currentContextTokens, 60_000);
+    assert.equal(codexLine?.attribution, 'unique_workspace');
+    assert.equal(codexLine?.harness, 'codex');
+    assert.equal(codexLine?.occupancy?.currentContextTokens, 30_000);
   });
 });

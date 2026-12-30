@@ -54,6 +54,8 @@ await cp(join(ROOT, 'src/panel.tsx'), join(OUT, 'src/panel.tsx'));
 await cp(join(ROOT, 'src/protocol.ts'), join(OUT, 'src/protocol.ts'));
 await cp(join(ROOT, 'src/core/types.ts'), join(OUT, 'src/core/types.ts'));
 await cp(join(ROOT, 'src/core/context-types.ts'), join(OUT, 'src/core/context-types.ts'));
+await cp(join(ROOT, 'src/core/context-self-monitor.ts'), join(OUT, 'src/core/context-self-monitor.ts'));
+await cp(join(ROOT, 'src/core/pilot-telemetry.ts'), join(OUT, 'src/core/pilot-telemetry.ts'));
 await cp(join(ROOT, 'src/core/coordinator-switch.ts'), join(OUT, 'src/core/coordinator-switch.ts'));
 await cp(join(ROOT, 'src/core/generation-rotation.ts'), join(OUT, 'src/core/generation-rotation.ts'));
 await cp(join(ROOT, 'src/core/audit.ts'), join(OUT, 'src/core/audit.ts'));

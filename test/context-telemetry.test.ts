@@ -17,11 +17,15 @@ import { tmpdir } from 'node:os';
 import { join, resolve } from 'node:path';
 import { describe, it } from 'node:test';
 import {
+  computeAntigravityOrcaSessionHash,
   findBootstrappedSessionMetadata,
+  findNewestAntigravityTranscriptForOrcaSession,
   listAntigravitySessionContexts,
   parseAntigravitySessionContext,
+  parseAntigravityTranscriptContextLines,
   parseClaudeJsonlLines,
   parseCodexJsonlLines,
+  readAntigravityOrcaSessionContext,
   readClaudeSessionContext,
   readCodexSessionContext,
   readSessionMetadataForSessionId,
@@ -131,6 +135,48 @@ describe('Claude Code JSONL context parser & incremental reader', () => {
 
     // Ensure message content is never retained.
     assert.equal(JSON.stringify(observation).includes('TOP_SECRET_PROMPT_OUTPUT'), false);
+  });
+
+  it('ignores Claude <synthetic> placeholder assistant entries without clobbering real model or context occupancy', () => {
+    const lines = [
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'sess-synth-1',
+        cwd: '/repo/tokuzo',
+        timestamp: '2026-12-30T06:00:00Z',
+        message: {
+          id: 'msg-real',
+          model: 'glm-5.4',
+          usage: {
+            input_tokens: 1_500,
+            output_tokens: 200,
+            cache_read_input_tokens: 120_000,
+            cache_creation_input_tokens: 500,
+          },
+        },
+      }),
+      JSON.stringify({
+        type: 'assistant',
+        sessionId: 'sess-synth-1',
+        cwd: '/repo/tokuzo',
+        timestamp: '2026-12-30T06:01:00Z',
+        message: {
+          id: 'msg-synth',
+          model: '<synthetic>',
+          usage: {
+            input_tokens: 0,
+            output_tokens: 0,
+            cache_read_input_tokens: 0,
+            cache_creation_input_tokens: 0,
+          },
+        },
+      }),
+    ];
+    const { observation } = parseClaudeJsonlLines(lines, { provider: 'zai-glm' });
+    assert.equal(observation.correlation.model, 'glm-5.4');
+    assert.equal(observation.currentContextTokens, 122_000);
+    assert.equal(observation.cache.cacheReadTokens, 120_000);
+    assert.equal(observation.cache.invalidationReasons.includes('model_changed'), false);
   });
 
   it('handles compact_boundary with null postCompactTokens (never coerced to 0) and microcompact_boundary', () => {
@@ -1600,6 +1646,140 @@ describe('Task R1: Multi-source harness metadata extraction', () => {
       assert.equal(toolHit.model, 'gemini-4-neon');
       assert.equal(toolHit.effort, 'high');
       assert.equal(toolHit.hasToolUse, true);
+    } finally {
+      rmSync(root, { recursive: true, force: true });
+    }
+  });
+
+  it('reads Orca Antigravity transcript.jsonl incrementally by deterministic sha256(orcaSessionId) hash with exact token separation and zero content retention', () => {
+    const root = mkdtempSync(join(tmpdir(), 'ug-agy-passive-'));
+    try {
+      const orcaSessionsDir = join(root, 'agy-sessions');
+      const orcaSessionId = 'b8226746-b5b4-47e0-846f-cc2fac502093';
+      const hash32 = computeAntigravityOrcaSessionHash(orcaSessionId);
+      assert.equal(hash32, '38b36c469fe49e106213d1a65be1e21b');
+
+      const transcriptPath = join(
+        orcaSessionsDir,
+        hash32!,
+        'brain',
+        'conv-1',
+        '.system_generated',
+        'logs',
+        'transcript.jsonl',
+      );
+      mkdirSync(join(transcriptPath, '..'), { recursive: true });
+      writeFileSync(
+        transcriptPath,
+        [
+          JSON.stringify({
+            step_index: 10,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: '2026-12-30T06:00:00Z',
+            model: 'gemini-4-neon-xhigh',
+            input_tokens: 10_000,
+            cache_read_tokens: 40_000,
+            output_tokens: 500,
+            thinking: 'TOP_SECRET_THOUGHT',
+            tool_calls: [
+              { name: 'read_file', args: { Path: '/repo/docs/HANDOFF.md' } },
+              { name: 'read_file', args: { Path: '/repo/src/index.ts' } },
+            ],
+          }),
+          // Duplicate step_index 10 must NOT double count
+          JSON.stringify({
+            step_index: 10,
+            source: 'MODEL',
+            type: 'PLANNER_RESPONSE',
+            status: 'DONE',
+            created_at: '2026-12-30T06:00:01Z',
+            model: 'gemini-4-neon-xhigh',
+            input_tokens: 10_000,
+            cache_read_tokens: 40_000,
+            output_tokens: 500,
+          }),
+          JSON.stringify({
+            step_index: 11,
+            type: 'CHECKPOINT',
+            created_at: '2026-12-30T06:05:00Z',
+          }),
+        ].join('\n') + '\n',
+        'utf8',
+      );
+
+      const found = findNewestAntigravityTranscriptForOrcaSession(orcaSessionId, orcaSessionsDir);
+      assert.ok(found);
+      assert.equal(found.convId, 'conv-1');
+      assert.equal(found.scratchKey, hash32);
+
+      const r1 = readAntigravityOrcaSessionContext(found.path, {
+        orcaSessionId,
+        scratchKey: found.scratchKey,
+        worktreeId: '/repo/usage-guard',
+        projectId: '/repo/usage-guard',
+      });
+      assert.equal(r1.observation.provenance.source, 'antigravity-orca-transcript');
+      assert.equal(r1.observation.provenance.confidence, 'measured');
+      assert.equal(r1.observation.correlation.provider, 'antigravity');
+      assert.equal(r1.observation.correlation.sessionId, orcaSessionId);
+      assert.equal(r1.observation.correlation.model, 'gemini-4-neon');
+      assert.equal(r1.observation.correlation.effort, 'xhigh');
+      assert.equal(r1.observation.currentContextTokens, 50_000);
+      assert.equal(r1.observation.cache.cacheReadTokens, 40_000);
+      assert.equal(r1.observation.cache.uncachedInputTokens, 10_000);
+      assert.equal(r1.observation.cache.cacheHitRatio, 0.8);
+      assert.equal(r1.observation.cumulativeSessionTokens.total, 50_500);
+      assert.equal(r1.observation.compactionCount, 1);
+      assert.equal(r1.observation.docReads?.mdReadCalls, 1);
+      assert.equal(r1.observation.observedScratchKey, hash32);
+      // Zero secret/content/path leakage
+      assert.equal(JSON.stringify(r1.observation).includes('TOP_SECRET_THOUGHT'), false);
+      assert.equal(JSON.stringify(r1.observation).includes('HANDOFF.md'), false);
+
+      // Incremental append
+      appendFileSync(
+        found.path,
+        JSON.stringify({
+          step_index: 12,
+          source: 'MODEL',
+          type: 'PLANNER_RESPONSE',
+          status: 'DONE',
+          created_at: '2026-12-30T06:10:00Z',
+          model: 'gemini-4-neon-xhigh',
+          input_tokens: 5_000,
+          cache_read_tokens: 55_000,
+          output_tokens: 800,
+        }) + '\n',
+        'utf8',
+      );
+      const r2 = readAntigravityOrcaSessionContext(
+        found.path,
+        {
+          orcaSessionId,
+          scratchKey: found.scratchKey,
+          worktreeId: '/repo/usage-guard',
+          projectId: '/repo/usage-guard',
+        },
+        r1.cursor,
+        r1.state,
+      );
+      assert.equal(r2.observation.currentContextTokens, 60_000);
+      assert.equal(r2.observation.cumulativeSessionTokens.input, 15_000);
+      assert.equal(r2.observation.cumulativeSessionTokens.cacheRead, 95_000);
+      assert.equal(r2.observation.cumulativeSessionTokens.output, 1_300);
+      assert.equal(r2.observation.cumulativeSessionTokens.total, 111_300);
+      assert.equal(r2.observation.compactionCount, 1);
+
+      // Direct line parser also handles missing tokens as null (never 0)
+      const emptyParse = parseAntigravityTranscriptContextLines(
+        [JSON.stringify({ step_index: 1, type: 'PLANNER_RESPONSE', status: 'DONE', model: 'gemini-pro' })],
+        { orcaSessionId },
+      );
+      assert.equal(emptyParse.observation.currentContextTokens, null);
+      assert.equal(emptyParse.observation.cumulativeSessionTokens.total, null);
+      assert.equal(emptyParse.observation.provenance.confidence, 'unknown');
     } finally {
       rmSync(root, { recursive: true, force: true });
     }

@@ -830,6 +830,11 @@ export function parseClaudeJsonlLines(
     if (entryType === 'assistant' && isRecord(entry['message'])) {
       const message = entry['message'];
       const msgModel = toNonEmptyStringOrNull(message['model']);
+      // Claude Code emits local synthetic error/notice placeholders with model="<synthetic>"
+      // and zeroed usage; never let them overwrite real model/occupancy or trigger model_changed.
+      if (msgModel !== null && msgModel.toLowerCase() === '<synthetic>') {
+        continue;
+      }
       if (msgModel !== null) {
         if (model !== null && model !== msgModel) {
           invalidationSet.add('model_changed');
@@ -2548,4 +2553,411 @@ export function findBootstrappedSessionMetadata(
   }
 
   return EMPTY_BOOTSTRAPPED_METADATA;
+}
+
+// ============================================================================
+// Incremental Orca Antigravity Native Transcript Reader (Passive Observation)
+// ============================================================================
+
+export interface AntigravityTranscriptParseOptions {
+  readonly orcaSessionId: string;
+  readonly scratchKey?: string | null;
+  readonly worktreeId?: string | null;
+  readonly projectId?: string | null;
+  readonly modelContextWindow?: number | null;
+  readonly observedAt?: number;
+}
+
+export interface AntigravityTranscriptAccumulator {
+  readonly orcaSessionId: string;
+  readonly scratchKey: string | null;
+  readonly model: string | null;
+  readonly effort: string | null;
+  readonly currentContextTokens: number | null;
+  readonly lastCacheReadTokens: number | null;
+  readonly lastUncachedInputTokens: number | null;
+  readonly cumulative: CumulativeSessionTokens;
+  readonly compactionCount: number;
+  readonly lastCompaction: CompactionEvent | null;
+  readonly lastObservedAt: number;
+  readonly hasUsageObservation: boolean;
+  readonly seenStepKeys: readonly string[];
+  readonly mdReadCalls: number;
+}
+
+export function computeAntigravityOrcaSessionHash(orcaSessionId: string): string | null {
+  const trimmed = typeof orcaSessionId === 'string' ? orcaSessionId.trim() : '';
+  if (!trimmed || !isSafeLookupSessionId(trimmed)) return null;
+  return createHash('sha256').update(trimmed).digest('hex').slice(0, 32);
+}
+
+/**
+ * Deterministic O(1) lookup for an Orca Native Chat Antigravity session's newest
+ * `transcript.jsonl` file (`agy-sessions/<sha256(orcaSessionId).slice(0,32)>/brain/<convId>/.system_generated/logs/transcript.jsonl`).
+ * Rejects symlinks and path escapes. Never scans unrelated sessions.
+ */
+export function findNewestAntigravityTranscriptForOrcaSession(
+  orcaSessionId: string,
+  orcaSessionsDir: string = getDefaultAntigravityOrcaSessionsDir(),
+): { readonly path: string; readonly convId: string; readonly scratchKey: string; readonly mtimeMs: number } | null {
+  const hash32 = computeAntigravityOrcaSessionHash(orcaSessionId);
+  if (!hash32 || !existsSync(orcaSessionsDir)) return null;
+  let rootReal: string;
+  try {
+    rootReal = realpathSync(orcaSessionsDir);
+  } catch {
+    return null;
+  }
+
+  const sessionDir = join(orcaSessionsDir, hash32);
+  let sessionStat: ReturnType<typeof lstatSync>;
+  try {
+    sessionStat = lstatSync(sessionDir);
+  } catch {
+    return null;
+  }
+  if (sessionStat.isSymbolicLink() || !sessionStat.isDirectory()) return null;
+
+  const brainDir = join(sessionDir, 'brain');
+  let brainStat: ReturnType<typeof lstatSync>;
+  try {
+    brainStat = lstatSync(brainDir);
+  } catch {
+    return null;
+  }
+  if (brainStat.isSymbolicLink() || !brainStat.isDirectory()) return null;
+
+  let convNames: string[];
+  try {
+    convNames = readdirSync(brainDir);
+  } catch {
+    return null;
+  }
+
+  let best: { path: string; convId: string; scratchKey: string; mtimeMs: number } | null = null;
+  let visited = 0;
+  for (const convId of convNames) {
+    if (visited >= MAX_ANTIGRAVITY_BRAIN_DIRS_PER_SESSION) break;
+    if (!convId || convId.startsWith('.')) continue;
+    const convPath = join(brainDir, convId);
+    let convStat: ReturnType<typeof lstatSync>;
+    try {
+      convStat = lstatSync(convPath);
+    } catch {
+      continue;
+    }
+    if (convStat.isSymbolicLink() || !convStat.isDirectory()) continue;
+    visited += 1;
+
+    const transcriptPath = join(convPath, '.system_generated', 'logs', 'transcript.jsonl');
+    let fileStat: ReturnType<typeof lstatSync>;
+    try {
+      fileStat = lstatSync(transcriptPath);
+    } catch {
+      continue;
+    }
+    if (fileStat.isSymbolicLink() || !fileStat.isFile()) continue;
+    try {
+      const fileReal = realpathSync(transcriptPath);
+      if (!fileReal.startsWith(`${rootReal}/`) && fileReal !== rootReal) continue;
+    } catch {
+      continue;
+    }
+    if (best === null || fileStat.mtimeMs > best.mtimeMs) {
+      best = { path: transcriptPath, convId, scratchKey: hash32, mtimeMs: fileStat.mtimeMs };
+    }
+  }
+  return best;
+}
+
+export function createAntigravityTranscriptAccumulator(
+  orcaSessionId: string,
+  scratchKey: string | null = null,
+  observedAt = 0,
+): AntigravityTranscriptAccumulator {
+  return {
+    orcaSessionId,
+    scratchKey,
+    model: null,
+    effort: null,
+    currentContextTokens: null,
+    lastCacheReadTokens: null,
+    lastUncachedInputTokens: null,
+    cumulative: {
+      input: null,
+      output: null,
+      reasoning: null,
+      cacheRead: null,
+      cacheWrite: null,
+      total: null,
+    },
+    compactionCount: 0,
+    lastCompaction: null,
+    lastObservedAt: observedAt,
+    hasUsageObservation: false,
+    seenStepKeys: [],
+    mdReadCalls: 0,
+  };
+}
+
+function isAntigravityMdReadToolCall(call: unknown): boolean {
+  if (!isRecord(call)) return false;
+  const name = toNonEmptyStringOrNull(call['name'])?.toLowerCase();
+  if (name !== 'read_file' && name !== 'read') return false;
+  const args = isRecord(call['args']) ? call['args'] : isRecord(call['arguments']) ? call['arguments'] : null;
+  if (!args) return false;
+  const rawPath =
+    typeof args['Path'] === 'string'
+      ? args['Path']
+      : typeof args['path'] === 'string'
+        ? args['path']
+        : typeof args['file_path'] === 'string'
+          ? args['file_path']
+          : '';
+  return rawPath.trim().toLowerCase().endsWith('.md');
+}
+
+function buildAntigravityTranscriptObservation(
+  acc: AntigravityTranscriptAccumulator,
+  options: AntigravityTranscriptParseOptions,
+): ContextObservation {
+  const modelContextWindow = toPositiveFiniteOrNull(options.modelContextWindow ?? null);
+  const cacheHitRatio = computeCacheHitRatio(
+    acc.lastCacheReadTokens,
+    acc.currentContextTokens,
+  );
+  const hasCacheTokens = acc.lastCacheReadTokens !== null;
+  const observedAt =
+    options.observedAt ?? (acc.lastObservedAt > 0 ? acc.lastObservedAt : Date.now());
+
+  return {
+    currentContextTokens: acc.currentContextTokens,
+    modelContextWindow,
+    occupancyRatio: computeRatio(acc.currentContextTokens, modelContextWindow),
+    autoCompactThresholdRatio: null,
+    cumulativeSessionTokens: acc.cumulative,
+    compactionCount: acc.compactionCount,
+    lastCompaction: acc.lastCompaction,
+    cache: {
+      cacheReadTokens: acc.lastCacheReadTokens,
+      cacheWriteTokens: null,
+      uncachedInputTokens: acc.lastUncachedInputTokens,
+      cacheHitRatio,
+      invalidationReasons: [],
+      confidence: hasCacheTokens ? 'measured' : 'unknown',
+    },
+    provenance: {
+      source: 'antigravity-orca-transcript',
+      observedAt,
+      unit: 'tokens',
+      scope: 'session',
+      confidence: acc.hasUsageObservation ? 'measured' : 'unknown',
+    },
+    correlation: buildCorrelationKey(
+      'antigravity',
+      {
+        worktreeId: options.worktreeId ?? null,
+        projectId: options.projectId ?? null,
+      },
+      {
+        sessionId: acc.orcaSessionId,
+        model: acc.model,
+        effort: acc.effort,
+      },
+    ),
+    docReads: {
+      mdReadCalls: acc.mdReadCalls,
+      mdReadChars: 0,
+      mdReadApproxTokens: 0,
+    },
+    observedScratchKey: acc.scratchKey ?? options.scratchKey ?? null,
+  };
+}
+
+/**
+ * Incrementally parses Orca Antigravity `transcript.jsonl` lines without retaining
+ * prompts, thinking, content, file paths, or tool arguments.
+ */
+export function parseAntigravityTranscriptContextLines(
+  lines: readonly string[],
+  options: AntigravityTranscriptParseOptions,
+  priorState?: AntigravityTranscriptAccumulator,
+): {
+  readonly observation: ContextObservation;
+  readonly state: AntigravityTranscriptAccumulator;
+} {
+  const base =
+    priorState ??
+    createAntigravityTranscriptAccumulator(
+      options.orcaSessionId,
+      options.scratchKey ?? computeAntigravityOrcaSessionHash(options.orcaSessionId),
+      options.observedAt ?? 0,
+    );
+
+  let model = base.model;
+  let effort = base.effort;
+  let currentContextTokens = base.currentContextTokens;
+  let lastCacheReadTokens = base.lastCacheReadTokens;
+  let lastUncachedInputTokens = base.lastUncachedInputTokens;
+  let cumulativeInput = base.cumulative.input;
+  let cumulativeOutput = base.cumulative.output;
+  let cumulativeCacheRead = base.cumulative.cacheRead;
+  let cumulativeTotal = base.cumulative.total;
+  let compactionCount = base.compactionCount;
+  let lastCompaction = base.lastCompaction;
+  let lastObservedAt = base.lastObservedAt;
+  let hasUsageObservation = base.hasUsageObservation;
+  let mdReadCalls = base.mdReadCalls;
+  const seenKeys = [...base.seenStepKeys];
+  const seenSet = new Set<string>(seenKeys);
+
+  for (const rawLine of lines) {
+    const trimmed = rawLine.trim();
+    if (!trimmed) continue;
+    let entry: unknown;
+    try {
+      entry = JSON.parse(trimmed);
+    } catch {
+      continue;
+    }
+    if (!isRecord(entry)) continue;
+
+    const ts = toTimestampMs(entry['created_at'] ?? entry['timestamp']);
+    if (ts !== null && ts > lastObservedAt) {
+      lastObservedAt = ts;
+    }
+
+    const entryType = toNonEmptyStringOrNull(entry['type']);
+    const stepIndex = toNonNegativeFiniteOrNull(entry['step_index']);
+
+    if (entryType === 'CHECKPOINT') {
+      const ckKey =
+        stepIndex !== null ? `ckpt:${stepIndex}` : ts !== null ? `ckpt:ts:${ts}` : null;
+      if (ckKey && seenSet.has(ckKey)) continue;
+      if (ckKey) {
+        seenSet.add(ckKey);
+        appendBoundedKey(seenKeys, ckKey);
+      }
+      compactionCount += 1;
+      lastCompaction = {
+        observedAt: ts ?? lastObservedAt,
+        preCompactTokens: currentContextTokens,
+        postCompactTokens: null,
+        trigger: 'auto',
+      };
+      continue;
+    }
+
+    if (entryType !== 'PLANNER_RESPONSE') continue;
+
+    const status = toNonEmptyStringOrNull(entry['status']);
+    if (status && status.toUpperCase() !== 'DONE') continue;
+
+    const stepKey =
+      stepIndex !== null ? `plan:${stepIndex}` : ts !== null ? `plan:ts:${ts}` : null;
+    if (stepKey && seenSet.has(stepKey)) continue;
+    if (stepKey) {
+      seenSet.add(stepKey);
+      appendBoundedKey(seenKeys, stepKey);
+    }
+
+    const rawModel = toNonEmptyStringOrNull(entry['model']);
+    if (rawModel !== null) {
+      const split = splitAntigravityModelAndEffort(rawModel);
+      if (split.model !== null) model = split.model;
+      if (split.effort !== null) effort = split.effort;
+    }
+
+    const inputTokens = toNonNegativeFiniteOrNull(entry['input_tokens']);
+    const cacheReadTokens = toNonNegativeFiniteOrNull(entry['cache_read_tokens']);
+    const outputTokens = toNonNegativeFiniteOrNull(entry['output_tokens']);
+
+    const turnCtx = sumNullable([inputTokens, cacheReadTokens]);
+    if (turnCtx !== null) {
+      currentContextTokens = turnCtx;
+      lastUncachedInputTokens = inputTokens;
+      lastCacheReadTokens = cacheReadTokens;
+      hasUsageObservation = true;
+    }
+
+    const turnTotal = sumNullable([inputTokens, cacheReadTokens, outputTokens]);
+    if (inputTokens !== null) cumulativeInput = addNullable(cumulativeInput, inputTokens);
+    if (outputTokens !== null) cumulativeOutput = addNullable(cumulativeOutput, outputTokens);
+    if (cacheReadTokens !== null) {
+      cumulativeCacheRead = addNullable(cumulativeCacheRead, cacheReadTokens);
+    }
+    if (turnTotal !== null) {
+      cumulativeTotal = addNullable(cumulativeTotal, turnTotal);
+      hasUsageObservation = true;
+    }
+
+    const toolCalls = entry['tool_calls'];
+    if (Array.isArray(toolCalls)) {
+      for (const tc of toolCalls) {
+        if (isAntigravityMdReadToolCall(tc)) {
+          mdReadCalls += 1;
+        }
+      }
+    }
+  }
+
+  const nextState: AntigravityTranscriptAccumulator = {
+    orcaSessionId: base.orcaSessionId,
+    scratchKey: base.scratchKey,
+    model,
+    effort,
+    currentContextTokens,
+    lastCacheReadTokens,
+    lastUncachedInputTokens,
+    cumulative: {
+      input: cumulativeInput,
+      output: cumulativeOutput,
+      reasoning: null,
+      cacheRead: cumulativeCacheRead,
+      cacheWrite: null,
+      total: cumulativeTotal,
+    },
+    compactionCount,
+    lastCompaction,
+    lastObservedAt,
+    hasUsageObservation,
+    seenStepKeys: seenKeys,
+    mdReadCalls,
+  };
+
+  return {
+    observation: buildAntigravityTranscriptObservation(nextState, options),
+    state: nextState,
+  };
+}
+
+export function readAntigravityOrcaSessionContext(
+  filePath: string,
+  options: AntigravityTranscriptParseOptions,
+  priorCursor?: IncrementalJsonlCursor,
+  priorState?: AntigravityTranscriptAccumulator,
+  readOptions?: ReadIncrementalJsonlOptions,
+): {
+  readonly observation: ContextObservation;
+  readonly cursor: IncrementalJsonlCursor;
+  readonly state: AntigravityTranscriptAccumulator;
+  readonly rotated: boolean;
+  readonly truncated: boolean;
+  readonly rewritten: boolean;
+  readonly tailedFromOffset: boolean;
+  readonly missing: boolean;
+} {
+  const read = readIncrementalJsonlLines(filePath, priorCursor, readOptions);
+  const effectivePrior = read.rotated || read.truncated ? undefined : priorState;
+  const parsed = parseAntigravityTranscriptContextLines(read.lines, options, effectivePrior);
+  return {
+    observation: parsed.observation,
+    cursor: read.cursor,
+    state: parsed.state,
+    rotated: read.rotated,
+    truncated: read.truncated,
+    rewritten: read.rewritten ?? false,
+    tailedFromOffset: read.tailedFromOffset ?? false,
+    missing: read.missing,
+  };
 }

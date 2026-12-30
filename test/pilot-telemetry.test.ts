@@ -859,4 +859,100 @@ describe('Pilot telemetry & multi-session attribution primitives', () => {
     assert.equal(summary.conditionsBreakdown.rateLimitedSamples, 1);
     assert.equal(summary.conditionsBreakdown.distinctConditionBuckets, 3);
   });
+
+  it('throttles unchanged samples to unchangedHeartbeatIntervalMs, deduplicates unchanged providerUsage, rotates to .gz, and compacts oversized ledgers', () => {
+    const dir = createTempDir('ug-pilot-compact-');
+    const recorder = new PilotTelemetryRecorder({
+      dir,
+      minWriteIntervalMs: 60_000,
+      unchangedHeartbeatIntervalMs: 15 * 60_000,
+      maxFileBytes: 2_500,
+      compressRotated: true,
+      maxRotatedArchives: 2,
+      deduplicateProviderUsage: true,
+    });
+
+    const mkInput = (ts: number, inputTokens: number) => ({
+      timestamp: ts,
+      projectId: '/repo/compact-test',
+      attribution: 'exact_session' as const,
+      sessionId: 'sess_compact',
+      harness: 'claude',
+      provider: 'zai-glm',
+      model: 'glm-5.4',
+      effort: 'high',
+      occupancy: { currentContextTokens: 40_000, modelContextWindow: 200_000, occupancyRatio: 0.2 },
+      cumulative: makeCumulative({ input: inputTokens, total: inputTokens + 4700 }),
+      providerUsage: [
+        {
+          provider: 'zai-glm',
+          freshness: 'fresh',
+          windows: [{ windowId: 'zai-glm:5h', usedPercent: 15, resetsAt: null }],
+        },
+      ],
+      tasks: {
+        runId: 'run_c',
+        totalTasks: 2,
+        completedCount: 1,
+        failedCount: 0,
+        inProgressCount: 0,
+        pendingCount: 1,
+        activeWorkersCount: 0,
+      },
+      advisory: null,
+      overhead: { tickDurationMs: 5, handoffSyncDurationMs: null, zeroChangeSkips: 0, aiCallsMade: 0 },
+      otherWorkspaceSessions: { count: 0, sessions: [] },
+    });
+
+    const t0 = 1_800_000_000_000;
+    const w1 = recorder.record(mkInput(t0, 1000));
+    assert.equal(w1.written, true);
+    assert.equal(w1.sample.providerUsage.length, 1);
+
+    // Identical state after 2 minutes (< 15m heartbeat) -> skipped!
+    const w2 = recorder.record(mkInput(t0 + 120_000, 1000));
+    assert.equal(w2.written, false);
+
+    // Changed cumulative tokens after 2 minutes with identical providerUsage -> written with deduplicated empty providerUsage
+    const w3 = recorder.record(mkInput(t0 + 180_000, 1500));
+    assert.equal(w3.written, true);
+    assert.equal(w3.sample.providerUsage.length, 0);
+
+    // Unchanged state at 15m heartbeat -> written with full providerUsage restored
+    const w4 = recorder.record(mkInput(t0 + 180_000 + 15 * 60_000, 1500));
+    assert.equal(w4.written, true);
+    assert.equal(w4.sample.providerUsage.length, 1);
+
+    // Push past maxFileBytes to trigger gzip rotation
+    let sawGzipRotate = false;
+    for (let i = 1; i <= 10; i += 1) {
+      const res = recorder.record(mkInput(t0 + 180_000 + 15 * 60_000 + i * 65_000, 1500 + i * 100));
+      if (res.rotated) sawGzipRotate = true;
+    }
+    assert.equal(sawGzipRotate, true);
+    const gz1 = w1.filePath.replace(/\.ndjson$/, '.1.ndjson.gz');
+    assert.equal(existsSync(gz1), true);
+    assert.equal(existsSync(w1.filePath.replace(/\.ndjson$/, '.1.ndjson')), false);
+
+    // Oversized pre-existing ledger compaction preserves tail watermark & gzips older prefix
+    const bigDir = createTempDir('ug-pilot-oversize-');
+    const bigRecorder = new PilotTelemetryRecorder({
+      dir: bigDir,
+      maxFileBytes: 128 * 1024,
+      compressRotated: true,
+    });
+    const bigFile = bigRecorder.resolveProjectFile('/repo/big').filePath;
+    const sampleLine = `${JSON.stringify(w1.sample)}\n`;
+    writeFileSync(bigFile, sampleLine.repeat(400), { mode: 0o600 });
+    const beforeSize = statSync(bigFile).size;
+    assert.ok(beforeSize > 128 * 1024);
+
+    const reports = bigRecorder.compactOversizedLedgers({ keepTailBytes: 40 * 1024 });
+    assert.equal(reports.length, 1);
+    assert.ok(reports[0]!.afterBytes > 0 && reports[0]!.afterBytes <= 64 * 1024);
+    assert.ok(reports[0]!.archivePath && existsSync(reports[0]!.archivePath));
+    assert.ok(bigRecorder.getTotalLedgerBytes() < beforeSize);
+    const tailWm = rehydrateLastWatermarkFromFile(bigFile);
+    assert.equal(tailWm?.sessionId, 'sess_compact');
+  });
 });
